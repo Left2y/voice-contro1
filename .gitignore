@@ -1,0 +1,11 @@
+.DS_Store
+DerivedData/
+build/
+.build/
+.swiftpm/
+*.xcuserstate
+*.xccheckout
+*.xcscmblueprint
+xcuserdata/
+NotchMixer.xcodeproj/project.xcworkspace/xcuserdata/
+NotchMixer.xcodeproj/xcuserdata/
