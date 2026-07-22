@@ -3,6 +3,7 @@ import SwiftUI
 
 struct AppIconView: View {
     let channel: AppChannelSnapshot
+    var size: CGFloat = 28
 
     var body: some View {
         Group {
@@ -19,7 +20,7 @@ struct AppIconView: View {
                     }
             }
         }
-        .frame(width: 28, height: 28)
+        .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
 

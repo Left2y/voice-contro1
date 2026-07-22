@@ -12,14 +12,21 @@
 		105C4132B3EE46388D0E6E6D /* MenuBarContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7225ECCAF95A80CFD7044760 /* MenuBarContentView.swift */; };
 		16CB025A1FF7B526B66FAEFC /* AudioChannelEngineLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB12C2D811C1FBEC9B1FC29D /* AudioChannelEngineLifecycleTests.swift */; };
 		1A6E632BCD2664FA4C459B0F /* HALAudioOutputDevice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0A590ACC021025BAB188CA /* HALAudioOutputDevice.swift */; };
+		1A7BE9FC40B063875932448B /* NotchIslandWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71DBC78C83ED9D0DC6FF7097 /* NotchIslandWindowController.swift */; };
+		2291EA19D508C5CCB5145BBC /* NotchIslandPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0F32F734D5134EB2931080A /* NotchIslandPresentation.swift */; };
+		24E7773B1FC9BA062CB82726 /* NotchIslandPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04E08375B90BC0594B33DE67 /* NotchIslandPresentationTests.swift */; };
+		2F510D0DE6C7546116634B9D /* NotchIslandShape.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D759D3129C1DC6D3D47539 /* NotchIslandShape.swift */; };
 		3180537D04F4C2E2E16A5BA7 /* AudioTapIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3BBE1E1B0027F62533D8079 /* AudioTapIntegrationTests.swift */; };
 		3F12BE643E9A0D1F91D3AC80 /* MixerSettingsStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BDE0C8DCE7C224FC5B877B9 /* MixerSettingsStoreTests.swift */; };
 		42E47446776D8DA728F17D0E /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC6A05F121B3C005EDB40BC5 /* AppModel.swift */; };
 		464CD873E9357B6AABB7AA16 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 843178DFF72C01FFBB073B26 /* AVFoundation.framework */; };
+		467AD7ACA8D0192FC7758345 /* NotchIslandHostingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 500A818692770665F187F795 /* NotchIslandHostingView.swift */; };
 		5325DF831783D9D348F437DF /* AudioProcessSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F91A7C010C5AC4EC3BF35E /* AudioProcessSnapshot.swift */; };
 		658F103CF54E5E13AC3C89B4 /* RealApplicationAudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1ADA6668BE7069170441F6E0 /* RealApplicationAudioTests.swift */; };
 		69E8FB7A03A76C800BA3A1B6 /* CoreAudio.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = CBAA8E1CC95BCB8D564C5CC6 /* CoreAudio.framework */; };
+		701B4C6E48E2DD4FBB527E77 /* NotchIslandView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38264AE2B2618521AB68D9D2 /* NotchIslandView.swift */; };
 		7693D104EE3CA690A058785E /* HALAudioTopologyMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B2E938371816594A6AA737A /* HALAudioTopologyMonitor.swift */; };
+		7B67F3CC73C365A29F82CB18 /* NotchScreenGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9CD9E7FBE8F830C505844D3 /* NotchScreenGeometry.swift */; };
 		7DA05CB09636A21A4A3BBA33 /* AudioProcessDiscovering.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E0734F710ABD978EE2DE354 /* AudioProcessDiscovering.swift */; };
 		84A6769B313B0334A02CA9F2 /* MixerDSPTests.mm in Sources */ = {isa = PBXBuildFile; fileRef = 2EC4BD1D224D4242281892AD /* MixerDSPTests.mm */; };
 		8B14625D0489755205AD902D /* CoreAudioPropertyReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40CDEBFDC9D01D932E669098 /* CoreAudioPropertyReader.swift */; };
@@ -31,6 +38,7 @@
 		B75D01B6F977AEAA0A409BC1 /* HALAudioProcessDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A087176D60C2934588CE625 /* HALAudioProcessDiscovery.swift */; };
 		B8630BD505ACCB82C8AB71FA /* AppChannelProjectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E46939D2DDBFB7ADD181C7E /* AppChannelProjectorTests.swift */; };
 		B8945451DAD011DA5E6BAF1B /* HALAudioProcessDiscoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68A0A925133606CD70C56C0E /* HALAudioProcessDiscoveryTests.swift */; };
+		C2331EFDAD58225C1E0F84AB /* NotchMixerAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD802B7D8E6AC05A5C8FD4F2 /* NotchMixerAppDelegate.swift */; };
 		D7D8A37FF761D0E442C47AAD /* AppChannelProjector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF9D95FA5D8B21BB6BC145FC /* AppChannelProjector.swift */; };
 		D9376B954C64EFBBD1B6C9A9 /* MixerDSP.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 29B137480F9193617707ABB4 /* MixerDSP.cpp */; };
 		DB3D6482C1A020753D25BE81 /* HALAudioProcessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 938A0CD8917A854A2CE1C61A /* HALAudioProcessMonitor.swift */; };
@@ -48,6 +56,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		04E08375B90BC0594B33DE67 /* NotchIslandPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchIslandPresentationTests.swift; sourceTree = "<group>"; };
 		1A0A590ACC021025BAB188CA /* HALAudioOutputDevice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HALAudioOutputDevice.swift; sourceTree = "<group>"; };
 		1ADA6668BE7069170441F6E0 /* RealApplicationAudioTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealApplicationAudioTests.swift; sourceTree = "<group>"; };
 		23EDF9E1697DA37D81A798BA /* MixerChannelControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MixerChannelControl.swift; sourceTree = "<group>"; };
@@ -55,12 +64,15 @@
 		2BAD1D4E7AE5A08DD2F19FC8 /* NotchMixerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchMixerApp.swift; sourceTree = "<group>"; };
 		2EC4BD1D224D4242281892AD /* MixerDSPTests.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = MixerDSPTests.mm; sourceTree = "<group>"; };
 		364D74FCAB2FAE584B641915 /* NotchMixerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NotchMixerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		38264AE2B2618521AB68D9D2 /* NotchIslandView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchIslandView.swift; sourceTree = "<group>"; };
 		3A087176D60C2934588CE625 /* HALAudioProcessDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HALAudioProcessDiscovery.swift; sourceTree = "<group>"; };
 		40CDEBFDC9D01D932E669098 /* CoreAudioPropertyReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreAudioPropertyReader.swift; sourceTree = "<group>"; };
 		4745943BA7CB107BB1EA7D56 /* AppIconView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconView.swift; sourceTree = "<group>"; };
 		4BDE0C8DCE7C224FC5B877B9 /* MixerSettingsStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MixerSettingsStoreTests.swift; sourceTree = "<group>"; };
+		500A818692770665F187F795 /* NotchIslandHostingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchIslandHostingView.swift; sourceTree = "<group>"; };
 		5B2E938371816594A6AA737A /* HALAudioTopologyMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HALAudioTopologyMonitor.swift; sourceTree = "<group>"; };
 		68A0A925133606CD70C56C0E /* HALAudioProcessDiscoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HALAudioProcessDiscoveryTests.swift; sourceTree = "<group>"; };
+		71DBC78C83ED9D0DC6FF7097 /* NotchIslandWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchIslandWindowController.swift; sourceTree = "<group>"; };
 		7225ECCAF95A80CFD7044760 /* MenuBarContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarContentView.swift; sourceTree = "<group>"; };
 		794E162921C89C75DE7E30A6 /* NMAudioChannelEngine.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = NMAudioChannelEngine.h; sourceTree = "<group>"; };
 		7E610FDB8EEA69D3C5744243 /* AppModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModelTests.swift; sourceTree = "<group>"; };
@@ -73,11 +85,15 @@
 		A6F91A7C010C5AC4EC3BF35E /* AudioProcessSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioProcessSnapshot.swift; sourceTree = "<group>"; };
 		AC6A05F121B3C005EDB40BC5 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		AF9D95FA5D8B21BB6BC145FC /* AppChannelProjector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppChannelProjector.swift; sourceTree = "<group>"; };
+		BD802B7D8E6AC05A5C8FD4F2 /* NotchMixerAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchMixerAppDelegate.swift; sourceTree = "<group>"; };
 		C0BA119F2E19214F402A8614 /* Diagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Diagnostics.swift; sourceTree = "<group>"; };
 		C92ED8FACBD7567F1F4D9033 /* AppKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppKit.framework; path = System/Library/Frameworks/AppKit.framework; sourceTree = SDKROOT; };
+		C9CD9E7FBE8F830C505844D3 /* NotchScreenGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchScreenGeometry.swift; sourceTree = "<group>"; };
 		CBAA8E1CC95BCB8D564C5CC6 /* CoreAudio.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreAudio.framework; path = System/Library/Frameworks/CoreAudio.framework; sourceTree = SDKROOT; };
+		D0F32F734D5134EB2931080A /* NotchIslandPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchIslandPresentation.swift; sourceTree = "<group>"; };
 		D1BDC33D47AD1EFE75E08566 /* CoreAudioDiscoveryError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreAudioDiscoveryError.swift; sourceTree = "<group>"; };
 		E55FA3FB951679A396C8B90D /* MixerDSP.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = MixerDSP.hpp; sourceTree = "<group>"; };
+		E8D759D3129C1DC6D3D47539 /* NotchIslandShape.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchIslandShape.swift; sourceTree = "<group>"; };
 		F1A96A926F6F6327C68B305D /* NotchMixer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NotchMixer.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F3BBE1E1B0027F62533D8079 /* AudioTapIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioTapIntegrationTests.swift; sourceTree = "<group>"; };
 		FB12C2D811C1FBEC9B1FC29D /* AudioChannelEngineLifecycleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioChannelEngineLifecycleTests.swift; sourceTree = "<group>"; };
@@ -130,6 +146,7 @@
 			isa = PBXGroup;
 			children = (
 				DE2A30E4473EFE08E689879D /* MenuBarFallback */,
+				EBE57343CA1FE96BB2BB8290 /* NotchIsland */,
 			);
 			path = MixerUI;
 			sourceTree = "<group>";
@@ -149,6 +166,7 @@
 			children = (
 				AC6A05F121B3C005EDB40BC5 /* AppModel.swift */,
 				2BAD1D4E7AE5A08DD2F19FC8 /* NotchMixerApp.swift */,
+				BD802B7D8E6AC05A5C8FD4F2 /* NotchMixerAppDelegate.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -177,6 +195,19 @@
 				7225ECCAF95A80CFD7044760 /* MenuBarContentView.swift */,
 			);
 			path = MenuBarFallback;
+			sourceTree = "<group>";
+		};
+		EBE57343CA1FE96BB2BB8290 /* NotchIsland */ = {
+			isa = PBXGroup;
+			children = (
+				500A818692770665F187F795 /* NotchIslandHostingView.swift */,
+				D0F32F734D5134EB2931080A /* NotchIslandPresentation.swift */,
+				E8D759D3129C1DC6D3D47539 /* NotchIslandShape.swift */,
+				38264AE2B2618521AB68D9D2 /* NotchIslandView.swift */,
+				71DBC78C83ED9D0DC6FF7097 /* NotchIslandWindowController.swift */,
+				C9CD9E7FBE8F830C505844D3 /* NotchScreenGeometry.swift */,
+			);
+			path = NotchIsland;
 			sourceTree = "<group>";
 		};
 		EC95FB6CD017B8B1CB4AF3BE /* Products */ = {
@@ -216,6 +247,7 @@
 				68A0A925133606CD70C56C0E /* HALAudioProcessDiscoveryTests.swift */,
 				2EC4BD1D224D4242281892AD /* MixerDSPTests.mm */,
 				4BDE0C8DCE7C224FC5B877B9 /* MixerSettingsStoreTests.swift */,
+				04E08375B90BC0594B33DE67 /* NotchIslandPresentationTests.swift */,
 				1ADA6668BE7069170441F6E0 /* RealApplicationAudioTests.swift */,
 			);
 			path = NotchMixerTests;
@@ -350,7 +382,14 @@
 				9D91B25393E1962AFB8ADCF0 /* MixerChannelControl.swift in Sources */,
 				D9376B954C64EFBBD1B6C9A9 /* MixerDSP.cpp in Sources */,
 				A5EC0E9EC3661F6750FFAB84 /* NMAudioChannelEngine.mm in Sources */,
+				467AD7ACA8D0192FC7758345 /* NotchIslandHostingView.swift in Sources */,
+				2291EA19D508C5CCB5145BBC /* NotchIslandPresentation.swift in Sources */,
+				2F510D0DE6C7546116634B9D /* NotchIslandShape.swift in Sources */,
+				701B4C6E48E2DD4FBB527E77 /* NotchIslandView.swift in Sources */,
+				1A7BE9FC40B063875932448B /* NotchIslandWindowController.swift in Sources */,
 				104AA07A3EC8F1E41E67F3FC /* NotchMixerApp.swift in Sources */,
+				C2331EFDAD58225C1E0F84AB /* NotchMixerAppDelegate.swift in Sources */,
+				7B67F3CC73C365A29F82CB18 /* NotchScreenGeometry.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -365,6 +404,7 @@
 				B8945451DAD011DA5E6BAF1B /* HALAudioProcessDiscoveryTests.swift in Sources */,
 				84A6769B313B0334A02CA9F2 /* MixerDSPTests.mm in Sources */,
 				3F12BE643E9A0D1F91D3AC80 /* MixerSettingsStoreTests.swift in Sources */,
+				24E7773B1FC9BA062CB82726 /* NotchIslandPresentationTests.swift in Sources */,
 				658F103CF54E5E13AC3C89B4 /* RealApplicationAudioTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
