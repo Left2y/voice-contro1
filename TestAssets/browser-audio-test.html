@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Notch Mixer · Safari 音频验收</title>
+  <style>
+    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { min-height: 100vh; margin: 0; display: grid; place-items: center; background: #111318; color: #f6f7fb; }
+    main { width: min(560px, calc(100vw - 48px)); padding: 44px; border: 1px solid #343844; border-radius: 24px; background: #1b1e26; }
+    h1 { margin: 0 0 12px; font-size: 30px; }
+    p { color: #afb5c2; line-height: 1.6; }
+    button { margin-top: 18px; padding: 12px 18px; border: 0; border-radius: 999px; background: #7c9cff; color: #0b1020; font: inherit; font-weight: 700; cursor: pointer; }
+    output { display: block; margin-top: 18px; color: #7ee2a8; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Safari 音频验收</h1>
+    <p>持续播放 440 Hz + 660 Hz 低音量测试音，专用于验证 Notch Mixer 的浏览器独立音量、静音和恢复原声。</p>
+    <button id="toggle" type="button">开始播放</button>
+    <output id="status">当前：已停止</output>
+  </main>
+  <script>
+    let context;
+    let master;
+    const oscillators = [];
+    const button = document.querySelector('#toggle');
+    const status = document.querySelector('#status');
+
+    function stop() {
+      oscillators.splice(0).forEach((oscillator) => oscillator.stop());
+      context?.close();
+      context = undefined;
+      master = undefined;
+      button.textContent = '开始播放';
+      status.textContent = '当前：已停止';
+    }
+
+    async function start() {
+      context = new AudioContext();
+      master = context.createGain();
+      master.gain.value = 0.08;
+      master.connect(context.destination);
+      [440, 660].forEach((frequency) => {
+        const oscillator = context.createOscillator();
+        oscillator.type = frequency === 440 ? 'sine' : 'triangle';
+        oscillator.frequency.value = frequency;
+        oscillator.connect(master);
+        oscillator.start();
+        oscillators.push(oscillator);
+      });
+      await context.resume();
+      button.textContent = '停止播放';
+      status.textContent = '当前：正在播放 · Web Audio';
+    }
+
+    button.addEventListener('click', () => context ? stop() : start());
+    window.addEventListener('pagehide', stop);
+  </script>
+</body>
+</html>

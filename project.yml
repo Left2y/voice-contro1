@@ -49,6 +49,10 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cyleft.NotchMixer
         PRODUCT_NAME: NotchMixer
+        SWIFT_OBJC_BRIDGING_HEADER: NotchMixer/NotchMixer-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/NotchMixer/AudioCore/MixerDSP
+          - $(SRCROOT)/NotchMixer/AudioCore/TapGraph
         CODE_SIGN_STYLE: Automatic
         ENABLE_HARDENED_RUNTIME: true
         ENABLE_APP_SANDBOX: false
@@ -61,10 +65,13 @@ targets:
       - path: NotchMixerTests
     dependencies:
       - target: NotchMixer
+      - sdk: AVFoundation.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cyleft.NotchMixerTests
         GENERATE_INFOPLIST_FILE: true
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/NotchMixer/AudioCore/MixerDSP
 
 schemes:
   NotchMixer:
@@ -85,3 +92,27 @@ schemes:
       config: Debug
     archive:
       config: Release
+
+  NotchMixerAudioIntegration:
+    build:
+      targets:
+        NotchMixer: all
+        NotchMixerTests: [test]
+    test:
+      config: Debug
+      targets:
+        - NotchMixerTests
+      environmentVariables:
+        NOTCHMIXER_RUN_AUDIO_INTEGRATION: "1"
+
+  NotchMixerRealAppIntegration:
+    build:
+      targets:
+        NotchMixer: all
+        NotchMixerTests: [test]
+    test:
+      config: Debug
+      targets:
+        - NotchMixerTests
+      environmentVariables:
+        NOTCHMIXER_RUN_REAL_APP_INTEGRATION: "1"

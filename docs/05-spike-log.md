@@ -1,5 +1,49 @@
 # Notch Mixer Spike 执行日志
 
+## 2026-07-22：0.1.0 Alpha 首个可用版本
+
+### 完成的音频链路
+
+- 为每个逻辑应用创建私有 `CATapDescription` + 私有 Aggregate Device + IOProc。
+- 使用 `CATapMutedWhenTapped` 暂时屏蔽目标应用原输出，在实时回调中应用 0–100% Gain/Mute，再输出到当前物理设备。
+- DSP 回调不分配内存、不锁、不日志、不执行 Objective-C 消息；增益变化使用 12 ms ramp。
+- 聚合设备开启 Tap Auto Start，创建后等待输入/输出流就绪，IOProc 使用每通道独立的串行实时队列。
+- 通道启动从 MainActor 移到独立 actor；5 秒内未完成则 UI 回退原声，禁止并发重试，迟到返回后按反向顺序销毁资源。
+- 监听默认输出、Core Audio 服务重启、设备存活、采样率和流配置；拓扑变化使用 300 ms 防抖重建。
+- 每秒检查回调心跳；连续 3 次停滞后重建，重复失败两次则停止接管并恢复原声。
+- 菜单栏控制面已提供应用滑杆、静音、健康状态、重试、单路/全部恢复原声和诊断复制。
+
+### 验收结果
+
+| 验收项 | 结果 |
+|---|---|
+| Swift 6 严格并发 Debug 构建 | 通过 |
+| 常规测试 | 17 项，13 执行通过，4 项权限型集成测试按设计跳过 |
+| 单进程 Tap，25% + 静音 + 原声恢复 | 通过 |
+| 双进程 Tap，25% / 50% + 单路静音隔离 | 通过 |
+| 60 秒 soak，20% / 80% 循环切换 | 通过，回调 > 1,000，非法样本 0 |
+| Safari Web Audio 25% + QQ 音乐 50% | 通过 |
+| Safari 静音时 QQ 音乐保持 50% | 通过 |
+| 双应用恢复原声后仍在播放 | 通过 |
+| Release 通用二进制（arm64 + x86_64） | 通过 |
+| Xcode Static Analyzer | 通过 |
+
+实机环境：macOS 26.5.1 (25F80)，Xcode 26.6 (17F113)，Apple Silicon MacBook Pro，48 kHz，MacBook Pro 内置扬声器。
+
+### 本次发现并修复的故障
+
+1. 原同步 `AudioDeviceStart` 有一次阻塞约 182 秒，最终返回 `MACH_RCV_TIMED_OUT`；已通过后台 actor + 5 秒 UI 超时 + 迟到清理消除界面假死。
+2. 聚合设备初版会进入 `device hasn't been initialized`；修正 Tap UID、Auto Start、Drift Compensation、流就绪检查和实时队列后，真实双应用与 60 秒 soak 均通过。
+3. 恢复路径存在一次重复 `activate`；已移除，重建过程改为先序列销毁旧通道，再启动新通道。
+
+### 未完成的 Go 门槛
+
+- AirPods、HDMI、USB 声卡、黑洞/多输出设备矩阵。
+- 默认输出本身暴露输入通道时，Alpha 为防止麦克风反馈主动保持原声；待完成 Tap 输入缓冲的显式映射后再开放。
+- 默认输出和采样率热切换、睡眠/唤醒、Core Audio 服务重启实机验收。
+- 三个真实应用并发和 8 小时 soak。
+- 刘海展开窗、首次权限引导和分发/自动更新。
+
 ## 2026-07-22：Milestone 0 / Day 1 起步
 
 ### 已完成

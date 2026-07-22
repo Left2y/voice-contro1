@@ -1,5 +1,12 @@
 # Notch Mixer 开发路线图
 
+## 当前进度（2026-07-22）
+
+- Milestone 0：完成。
+- Milestone 1 核心闭环：完成单/双应用 Gain/Mute、原声回退、设备监听、心跳恢复、设置持久化和菜单栏控制面。
+- 实机基线：macOS 26.5.1，MacBook Pro 内置扬声器，Safari + QQ 音乐双应用验收通过，60 秒 soak 通过。
+- Milestone 1 剩余 Go 门槛：三应用、AirPods/HDMI/USB 及设备切换、睡眠唤醒、8 小时 soak。
+
 ## 总体原则
 
 开发顺序由风险决定，不由界面可见度决定：
