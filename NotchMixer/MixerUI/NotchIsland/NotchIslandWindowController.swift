@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import QuartzCore
 import SwiftUI
 
 final class NotchIslandWindow: NSWindow {
@@ -9,25 +10,16 @@ final class NotchIslandWindow: NSWindow {
 
 @MainActor
 final class NotchIslandWindowController {
-    static let hostSize = CGSize(width: 720, height: 560)
-
     let window: NSWindow
     let presentation: NotchIslandPresentation
 
     private let host: NotchIslandHostingView
-    private var globalMouseMonitor: Any?
-    private var localMouseMonitor: Any?
     private var localKeyMonitor: Any?
-    private var initialTrackingTimer: Timer?
     private var screenChangeObserver: NSObjectProtocol?
     private var sessionLockedObserver: NSObjectProtocol?
     private var sessionUnlockedObserver: NSObjectProtocol?
     private var subscriptions: Set<AnyCancellable> = []
-    private var hasReceivedMouseMovement = false
-    private var initialTrackingAttempts = 0
     private var isSessionLocked = false
-
-    private static let initialTrackingAttemptLimit = 30
 
     init(mixer: AppModel) {
         let screen = NotchDisplaySelector.targetScreen()
@@ -36,7 +28,7 @@ final class NotchIslandWindowController {
         )
 
         window = NotchIslandWindow(
-            contentRect: NSRect(origin: .zero, size: Self.hostSize),
+            contentRect: NSRect(origin: .zero, size: presentation.visibleSize),
             styleMask: [.borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -56,8 +48,7 @@ final class NotchIslandWindowController {
         window.hidesOnDeactivate = false
 
         host = NotchIslandHostingView(
-            rootView: NotchIslandView(mixer: mixer, presentation: presentation),
-            presentation: presentation
+            rootView: NotchIslandView(mixer: mixer, presentation: presentation)
         )
         host.autoresizingMask = [.width, .height]
         window.contentView = host
@@ -66,7 +57,7 @@ final class NotchIslandWindowController {
             .combineLatest(presentation.$geometry, presentation.$channelCount)
             .sink { [weak self] _, _, _ in
                 Task { @MainActor in
-                    self?.updateMousePassThrough()
+                    self?.updateWindowFrame(animated: true)
                 }
             }
             .store(in: &subscriptions)
@@ -91,13 +82,13 @@ final class NotchIslandWindowController {
         withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
             presentation.expand()
         }
+        updateWindowFrame(animated: true)
+        window.ignoresMouseEvents = false
         window.orderFrontRegardless()
         window.makeKey()
-        updateMousePassThrough()
     }
 
     func invalidate() {
-        uninstallMouseTracking()
         if let monitor = localKeyMonitor { NSEvent.removeMonitor(monitor) }
         localKeyMonitor = nil
 
@@ -116,57 +107,6 @@ final class NotchIslandWindowController {
         window.orderOut(nil)
     }
 
-    private func installMouseTracking() {
-        guard globalMouseMonitor == nil, localMouseMonitor == nil else { return }
-        window.ignoresMouseEvents = true
-        hasReceivedMouseMovement = false
-        initialTrackingAttempts = 0
-
-        let handler: (NSEvent) -> Void = { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.hasReceivedMouseMovement = true
-                self.initialTrackingTimer?.invalidate()
-                self.initialTrackingTimer = nil
-                self.updateMousePassThrough()
-            }
-        }
-
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.mouseMoved],
-            handler: handler
-        )
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { event in
-            handler(event)
-            return event
-        }
-
-        initialTrackingTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.initialTrackingAttempts += 1
-                self.updateMousePassThrough()
-                if self.hasReceivedMouseMovement
-                    || self.initialTrackingAttempts >= Self.initialTrackingAttemptLimit {
-                    self.initialTrackingTimer?.invalidate()
-                    self.initialTrackingTimer = nil
-                }
-            }
-        }
-    }
-
-    private func uninstallMouseTracking() {
-        if let monitor = globalMouseMonitor { NSEvent.removeMonitor(monitor) }
-        if let monitor = localMouseMonitor { NSEvent.removeMonitor(monitor) }
-        globalMouseMonitor = nil
-        localMouseMonitor = nil
-        initialTrackingTimer?.invalidate()
-        initialTrackingTimer = nil
-        initialTrackingAttempts = 0
-        hasReceivedMouseMovement = false
-        window.ignoresMouseEvents = true
-    }
-
     private func installKeyboardHandling() {
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard event.keyCode == 53 else { return event }
@@ -177,25 +117,6 @@ final class NotchIslandWindowController {
                 }
             }
             return nil
-        }
-    }
-
-    private func updateMousePassThrough() {
-        let activeSize = presentation.visibleSize
-        let activeFrame = NSRect(
-            x: window.frame.midX - activeSize.width / 2,
-            y: window.frame.maxY - activeSize.height,
-            width: activeSize.width,
-            height: activeSize.height
-        )
-        let mouseLocation = NSEvent.mouseLocation
-        let localPoint = CGPoint(
-            x: mouseLocation.x - activeFrame.minX,
-            y: activeFrame.maxY - mouseLocation.y
-        )
-        let cursorIsInside = NotchIslandHitRegion.contains(localPoint, size: activeSize)
-        if window.ignoresMouseEvents == cursorIsInside {
-            window.ignoresMouseEvents = !cursorIsInside
         }
     }
 
@@ -220,7 +141,6 @@ final class NotchIslandWindowController {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.isSessionLocked = true
-                self?.uninstallMouseTracking()
                 self?.window.orderOut(nil)
             }
         }
@@ -239,34 +159,52 @@ final class NotchIslandWindowController {
 
     private func repositionForCurrentScreen() {
         guard let screen = NotchDisplaySelector.targetScreen() else {
-            uninstallMouseTracking()
             window.orderOut(nil)
             return
         }
         let geometry = NotchScreenGeometry.detect(on: screen)
         presentation.updateGeometry(geometry)
-
-        let size = Self.hostSize
-        let screenFrame = screen.frame
-        window.setFrame(
-            NSRect(
-                x: screenFrame.midX - size.width / 2,
-                y: screenFrame.maxY - size.height,
-                width: size.width,
-                height: size.height
-            ),
-            display: true
-        )
+        updateWindowFrame(on: screen, animated: false)
         if NotchIslandVisibility.shouldShow(
             geometry: geometry,
             isSessionLocked: isSessionLocked
         ) {
-            installMouseTracking()
+            window.ignoresMouseEvents = false
             window.orderFrontRegardless()
         } else {
-            uninstallMouseTracking()
             window.orderOut(nil)
         }
-        updateMousePassThrough()
+    }
+
+    private func updateWindowFrame(animated: Bool) {
+        guard let screen = NotchDisplaySelector.targetScreen() else { return }
+        updateWindowFrame(on: screen, animated: animated)
+    }
+
+    private func updateWindowFrame(on screen: NSScreen, animated: Bool) {
+        let size = presentation.visibleSize
+        let screenFrame = screen.frame
+        let targetFrame = NSRect(
+            x: screenFrame.midX - size.width / 2,
+            y: screenFrame.maxY - size.height,
+            width: size.width,
+            height: size.height
+        )
+        guard window.frame != targetFrame else { return }
+
+        if animated, window.isVisible {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.24
+                context.timingFunction = CAMediaTimingFunction(
+                    controlPoints: 0.22,
+                    0.78,
+                    0.24,
+                    1
+                )
+                window.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            window.setFrame(targetFrame, display: true)
+        }
     }
 }
