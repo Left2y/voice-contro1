@@ -100,7 +100,7 @@ struct MenuBarContentView: View {
                     model.toggleMute(for: channel)
                 } label: {
                     Image(systemName: control.isMuted ? "speaker.slash.fill" : speakerSymbol(for: control.volume))
-                        .frame(width: 18)
+                        .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.borderless)
                 .help(control.isMuted ? "取消静音" : "静音此应用")

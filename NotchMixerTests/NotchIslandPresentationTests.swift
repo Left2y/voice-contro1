@@ -45,6 +45,42 @@ final class NotchScreenGeometryTests: XCTestCase {
         XCTAssertEqual(geometry.notchWidth, 200)
         XCTAssertTrue(geometry.hasPhysicalNotch)
     }
+
+    func testIslandVisibilityRequiresPhysicalNotchAndUnlockedSession() {
+        let notch = NotchScreenGeometry(
+            notchWidth: 200,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+        let noNotch = NotchScreenGeometry(
+            notchWidth: 148,
+            notchHeight: 25,
+            hasPhysicalNotch: false
+        )
+
+        XCTAssertTrue(NotchIslandVisibility.shouldShow(geometry: notch, isSessionLocked: false))
+        XCTAssertFalse(NotchIslandVisibility.shouldShow(geometry: notch, isSessionLocked: true))
+        XCTAssertFalse(NotchIslandVisibility.shouldShow(geometry: noNotch, isSessionLocked: false))
+    }
+
+    func testIslandHitRegionExcludesTransparentRoundedCorners() {
+        let size = CGSize(width: 468, height: 252)
+
+        XCTAssertTrue(
+            NotchIslandHitRegion.contains(
+                CGPoint(x: size.width / 2, y: size.height / 2),
+                size: size
+            )
+        )
+        XCTAssertFalse(NotchIslandHitRegion.contains(CGPoint(x: 1, y: 1), size: size))
+        XCTAssertFalse(
+            NotchIslandHitRegion.contains(
+                CGPoint(x: 1, y: size.height - 1),
+                size: size
+            )
+        )
+        XCTAssertFalse(NotchIslandHitRegion.contains(CGPoint(x: -1, y: 20), size: size))
+    }
 }
 
 @MainActor

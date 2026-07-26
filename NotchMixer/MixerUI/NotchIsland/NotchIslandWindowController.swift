@@ -24,6 +24,10 @@ final class NotchIslandWindowController {
     private var sessionUnlockedObserver: NSObjectProtocol?
     private var subscriptions: Set<AnyCancellable> = []
     private var hasReceivedMouseMovement = false
+    private var initialTrackingAttempts = 0
+    private var isSessionLocked = false
+
+    private static let initialTrackingAttemptLimit = 30
 
     init(mixer: AppModel) {
         let screen = NotchDisplaySelector.targetScreen()
@@ -69,20 +73,32 @@ final class NotchIslandWindowController {
     }
 
     func show() {
-        repositionForCurrentScreen()
-        window.orderFrontRegardless()
-        installMouseTracking()
         installKeyboardHandling()
         observeScreenChanges()
         observeSessionState()
+        repositionForCurrentScreen()
+    }
+
+    func revealForLaunch() {
+        repositionForCurrentScreen()
+        guard NotchIslandVisibility.shouldShow(
+            geometry: presentation.geometry,
+            isSessionLocked: isSessionLocked
+        ) else {
+            return
+        }
+
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+            presentation.expand()
+        }
+        window.orderFrontRegardless()
+        window.makeKey()
+        updateMousePassThrough()
     }
 
     func invalidate() {
-        if let monitor = globalMouseMonitor { NSEvent.removeMonitor(monitor) }
-        if let monitor = localMouseMonitor { NSEvent.removeMonitor(monitor) }
+        uninstallMouseTracking()
         if let monitor = localKeyMonitor { NSEvent.removeMonitor(monitor) }
-        globalMouseMonitor = nil
-        localMouseMonitor = nil
         localKeyMonitor = nil
 
         if let observer = screenChangeObserver { NotificationCenter.default.removeObserver(observer) }
@@ -96,14 +112,15 @@ final class NotchIslandWindowController {
         sessionLockedObserver = nil
         sessionUnlockedObserver = nil
 
-        initialTrackingTimer?.invalidate()
-        initialTrackingTimer = nil
         subscriptions.removeAll()
         window.orderOut(nil)
     }
 
     private func installMouseTracking() {
+        guard globalMouseMonitor == nil, localMouseMonitor == nil else { return }
         window.ignoresMouseEvents = true
+        hasReceivedMouseMovement = false
+        initialTrackingAttempts = 0
 
         let handler: (NSEvent) -> Void = { [weak self] _ in
             Task { @MainActor in
@@ -127,13 +144,27 @@ final class NotchIslandWindowController {
         initialTrackingTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.initialTrackingAttempts += 1
                 self.updateMousePassThrough()
-                if self.hasReceivedMouseMovement {
+                if self.hasReceivedMouseMovement
+                    || self.initialTrackingAttempts >= Self.initialTrackingAttemptLimit {
                     self.initialTrackingTimer?.invalidate()
                     self.initialTrackingTimer = nil
                 }
             }
         }
+    }
+
+    private func uninstallMouseTracking() {
+        if let monitor = globalMouseMonitor { NSEvent.removeMonitor(monitor) }
+        if let monitor = localMouseMonitor { NSEvent.removeMonitor(monitor) }
+        globalMouseMonitor = nil
+        localMouseMonitor = nil
+        initialTrackingTimer?.invalidate()
+        initialTrackingTimer = nil
+        initialTrackingAttempts = 0
+        hasReceivedMouseMovement = false
+        window.ignoresMouseEvents = true
     }
 
     private func installKeyboardHandling() {
@@ -157,7 +188,12 @@ final class NotchIslandWindowController {
             width: activeSize.width,
             height: activeSize.height
         )
-        let cursorIsInside = activeFrame.contains(NSEvent.mouseLocation)
+        let mouseLocation = NSEvent.mouseLocation
+        let localPoint = CGPoint(
+            x: mouseLocation.x - activeFrame.minX,
+            y: activeFrame.maxY - mouseLocation.y
+        )
+        let cursorIsInside = NotchIslandHitRegion.contains(localPoint, size: activeSize)
         if window.ignoresMouseEvents == cursorIsInside {
             window.ignoresMouseEvents = !cursorIsInside
         }
@@ -182,7 +218,11 @@ final class NotchIslandWindowController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.window.orderOut(nil) }
+            Task { @MainActor in
+                self?.isSessionLocked = true
+                self?.uninstallMouseTracking()
+                self?.window.orderOut(nil)
+            }
         }
         sessionUnlockedObserver = center.addObserver(
             forName: NSNotification.Name("com.apple.screenIsUnlocked"),
@@ -191,15 +231,20 @@ final class NotchIslandWindowController {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.isSessionLocked = false
                 self.repositionForCurrentScreen()
-                self.window.orderFrontRegardless()
             }
         }
     }
 
     private func repositionForCurrentScreen() {
-        guard let screen = NotchDisplaySelector.targetScreen() else { return }
-        presentation.updateGeometry(NotchScreenGeometry.detect(on: screen))
+        guard let screen = NotchDisplaySelector.targetScreen() else {
+            uninstallMouseTracking()
+            window.orderOut(nil)
+            return
+        }
+        let geometry = NotchScreenGeometry.detect(on: screen)
+        presentation.updateGeometry(geometry)
 
         let size = Self.hostSize
         let screenFrame = screen.frame
@@ -212,6 +257,16 @@ final class NotchIslandWindowController {
             ),
             display: true
         )
+        if NotchIslandVisibility.shouldShow(
+            geometry: geometry,
+            isSessionLocked: isSessionLocked
+        ) {
+            installMouseTracking()
+            window.orderFrontRegardless()
+        } else {
+            uninstallMouseTracking()
+            window.orderOut(nil)
+        }
         updateMousePassThrough()
     }
 }

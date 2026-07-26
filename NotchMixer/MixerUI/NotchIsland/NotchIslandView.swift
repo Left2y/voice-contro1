@@ -5,6 +5,9 @@ struct NotchIslandView: View {
     @ObservedObject var mixer: AppModel
     @ObservedObject var presentation: NotchIslandPresentation
 
+    @State private var diagnosticsCopied = false
+    @State private var diagnosticsResetTask: Task<Void, Never>?
+
     private let accent = Color(red: 0.35, green: 0.86, blue: 0.72)
 
     var body: some View {
@@ -26,6 +29,10 @@ struct NotchIslandView: View {
             withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                 presentation.hoverChanged(inside)
             }
+        }
+        .onDisappear {
+            diagnosticsResetTask?.cancel()
+            diagnosticsResetTask = nil
         }
     }
 
@@ -78,7 +85,7 @@ struct NotchIslandView: View {
             Circle()
                 .fill(mixer.hasRunningOutput ? accent : Color.white.opacity(0.3))
                 .frame(width: 6, height: 6)
-            Text("\(mixer.runningOutputCount)")
+            Text("\(mixer.runningOutputCount) 路")
                 .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.82))
         }
@@ -146,7 +153,7 @@ struct NotchIslandView: View {
                     Button(action: presentation.collapse) {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 10, weight: .bold))
-                            .frame(width: 25, height: 20)
+                            .frame(width: 32, height: 24)
                             .background(Color.white.opacity(0.08), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -268,13 +275,16 @@ struct NotchIslandView: View {
                     Text(healthLabel(control.health))
                         .font(.system(size: 9, weight: .medium, design: .rounded))
                         .foregroundStyle(healthColor(control.health))
-                        .lineLimit(1)
+                        .lineLimit(2)
                 }
                 Spacer(minLength: 8)
-                Text(control.isMuted ? "静音" : "\(Int(control.volume * 100))%")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(control.isMuted ? Color.orange : Color.white.opacity(0.52))
-                    .frame(width: 38, alignment: .trailing)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(control.isMuted ? "静音" : "\(Int(control.volume * 100))%")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(control.isMuted ? Color.orange : Color.white.opacity(0.62))
+                    peakMeter(control.peak)
+                }
+                .frame(width: 38, alignment: .trailing)
             }
 
             HStack(spacing: 10) {
@@ -284,23 +294,29 @@ struct NotchIslandView: View {
                     Image(systemName: control.isMuted ? "speaker.slash.fill" : speakerSymbol(for: control.volume))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(control.isMuted ? Color.orange : Color.white.opacity(0.72))
-                        .frame(width: 24, height: 24)
+                        .frame(width: 32, height: 32)
                         .background(Color.white.opacity(0.07), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(control.isMuted ? "取消静音 \(channel.displayName)" : "静音 \(channel.displayName)")
 
-                Slider(
-                    value: Binding(
-                        get: { Double(mixer.control(for: channel).volume) },
-                        set: { mixer.setVolume(Float($0), for: channel) }
-                    ),
-                    in: 0...1
-                )
-                .tint(accent)
-                .accessibilityLabel("\(channel.displayName) 音量")
-
-                peakMeter(control.peak)
+                ZStack {
+                    Capsule()
+                        .fill(Color.white.opacity(0.16))
+                        .frame(height: 4)
+                        .accessibilityHidden(true)
+                    Slider(
+                        value: Binding(
+                            get: { Double(mixer.control(for: channel).volume) },
+                            set: { mixer.setVolume(Float($0), for: channel) }
+                        ),
+                        in: 0...1
+                    )
+                    .tint(accent)
+                    .accessibilityLabel("\(channel.displayName) 音量")
+                    .accessibilityValue("\(Int(control.volume * 100))%")
+                }
+                .frame(minHeight: 24)
             }
 
             if case .failed = control.health {
@@ -330,7 +346,7 @@ struct NotchIslandView: View {
                     .frame(width: proxy.size.width * CGFloat(min(max(peak, 0), 1)))
             }
         }
-        .frame(width: 34, height: 3)
+        .frame(width: 38, height: 3)
         .accessibilityHidden(true)
     }
 
@@ -338,22 +354,36 @@ struct NotchIslandView: View {
         HStack(spacing: 14) {
             Text(mixer.outputDeviceName)
                 .font(.system(size: 9, weight: .medium, design: .rounded))
-                .foregroundStyle(.white.opacity(0.34))
+                .foregroundStyle(.white.opacity(0.5))
                 .lineLimit(1)
             Spacer()
-            Button("复制诊断") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(mixer.diagnosticsReport(), forType: .string)
+            Button {
+                copyDiagnostics()
+            } label: {
+                Label(
+                    diagnosticsCopied ? "已复制" : "复制诊断",
+                    systemImage: diagnosticsCopied ? "checkmark" : "doc.on.doc"
+                )
+                .labelStyle(.titleAndIcon)
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .background(Color.white.opacity(diagnosticsCopied ? 0.1 : 0.06), in: Capsule())
             }
             .buttonStyle(.plain)
+            .foregroundStyle(diagnosticsCopied ? accent : Color.white.opacity(0.64))
+            .accessibilityLabel(diagnosticsCopied ? "诊断已复制" : "复制诊断")
             if mixer.hasControlledChannels {
-                Button("全部原声", action: mixer.restoreAllNative)
+                Button(action: mixer.restoreAllNative) {
+                    Text("全部原声")
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(Color.orange.opacity(0.1), in: Capsule())
+                }
                     .buttonStyle(.plain)
-                    .foregroundStyle(Color.orange.opacity(0.86))
+                    .foregroundStyle(Color.orange.opacity(0.96))
             }
         }
         .font(.system(size: 9, weight: .semibold, design: .rounded))
-        .foregroundStyle(.white.opacity(0.48))
         .padding(.horizontal, 22)
         .frame(height: 48)
     }
@@ -425,6 +455,19 @@ struct NotchIslandView: View {
         case .starting, .recovering: .blue.opacity(0.9)
         case .active: accent
         case .failed: .orange
+        }
+    }
+
+    private func copyDiagnostics() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(mixer.diagnosticsReport(), forType: .string)
+        diagnosticsCopied = true
+        diagnosticsResetTask?.cancel()
+        diagnosticsResetTask = Task {
+            try? await Task.sleep(for: .milliseconds(1_500))
+            guard !Task.isCancelled else { return }
+            diagnosticsCopied = false
+            diagnosticsResetTask = nil
         }
     }
 }

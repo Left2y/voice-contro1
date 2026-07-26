@@ -21,6 +21,32 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(report.contains("health=native"))
     }
 
+    func testDuplicateInstanceCanLoadSettingsWithoutRestoringAudioTaps() {
+        let discovery = StaticAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 103,
+                processID: 1_003,
+                bundleID: "com.example.music",
+                displayName: "Music",
+                isRunningOutput: true
+            )
+        ])
+        let settings = StaticMixerSettingsStore(settings: [
+            "com.example.music": StoredMixerSetting(volume: 0.55, isMuted: false, isEnabled: true)
+        ])
+
+        let model = AppModel(
+            discovery: discovery,
+            settingsStore: settings,
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+
+        XCTAssertFalse(model.hasControlledChannels)
+        XCTAssertEqual(model.control(for: model.visibleChannels[0]).health, .native)
+        XCTAssertEqual(model.control(for: model.visibleChannels[0]).volume, 0.55)
+    }
+
     private func makeModel() -> AppModel {
         let discovery = StaticAudioProcessDiscovery(processes: [
             AudioProcessSnapshot(

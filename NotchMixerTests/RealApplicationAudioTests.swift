@@ -19,12 +19,13 @@ final class RealApplicationAudioTests: XCTestCase {
             liveChannels.first(where: isQQMusic),
             "QQ Music must be playing a track."
         )
-        let settings = VolatileMixerSettingsStore()
-        let model = AppModel(
-            discovery: discovery,
-            settingsStore: settings,
-            startsMonitoring: false
+        let appDelegate = try XCTUnwrap(
+            NotchMixerAppDelegate.current,
+            "The integration test must run inside the NotchMixer app host."
         )
+        let model = appDelegate.model
+        model.restoreAllNative()
+        model.refresh()
         defer { model.restoreAllNative() }
 
         model.setVolume(0.25, for: safari)
@@ -141,18 +142,6 @@ final class RealApplicationAudioTests: XCTestCase {
     private func failureMessage(_ health: MixerChannelHealth) -> String? {
         guard case let .failed(message) = health else { return nil }
         return message
-    }
-}
-
-private final class VolatileMixerSettingsStore: MixerSettingsStoring {
-    private var settings: [String: StoredMixerSetting] = [:]
-
-    func load() -> [String: StoredMixerSetting] {
-        settings
-    }
-
-    func save(_ settings: [String: StoredMixerSetting]) {
-        self.settings = settings
     }
 }
 

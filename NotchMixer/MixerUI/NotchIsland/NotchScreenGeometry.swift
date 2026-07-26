@@ -60,6 +60,15 @@ struct NotchScreenGeometry: Equatable, Sendable {
     }
 }
 
+enum NotchIslandVisibility {
+    static func shouldShow(
+        geometry: NotchScreenGeometry,
+        isSessionLocked: Bool
+    ) -> Bool {
+        geometry.hasPhysicalNotch && !isSessionLocked
+    }
+}
+
 @MainActor
 enum NotchDisplaySelector {
     static func targetScreen(from screens: [NSScreen] = NSScreen.screens) -> NSScreen? {

@@ -26,7 +26,11 @@ final class NotchIslandHostingView: NSHostingView<NotchIslandView> {
             width: size.width,
             height: size.height
         )
-        return activeRect.contains(point) ? super.hitTest(point) : nil
+        let localPoint = CGPoint(
+            x: point.x - activeRect.minX,
+            y: isFlipped ? point.y - activeRect.minY : activeRect.maxY - point.y
+        )
+        return NotchIslandHitRegion.contains(localPoint, size: size) ? super.hitTest(point) : nil
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {

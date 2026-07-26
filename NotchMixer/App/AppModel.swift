@@ -14,6 +14,7 @@ final class AppModel: ObservableObject {
     private let processMonitor: HALAudioProcessMonitor
     private let topologyMonitor: HALAudioTopologyMonitor
     private let settingsStore: any MixerSettingsStoring
+    private let restoresStoredChannels: Bool
     private var storedSettings: [String: StoredMixerSetting]
     private var activeChannels: [String: ActiveChannel] = [:]
     private var pendingStarts: [String: PendingChannelStart] = [:]
@@ -26,12 +27,14 @@ final class AppModel: ObservableObject {
         processMonitor: HALAudioProcessMonitor = HALAudioProcessMonitor(),
         topologyMonitor: HALAudioTopologyMonitor = HALAudioTopologyMonitor(),
         settingsStore: any MixerSettingsStoring = UserDefaultsMixerSettingsStore(),
-        startsMonitoring: Bool = true
+        startsMonitoring: Bool = true,
+        restoresStoredChannels: Bool = true
     ) {
         self.discovery = discovery
         self.processMonitor = processMonitor
         self.topologyMonitor = topologyMonitor
         self.settingsStore = settingsStore
+        self.restoresStoredChannels = restoresStoredChannels
         storedSettings = settingsStore.load()
         refresh()
         if startsMonitoring {
@@ -54,7 +57,8 @@ final class AppModel: ObservableObject {
 
     var hasControlledChannels: Bool {
         !activeChannels.isEmpty
-            || pendingStarts.values.contains(where: { !$0.timedOut && !$0.cancelled })
+            || pendingStarts.values.contains(where: { !$0.cancelled })
+            || !rebuildTasks.isEmpty
     }
 
     var visibleChannels: [AppChannelSnapshot] {
@@ -96,7 +100,9 @@ final class AppModel: ObservableObject {
             channels = projectedChannels
             outputDeviceName = HALAudioOutputDevice.currentName() ?? "系统默认输出"
             initializeControls(for: projectedChannels)
-            reconcileActiveChannels(with: projectedChannels)
+            if restoresStoredChannels {
+                reconcileActiveChannels(with: projectedChannels)
+            }
             lastUpdatedAt = Date()
             errorMessage = nil
             Diagnostics.discovery.info(

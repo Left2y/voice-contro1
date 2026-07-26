@@ -35,3 +35,12 @@ struct NotchIslandShape: Shape {
         return path
     }
 }
+
+enum NotchIslandHitRegion {
+    static func contains(_ point: CGPoint, size: CGSize) -> Bool {
+        guard size.width > 0, size.height > 0 else { return false }
+        let rect = CGRect(origin: .zero, size: size)
+        guard rect.contains(point) else { return false }
+        return NotchIslandShape().path(in: rect).contains(point)
+    }
+}
