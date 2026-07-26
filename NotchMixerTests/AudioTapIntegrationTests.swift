@@ -75,48 +75,54 @@ final class AudioTapIntegrationTests: XCTestCase {
 
         let firstProcessID = try waitForAudioProcessObjectID(pid: firstPlayer.processIdentifier)
         let secondProcessID = try waitForAudioProcessObjectID(pid: secondPlayer.processIdentifier)
-        let firstEngine = NMAudioChannelEngine()
-        let secondEngine = NMAudioChannelEngine()
-        defer {
-            firstEngine.stopImmediately()
-            secondEngine.stopImmediately()
-        }
+        let graph = NMAudioGraphEngine()
+        defer { graph.stopImmediately() }
 
-        try firstEngine.start(
+        try graph.addChannel(
             channelID: "integration.first",
             processObjectIDs: [NSNumber(value: firstProcessID)],
             volume: 0.25,
             muted: false
         )
-        try secondEngine.start(
+        try graph.addChannel(
             channelID: "integration.second",
             processObjectIDs: [NSNumber(value: secondProcessID)],
             volume: 0.5,
             muted: false
         )
 
-        let firstMetrics = try waitForAudioCallbacks(engine: firstEngine)
-        let secondMetrics = try waitForAudioCallbacks(engine: secondEngine)
+        let firstMetrics = try waitForAudioCallbacks(
+            graph: graph,
+            channelID: "integration.first"
+        )
+        let secondMetrics = try waitForAudioCallbacks(
+            graph: graph,
+            channelID: "integration.second"
+        )
         XCTAssertEqual(firstMetrics.outputPeak / firstMetrics.inputPeak, 0.25, accuracy: 0.04)
         XCTAssertEqual(secondMetrics.outputPeak / secondMetrics.inputPeak, 0.5, accuracy: 0.04)
 
-        firstEngine.isMuted = true
-        _ = try waitForAudioMetrics(engine: firstEngine) { candidate in
+        graph.setControl(volume: 0.25, muted: true, channelID: "integration.first")
+        _ = try waitForAudioMetrics(graph: graph, channelID: "integration.first") { candidate in
             candidate.callbackCount > firstMetrics.callbackCount + 4
                 && candidate.inputPeak > 0.1
                 && candidate.outputPeak < 0.001
         }
-        let secondAfterMute = try waitForAudioMetrics(engine: secondEngine) { candidate in
+        let secondAfterMute = try waitForAudioMetrics(
+            graph: graph,
+            channelID: "integration.second"
+        ) { candidate in
             candidate.callbackCount > secondMetrics.callbackCount + 4
                 && candidate.inputPeak > 0.1
         }
         XCTAssertEqual(secondAfterMute.outputPeak / secondAfterMute.inputPeak, 0.5, accuracy: 0.04)
 
-        firstEngine.stopGracefully()
+        graph.removeChannel(channelID: "integration.first", gracefully: true)
         XCTAssertTrue(firstPlayer.isRunning)
-        XCTAssertTrue(secondEngine.isRunning)
+        XCTAssertTrue(graph.isRunning)
         XCTAssertTrue(secondPlayer.isRunning)
-        secondEngine.stopGracefully()
+        graph.removeChannel(channelID: "integration.second", gracefully: true)
+        XCTAssertFalse(graph.isRunning)
         XCTAssertTrue(secondPlayer.isRunning)
     }
 
@@ -219,6 +225,37 @@ final class AudioTapIntegrationTests: XCTestCase {
         )
     }
 
+    private func waitForAudioCallbacks(
+        graph: NMAudioGraphEngine,
+        channelID: String
+    ) throws -> NMAudioChannelMetrics {
+        try waitForAudioMetrics(graph: graph, channelID: channelID) { metrics in
+            metrics.callbackCount > 4 && metrics.inputPeak > 0.1
+        }
+    }
+
+    private func waitForAudioMetrics(
+        graph: NMAudioGraphEngine,
+        channelID: String,
+        predicate: (NMAudioChannelMetrics) -> Bool
+    ) throws -> NMAudioChannelMetrics {
+        let deadline = Date().addingTimeInterval(8)
+        var lastMetrics = graph.metrics(channelID: channelID)
+        repeat {
+            let metrics = graph.metrics(channelID: channelID)
+            lastMetrics = metrics
+            if predicate(metrics) {
+                return metrics
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        } while Date() < deadline
+        throw IntegrationError.timedOutWaitingForCallbacks(
+            callbackCount: lastMetrics.callbackCount,
+            inputPeak: lastMetrics.inputPeak,
+            outputPeak: lastMetrics.outputPeak
+        )
+    }
+
     private func startPlayer(url: URL) throws -> Process {
         let player = Process()
         player.executableURL = URL(filePath: "/usr/bin/afplay")
@@ -245,6 +282,11 @@ final class AudioTapIntegrationTests: XCTestCase {
         let framesPerChunk: AVAudioFrameCount = 4_800
         let totalFrames = Int(sampleRate * duration)
         var writtenFrames = 0
+        let phaseStep = 2 * Double.pi * 440 / sampleRate
+        let phaseStepSine = sin(phaseStep)
+        let phaseStepCosine = cos(phaseStep)
+        var oscillatorSine = 0.0
+        var oscillatorCosine = 1.0
 
         while writtenFrames < totalFrames {
             let frameCount = min(Int(framesPerChunk), totalFrames - writtenFrames)
@@ -255,11 +297,15 @@ final class AudioTapIntegrationTests: XCTestCase {
             buffer.frameLength = AVAudioFrameCount(frameCount)
             let channelData = try XCTUnwrap(buffer.floatChannelData)
             for frame in 0..<frameCount {
-                let time = Double(writtenFrames + frame) / sampleRate
-                let sample = Float(sin(2 * Double.pi * 440 * time) * 0.5)
+                let sample = Float(oscillatorSine * 0.5)
                 for channel in 0..<Int(channelCount) {
                     channelData[channel][frame] = sample
                 }
+                let nextSine = oscillatorSine * phaseStepCosine
+                    + oscillatorCosine * phaseStepSine
+                oscillatorCosine = oscillatorCosine * phaseStepCosine
+                    - oscillatorSine * phaseStepSine
+                oscillatorSine = nextSine
             }
             try file.write(from: buffer)
             writtenFrames += frameCount

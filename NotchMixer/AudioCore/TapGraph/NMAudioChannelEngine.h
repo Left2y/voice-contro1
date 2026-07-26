@@ -9,6 +9,28 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) uint64_t invalidSampleCount;
 @property(nonatomic, readonly) float inputPeak;
 @property(nonatomic, readonly) float outputPeak;
+@property(nonatomic, readonly) float inputRMS;
+@property(nonatomic, readonly) float outputRMS;
+
+@end
+
+@interface NMAudioGraphEngine : NSObject
+
+@property(nonatomic, readonly, getter=isRunning) BOOL running;
+
+- (BOOL)addChannelWithID:(NSString*)channelID
+        processObjectIDs:(NSArray<NSNumber*>*)processObjectIDs
+                  volume:(float)volume
+                   muted:(BOOL)muted
+                   error:(NSError* _Nullable* _Nullable)error
+    NS_SWIFT_NAME(addChannel(channelID:processObjectIDs:volume:muted:));
+- (void)setVolume:(float)volume muted:(BOOL)muted forChannelID:(NSString*)channelID
+    NS_SWIFT_NAME(setControl(volume:muted:channelID:));
+- (NMAudioChannelMetrics*)metricsForChannelID:(NSString*)channelID
+    NS_SWIFT_NAME(metrics(channelID:));
+- (void)removeChannelWithID:(NSString*)channelID gracefully:(BOOL)gracefully
+    NS_SWIFT_NAME(removeChannel(channelID:gracefully:));
+- (void)stopImmediately;
 
 @end
 

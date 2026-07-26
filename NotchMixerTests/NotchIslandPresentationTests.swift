@@ -65,6 +65,7 @@ final class NotchScreenGeometryTests: XCTestCase {
 
     func testIslandHitRegionExcludesTransparentRoundedCorners() {
         let size = CGSize(width: 468, height: 252)
+        let curl = NotchIslandShape.topCurl
 
         XCTAssertTrue(
             NotchIslandHitRegion.contains(
@@ -73,6 +74,18 @@ final class NotchScreenGeometryTests: XCTestCase {
             )
         )
         XCTAssertFalse(NotchIslandHitRegion.contains(CGPoint(x: 1, y: 1), size: size))
+        XCTAssertTrue(
+            NotchIslandHitRegion.contains(
+                CGPoint(x: curl, y: 1),
+                size: size
+            )
+        )
+        XCTAssertFalse(
+            NotchIslandHitRegion.contains(
+                CGPoint(x: 1, y: curl + 1),
+                size: size
+            )
+        )
         XCTAssertFalse(
             NotchIslandHitRegion.contains(
                 CGPoint(x: 1, y: size.height - 1),
@@ -80,6 +93,33 @@ final class NotchScreenGeometryTests: XCTestCase {
             )
         )
         XCTAssertFalse(NotchIslandHitRegion.contains(CGPoint(x: -1, y: 20), size: size))
+    }
+
+    func testIslandHitRegionCentersSurfaceInsideFixedWindow() {
+        let container = CGSize(width: 500, height: 480)
+        let surface = CGSize(width: 300, height: 32)
+
+        XCTAssertTrue(
+            NotchIslandHitRegion.contains(
+                CGPoint(x: 250, y: 16),
+                containerSize: container,
+                surfaceSize: surface
+            )
+        )
+        XCTAssertFalse(
+            NotchIslandHitRegion.contains(
+                CGPoint(x: 40, y: 16),
+                containerSize: container,
+                surfaceSize: surface
+            )
+        )
+        XCTAssertFalse(
+            NotchIslandHitRegion.contains(
+                CGPoint(x: 250, y: 60),
+                containerSize: container,
+                surfaceSize: surface
+            )
+        )
     }
 }
 
@@ -102,6 +142,7 @@ final class NotchIslandPresentationTests: XCTestCase {
         let expanded = presentation.visibleSize
 
         XCTAssertEqual(presentation.mode, .expanded)
+        XCTAssertEqual(expanded.width, 468 + NotchIslandShape.topCurl * 2)
         XCTAssertGreaterThan(peek.width, compact.width)
         XCTAssertGreaterThan(peek.height, compact.height)
         XCTAssertGreaterThan(expanded.width, peek.width)
@@ -132,5 +173,60 @@ final class NotchIslandPresentationTests: XCTestCase {
 
         XCTAssertEqual(presentation.mode, .expanded)
         XCTAssertEqual(presentation.visibleSize.height, 317)
+    }
+
+    func testFixedWindowContainsEveryAnimatedState() {
+        let presentation = NotchIslandPresentation(
+            geometry: NotchScreenGeometry(
+                notchWidth: 200,
+                notchHeight: 32,
+                hasPhysicalNotch: true
+            )
+        )
+
+        let window = presentation.windowSize
+        var sizes = [presentation.visibleSize]
+        presentation.hoverChanged(true)
+        sizes.append(presentation.visibleSize)
+        presentation.updateChannelCount(20)
+        presentation.expand()
+        sizes.append(presentation.visibleSize)
+
+        for size in sizes {
+            XCTAssertLessThanOrEqual(size.width, window.width)
+            XCTAssertLessThanOrEqual(size.height, window.height)
+        }
+    }
+}
+
+final class NotchIslandMouseEventPolicyTests: XCTestCase {
+    func testExpandedPanelNeverBecomesClickThrough() {
+        XCTAssertFalse(
+            NotchIslandMouseEventPolicy.ignoresMouseEvents(
+                mode: .expanded,
+                isCursorInside: false
+            )
+        )
+        XCTAssertFalse(
+            NotchIslandMouseEventPolicy.ignoresMouseEvents(
+                mode: .expanded,
+                isCursorInside: true
+            )
+        )
+    }
+
+    func testCompactPanelOnlyCapturesMouseInsideVisibleSurface() {
+        XCTAssertTrue(
+            NotchIslandMouseEventPolicy.ignoresMouseEvents(
+                mode: .compact,
+                isCursorInside: false
+            )
+        )
+        XCTAssertFalse(
+            NotchIslandMouseEventPolicy.ignoresMouseEvents(
+                mode: .compact,
+                isCursorInside: true
+            )
+        )
     }
 }

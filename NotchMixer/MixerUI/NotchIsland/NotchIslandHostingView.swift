@@ -2,8 +2,18 @@ import AppKit
 import SwiftUI
 
 final class NotchIslandHostingView: NSHostingView<NotchIslandView> {
-    @MainActor required dynamic init(rootView: NotchIslandView) {
+    private let presentation: NotchIslandPresentation
+
+    @MainActor init(
+        rootView: NotchIslandView,
+        presentation: NotchIslandPresentation
+    ) {
+        self.presentation = presentation
         super.init(rootView: rootView)
+    }
+
+    @MainActor required dynamic init(rootView: NotchIslandView) {
+        fatalError("Use init(rootView:presentation:)")
     }
 
     @MainActor required dynamic init?(coder: NSCoder) {
@@ -11,12 +21,14 @@ final class NotchIslandHostingView: NSHostingView<NotchIslandView> {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        let size = bounds.size
-        let localPoint = CGPoint(
-            x: point.x - bounds.minX,
-            y: isFlipped ? point.y - bounds.minY : bounds.maxY - point.y
+        let size = presentation.visibleSize
+        let interactiveRect = NSRect(
+            x: bounds.midX - size.width / 2,
+            y: bounds.maxY - size.height,
+            width: size.width,
+            height: size.height
         )
-        return NotchIslandHitRegion.contains(localPoint, size: size) ? super.hitTest(point) : nil
+        return interactiveRect.contains(point) ? super.hitTest(point) : nil
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {

@@ -54,9 +54,17 @@ targets:
           - $(SRCROOT)/NotchMixer/AudioCore/MixerDSP
           - $(SRCROOT)/NotchMixer/AudioCore/TapGraph
         CODE_SIGN_STYLE: Automatic
+        OTHER_CODE_SIGN_FLAGS: --requirements $(SRCROOT)/NotchMixer/Resources/NotchMixer.requirements
         ENABLE_HARDENED_RUNTIME: true
         ENABLE_APP_SANDBOX: false
         GENERATE_INFOPLIST_FILE: false
+      configs:
+        Release:
+          ENABLE_CODE_COVERAGE: false
+          CLANG_ENABLE_CODE_COVERAGE: false
+          CLANG_COVERAGE_MAPPING: false
+          GCC_GENERATE_TEST_COVERAGE_FILES: false
+          GCC_INSTRUMENT_PROGRAM_FLOW_ARCS: false
 
   NotchMixerTests:
     type: bundle.unit-test

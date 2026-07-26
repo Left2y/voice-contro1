@@ -8,17 +8,19 @@ final class AppModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var outputDeviceName: String = "系统默认输出"
 
-    private static let channelStartTimeout: Duration = .seconds(5)
+    private static let channelStartTimeout: Duration = .seconds(30)
 
     private let discovery: any AudioProcessDiscovering
     private let processMonitor: HALAudioProcessMonitor
     private let topologyMonitor: HALAudioTopologyMonitor
     private let settingsStore: any MixerSettingsStoring
+    private let audioGraph = SharedAudioGraph()
     private let restoresStoredChannels: Bool
     private var storedSettings: [String: StoredMixerSetting]
     private var activeChannels: [String: ActiveChannel] = [:]
     private var pendingStarts: [String: PendingChannelStart] = [:]
     private var rebuildTasks: [String: Task<Void, Never>] = [:]
+    private var suspendedAutoRestoreIDs: Set<String> = []
     private var watchdogTimer: Timer?
     private var topologyRebuildTask: Task<Void, Never>?
 
@@ -93,6 +95,15 @@ final class AppModel: ObservableObject {
         return await active.worker.metrics()
     }
 
+    func combinedOutputLevel() async -> Float {
+        let workers = activeChannels.values.map(\.worker)
+        var level: Float = 0
+        for worker in workers {
+            level = max(level, await worker.metrics().outputRMS)
+        }
+        return min(max(level, 0), 1)
+    }
+
     func refresh() {
         do {
             let processes = try discovery.discoverProcesses()
@@ -141,7 +152,7 @@ final class AppModel: ObservableObject {
 
         if let active = activeChannels[channel.id] {
             Task {
-                await active.worker.setMuted(control.isMuted)
+                await active.worker.setControl(volume: control.volume, muted: control.isMuted)
             }
         } else {
             activate(channel)
@@ -151,6 +162,7 @@ final class AppModel: ObservableObject {
     func retry(_ channel: AppChannelSnapshot) {
         guard canRetry(channel) else { return }
         stopChannel(channel.id, gracefully: false, updateControl: false)
+        suspendedAutoRestoreIDs.remove(channel.id)
         if var setting = storedSettings[channel.id] {
             setting.isEnabled = true
             storedSettings[channel.id] = setting
@@ -238,6 +250,7 @@ final class AppModel: ObservableObject {
 
         for channel in channels where activeChannels[channel.id] == nil {
             guard pendingStarts[channel.id] == nil, rebuildTasks[channel.id] == nil else { continue }
+            guard !suspendedAutoRestoreIDs.contains(channel.id) else { continue }
             guard storedSettings[channel.id]?.isEnabled == true, channel.isRunningOutput else { continue }
             activate(channel)
         }
@@ -254,7 +267,7 @@ final class AppModel: ObservableObject {
         control.peak = 0
         controls[channel.id] = control
 
-        let worker = AudioChannelWorker()
+        let worker = AudioChannelWorker(graph: audioGraph, channelID: channel.id)
         let pending = PendingChannelStart(worker: worker)
         pendingStarts[channel.id] = pending
 
@@ -329,6 +342,7 @@ final class AppModel: ObservableObject {
         var control = control(for: channel)
         control.health = .active
         controls[channel.id] = control
+        suspendedAutoRestoreIDs.remove(channel.id)
         persist(control, enabled: true, for: channel.id)
         Diagnostics.engine.notice("Started audio channel: \(channel.id, privacy: .public)")
     }
@@ -457,10 +471,7 @@ final class AppModel: ObservableObject {
     }
 
     private func disableAutoRestore(for channelID: String) {
-        guard var setting = storedSettings[channelID] else { return }
-        setting.isEnabled = false
-        storedSettings[channelID] = setting
-        settingsStore.save(storedSettings)
+        suspendedAutoRestoreIDs.insert(channelID)
     }
 
     private func startMonitoring() {
@@ -557,18 +568,20 @@ struct AudioChannelMetricsSnapshot: Sendable {
     let invalidSampleCount: UInt64
     let inputPeak: Float
     let outputPeak: Float
+    let inputRMS: Float
+    let outputRMS: Float
 }
 
-private actor AudioChannelWorker {
-    private let engine = NMAudioChannelEngine()
+private actor SharedAudioGraph {
+    private let engine = NMAudioGraphEngine()
 
-    func start(
+    func addChannel(
         channelID: String,
         processObjectIDs: Set<UInt32>,
         volume: Float,
         muted: Bool
     ) throws {
-        try engine.start(
+        try engine.addChannel(
             channelID: channelID,
             processObjectIDs: processObjectIDs.sorted().map(NSNumber.init(value:)),
             volume: volume,
@@ -576,32 +589,66 @@ private actor AudioChannelWorker {
         )
     }
 
-    func setControl(volume: Float, muted: Bool) {
-        engine.volume = volume
-        engine.isMuted = muted
+    func setControl(channelID: String, volume: Float, muted: Bool) {
+        engine.setControl(volume: volume, muted: muted, channelID: channelID)
     }
 
-    func setMuted(_ muted: Bool) {
-        engine.isMuted = muted
-    }
-
-    func metrics() -> AudioChannelMetricsSnapshot {
-        let metrics = engine.metrics()
+    func metrics(channelID: String) -> AudioChannelMetricsSnapshot {
+        let metrics = engine.metrics(channelID: channelID)
         return AudioChannelMetricsSnapshot(
             callbackCount: metrics.callbackCount,
             lastCallbackHostTime: metrics.lastCallbackHostTime,
             invalidSampleCount: metrics.invalidSampleCount,
             inputPeak: metrics.inputPeak,
-            outputPeak: metrics.outputPeak
+            outputPeak: metrics.outputPeak,
+            inputRMS: metrics.inputRMS,
+            outputRMS: metrics.outputRMS
         )
     }
 
-    func stopGracefully() {
-        engine.stopGracefully()
+    func removeChannel(channelID: String, gracefully: Bool) {
+        engine.removeChannel(channelID: channelID, gracefully: gracefully)
+    }
+}
+
+private actor AudioChannelWorker {
+    private let graph: SharedAudioGraph
+    private let channelID: String
+
+    init(graph: SharedAudioGraph, channelID: String) {
+        self.graph = graph
+        self.channelID = channelID
     }
 
-    func stopImmediately() {
-        engine.stopImmediately()
+    func start(
+        channelID: String,
+        processObjectIDs: Set<UInt32>,
+        volume: Float,
+        muted: Bool
+    ) async throws {
+        guard channelID == self.channelID else { return }
+        try await graph.addChannel(
+            channelID: channelID,
+            processObjectIDs: processObjectIDs,
+            volume: volume,
+            muted: muted
+        )
+    }
+
+    func setControl(volume: Float, muted: Bool) async {
+        await graph.setControl(channelID: channelID, volume: volume, muted: muted)
+    }
+
+    func metrics() async -> AudioChannelMetricsSnapshot {
+        await graph.metrics(channelID: channelID)
+    }
+
+    func stopGracefully() async {
+        await graph.removeChannel(channelID: channelID, gracefully: true)
+    }
+
+    func stopImmediately() async {
+        await graph.removeChannel(channelID: channelID, gracefully: false)
     }
 }
 

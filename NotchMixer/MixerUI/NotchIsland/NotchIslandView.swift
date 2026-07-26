@@ -7,74 +7,144 @@ struct NotchIslandView: View {
 
     @State private var diagnosticsCopied = false
     @State private var diagnosticsResetTask: Task<Void, Never>?
+    @State private var renderedContentMode: NotchIslandPresentation.Mode = .compact
+    @State private var contentTransitionTask: Task<Void, Never>?
+    @State private var settledRefreshTask: Task<Void, Never>?
 
     private let accent = Color(red: 0.35, green: 0.86, blue: 0.72)
 
     var body: some View {
-        VStack(spacing: 0) {
-            islandSurface
-                .frame(width: presentation.visibleSize.width, height: presentation.visibleSize.height)
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear {
-            presentation.updateChannelCount(mixer.visibleChannels.count)
-        }
-        .onChange(of: mixer.visibleChannels.count) { _, count in
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+        islandSurface
+            .frame(
+                width: presentation.windowSize.width,
+                height: presentation.windowSize.height
+            )
+            .onAppear {
+                renderedContentMode = presentation.mode
+                presentation.updateChannelCount(mixer.visibleChannels.count)
+                AppIconCache.shared.prewarm(mixer.visibleChannels)
+            }
+            .onChange(of: mixer.visibleChannels.count) { _, count in
                 presentation.updateChannelCount(count)
+                AppIconCache.shared.prewarm(mixer.visibleChannels)
             }
-        }
-        .onHover { inside in
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                presentation.hoverChanged(inside)
+            .onChange(of: presentation.mode) { _, mode in
+                stageContent(for: mode)
             }
-        }
-        .onDisappear {
-            diagnosticsResetTask?.cancel()
-            diagnosticsResetTask = nil
-        }
+            .onDisappear {
+                diagnosticsResetTask?.cancel()
+                diagnosticsResetTask = nil
+                contentTransitionTask?.cancel()
+                contentTransitionTask = nil
+                settledRefreshTask?.cancel()
+                settledRefreshTask = nil
+            }
     }
 
     private var islandSurface: some View {
         ZStack(alignment: .top) {
-            NotchIslandShape()
-                .fill(Color.black.opacity(0.985))
-                .overlay {
-                    NotchIslandShape()
-                        .stroke(Color.white.opacity(0.12), lineWidth: 0.8)
-                }
-                .shadow(color: .black.opacity(presentation.mode == .expanded ? 0.42 : 0.22), radius: 24, y: 12)
+            NotchIslandChromeView(
+                surfaceSize: presentation.visibleSize,
+                motion: chromeMotion
+            )
+            .allowsHitTesting(false)
 
-            if presentation.mode == .expanded {
-                expandedContent
-            } else {
-                Button(action: presentation.expand) {
-                    if presentation.mode == .compact {
-                        compactContent
-                    } else {
-                        peekContent
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    "展开 Notch Mixer，当前有 \(mixer.runningOutputCount) 个应用发声"
+            stagedContent
+                .frame(
+                    width: presentation.size(for: renderedContentMode).width,
+                    height: presentation.size(for: renderedContentMode).height,
+                    alignment: .top
                 )
-            }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .transition(
+                    .opacity
+                        .combined(with: .offset(y: -6))
+                        .combined(with: .scale(scale: 0.985, anchor: .top))
+                )
         }
-        .contentShape(NotchIslandShape())
-        .animation(.spring(response: 0.34, dampingFraction: 0.82), value: presentation.mode)
-        .animation(.spring(response: 0.34, dampingFraction: 0.82), value: presentation.geometry)
+        .contentShape(
+            NotchIslandMorphShape(surfaceSize: presentation.visibleSize)
+        )
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Notch Mixer 刘海混音面板")
+    }
+
+    private var chromeMotion: NotchIslandChromeMotion {
+        switch presentation.mode {
+        case .compact:
+            .close
+        case .peek, .expanded:
+            .open
+        }
+    }
+
+    @ViewBuilder
+    private var stagedContent: some View {
+        if renderedContentMode == .expanded {
+            expandedContent
+        } else {
+            Button(action: presentation.expand) {
+                if renderedContentMode == .compact {
+                    compactContent
+                } else {
+                    peekContent
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                "展开 Notch Mixer，当前有 \(mixer.runningOutputCount) 个应用发声"
+            )
+        }
+    }
+
+    private func stageContent(for mode: NotchIslandPresentation.Mode) {
+        contentTransitionTask?.cancel()
+        contentTransitionTask = nil
+        settledRefreshTask?.cancel()
+        settledRefreshTask = nil
+
+        let delay: Duration
+        switch mode {
+        case .compact:
+            delay = .zero
+        case .peek:
+            delay = .milliseconds(180)
+        case .expanded:
+            delay = .milliseconds(300)
+        }
+
+        contentTransitionTask = Task { @MainActor in
+            if delay != .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, presentation.mode == mode else { return }
+            let animation = mode == .compact
+                ? NotchIslandAnimation.contentHide
+                : NotchIslandAnimation.contentReveal
+            withAnimation(animation) {
+                renderedContentMode = mode
+            }
+            contentTransitionTask = nil
+        }
+
+        guard mode == .expanded else { return }
+        settledRefreshTask = Task { @MainActor in
+            // Core Audio discovery is synchronous and can take a full 120 Hz
+            // frame. Refresh only after the morph and content reveal settle.
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, presentation.mode == .expanded else { return }
+            mixer.refresh()
+            settledRefreshTask = nil
+        }
     }
 
     private var compactContent: some View {
         topBand(
             leading: AnyView(
-                Image(systemName: "waveform")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(accent)
+                AudioReactiveWaveform(
+                    mixer: mixer,
+                    accent: accent
+                )
             ),
             trailing: AnyView(compactStatus)
         )
@@ -96,8 +166,11 @@ struct NotchIslandView: View {
             topBand(
                 leading: AnyView(
                     HStack(spacing: 6) {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 13, weight: .semibold))
+                        AudioReactiveWaveform(
+                            mixer: mixer,
+                            accent: accent,
+                            size: CGSize(width: 19, height: 16)
+                        )
                         Text("MIXER")
                             .font(.system(size: 9, weight: .bold, design: .rounded))
                             .tracking(0.8)
@@ -153,7 +226,7 @@ struct NotchIslandView: View {
                     Button(action: presentation.collapse) {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 10, weight: .bold))
-                            .frame(width: 32, height: 24)
+                            .frame(width: 44, height: 28)
                             .background(Color.white.opacity(0.08), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -202,7 +275,6 @@ struct NotchIslandView: View {
 
             footer
         }
-        .onAppear(perform: mixer.refresh)
     }
 
     @ViewBuilder
@@ -223,19 +295,23 @@ struct NotchIslandView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(mixer.visibleChannels) { channel in
-                        islandChannelRow(channel)
+                        ChannelRowView(
+                            mixer: mixer,
+                            channel: channel,
+                            accent: accent
+                        )
                         if channel.id != mixer.visibleChannels.last?.id {
                             Rectangle()
                                 .fill(Color.white.opacity(0.06))
                                 .frame(height: 1)
-                                .padding(.leading, 62)
+                                .padding(.leading, 58)
                         }
                     }
                 }
                 .padding(.vertical, 4)
             }
             .scrollIndicators(.hidden)
-            .frame(maxHeight: 278)
+            .frame(maxHeight: .infinity)
         }
     }
 
@@ -255,99 +331,6 @@ struct NotchIslandView: View {
         }
         .frame(maxWidth: .infinity, minHeight: 170)
         .padding(.horizontal, 34)
-    }
-
-    private func islandChannelRow(_ channel: AppChannelSnapshot) -> some View {
-        let control = mixer.control(for: channel)
-        return VStack(spacing: 8) {
-            HStack(spacing: 11) {
-                AppIconView(channel: channel, size: 30)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(channel.displayName)
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .lineLimit(1)
-                        Circle()
-                            .fill(channel.isRunningOutput ? accent : Color.white.opacity(0.2))
-                            .frame(width: 5, height: 5)
-                    }
-                    Text(healthLabel(control.health))
-                        .font(.system(size: 9, weight: .medium, design: .rounded))
-                        .foregroundStyle(healthColor(control.health))
-                        .lineLimit(2)
-                }
-                Spacer(minLength: 8)
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(control.isMuted ? "静音" : "\(Int(control.volume * 100))%")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(control.isMuted ? Color.orange : Color.white.opacity(0.62))
-                    peakMeter(control.peak)
-                }
-                .frame(width: 38, alignment: .trailing)
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    mixer.toggleMute(for: channel)
-                } label: {
-                    Image(systemName: control.isMuted ? "speaker.slash.fill" : speakerSymbol(for: control.volume))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(control.isMuted ? Color.orange : Color.white.opacity(0.72))
-                        .frame(width: 32, height: 32)
-                        .background(Color.white.opacity(0.07), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(control.isMuted ? "取消静音 \(channel.displayName)" : "静音 \(channel.displayName)")
-
-                ZStack {
-                    Capsule()
-                        .fill(Color.white.opacity(0.16))
-                        .frame(height: 4)
-                        .accessibilityHidden(true)
-                    Slider(
-                        value: Binding(
-                            get: { Double(mixer.control(for: channel).volume) },
-                            set: { mixer.setVolume(Float($0), for: channel) }
-                        ),
-                        in: 0...1
-                    )
-                    .tint(accent)
-                    .accessibilityLabel("\(channel.displayName) 音量")
-                    .accessibilityValue("\(Int(control.volume * 100))%")
-                }
-                .frame(minHeight: 24)
-            }
-
-            if case .failed = control.health {
-                HStack(spacing: 12) {
-                    Spacer()
-                    Button("重试") { mixer.retry(channel) }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(accent)
-                        .disabled(!mixer.canRetry(channel))
-                    Button("保持原声") { mixer.restoreNative(channel) }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.white.opacity(0.58))
-                }
-                .font(.system(size: 9, weight: .semibold, design: .rounded))
-            }
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 10)
-    }
-
-    private func peakMeter(_ peak: Float) -> some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.09))
-                Capsule()
-                    .fill(peak > 0.85 ? Color.orange : accent)
-                    .frame(width: proxy.size.width * CGFloat(min(max(peak, 0), 1)))
-            }
-        }
-        .frame(width: 38, height: 3)
-        .accessibilityHidden(true)
     }
 
     private var footer: some View {
@@ -430,6 +413,126 @@ struct NotchIslandView: View {
         return "\(mixer.outputDeviceName) · 原声模式"
     }
 
+    private func copyDiagnostics() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(mixer.diagnosticsReport(), forType: .string)
+        diagnosticsCopied = true
+        diagnosticsResetTask?.cancel()
+        diagnosticsResetTask = Task {
+            try? await Task.sleep(for: .milliseconds(1_500))
+            guard !Task.isCancelled else { return }
+            diagnosticsCopied = false
+            diagnosticsResetTask = nil
+        }
+    }
+}
+
+private enum NotchIslandAnimation {
+    static let contentReveal = Animation.timingCurve(
+        0.23,
+        1,
+        0.32,
+        1,
+        duration: 0.22
+    )
+    static let contentHide = Animation.easeOut(duration: 0.08)
+}
+
+/// One compact mixer row: app identity on top, segmented volume bar below.
+/// The bar pulses with the channel's live audio via `ChannelLevelMonitor`.
+private struct ChannelRowView: View {
+    let mixer: AppModel
+    let channel: AppChannelSnapshot
+    let accent: Color
+
+    @StateObject private var levelMonitor: ChannelLevelMonitor
+
+    init(mixer: AppModel, channel: AppChannelSnapshot, accent: Color) {
+        self.mixer = mixer
+        self.channel = channel
+        self.accent = accent
+        _levelMonitor = StateObject(
+            wrappedValue: ChannelLevelMonitor(mixer: mixer, channel: channel)
+        )
+    }
+
+    var body: some View {
+        let control = mixer.control(for: channel)
+        VStack(spacing: 5) {
+            HStack(spacing: 10) {
+                AppIconView(channel: channel, size: 26)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(channel.displayName)
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(1)
+                        Circle()
+                            .fill(channel.isRunningOutput ? accent : Color.white.opacity(0.2))
+                            .frame(width: 5, height: 5)
+                    }
+                    Text(healthLabel(control.health))
+                        .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(healthColor(control.health))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Text(control.isMuted ? "静音" : "\(Int(control.volume * 100))%")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(control.isMuted ? Color.orange : Color.white.opacity(0.62))
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    mixer.toggleMute(for: channel)
+                } label: {
+                    Image(systemName: control.isMuted ? "speaker.slash.fill" : speakerSymbol(for: control.volume))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(control.isMuted ? Color.orange : Color.white.opacity(0.72))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.07), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(control.isMuted ? "取消静音 \(channel.displayName)" : "静音 \(channel.displayName)")
+
+                SegmentedVolumeSlider(
+                    value: Binding(
+                        get: { mixer.control(for: channel).volume },
+                        set: { mixer.setVolume($0, for: channel) }
+                    ),
+                    level: levelMonitor.state.level,
+                    phase: levelMonitor.state.phase,
+                    isMuted: control.isMuted,
+                    accent: accent,
+                    accessibilityLabel: "\(channel.displayName) 音量"
+                )
+                .frame(height: 30)
+            }
+
+            if case .failed = control.health {
+                HStack(spacing: 12) {
+                    Spacer()
+                    Button("重试") { mixer.retry(channel) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(accent)
+                        .disabled(!mixer.canRetry(channel))
+                    Button("保持原声") { mixer.restoreNative(channel) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.white.opacity(0.58))
+                }
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 7)
+        .onAppear {
+            levelMonitor.start()
+        }
+        .onDisappear {
+            levelMonitor.stop()
+        }
+    }
+
     private func speakerSymbol(for volume: Float) -> String {
         switch volume {
         case ...0.01: "speaker.slash"
@@ -455,19 +558,6 @@ struct NotchIslandView: View {
         case .starting, .recovering: .blue.opacity(0.9)
         case .active: accent
         case .failed: .orange
-        }
-    }
-
-    private func copyDiagnostics() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(mixer.diagnosticsReport(), forType: .string)
-        diagnosticsCopied = true
-        diagnosticsResetTask?.cancel()
-        diagnosticsResetTask = Task {
-            try? await Task.sleep(for: .milliseconds(1_500))
-            guard !Task.isCancelled else { return }
-            diagnosticsCopied = false
-            diagnosticsResetTask = nil
         }
     }
 }

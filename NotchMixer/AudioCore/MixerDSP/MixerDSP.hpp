@@ -12,6 +12,8 @@ struct MixerDSPMetrics {
     std::uint64_t invalidSampleCount;
     float inputPeak;
     float outputPeak;
+    float inputRMS;
+    float outputRMS;
 };
 
 /// Real-time-safe gain stage. The audio callback performs no allocation,
@@ -27,6 +29,12 @@ public:
     void process(
         const AudioBufferList* input,
         AudioBufferList* output,
+        UInt32 frameCount,
+        std::uint64_t hostTime
+    ) noexcept;
+    void mix(
+        const AudioBuffer& input,
+        AudioBuffer& output,
         UInt32 frameCount,
         std::uint64_t hostTime
     ) noexcept;
@@ -47,6 +55,8 @@ private:
     std::atomic<std::uint64_t> invalidSampleCount_{0};
     std::atomic<float> inputPeak_{0.0F};
     std::atomic<float> outputPeak_{0.0F};
+    std::atomic<float> inputRMS_{0.0F};
+    std::atomic<float> outputRMS_{0.0F};
 };
 
 } // namespace notchmixer

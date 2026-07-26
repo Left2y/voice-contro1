@@ -10,6 +10,7 @@
 #import <memory>
 #import <string>
 #import <unistd.h>
+#import <vector>
 
 namespace {
 
@@ -37,7 +38,9 @@ enum class EngineError : NSInteger {
     createAggregateFailed,
     aggregateNotReady,
     createIOProcFailed,
-    startDeviceFailed
+    startDeviceFailed,
+    duplicateChannel,
+    updateTapListFailed
 };
 
 NSString* fourCC(OSStatus status) {
@@ -156,6 +159,39 @@ bool waitForAggregateDevice(
     return false;
 }
 
+UInt32 streamCount(AudioObjectID deviceID, AudioObjectPropertyScope scope) {
+    auto address = propertyAddress(kAudioDevicePropertyStreams, scope);
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(deviceID, &address, 0, nullptr, &size) != noErr) {
+        return 0;
+    }
+    return size / sizeof(AudioObjectID);
+}
+
+bool waitForGraphDevice(
+    AudioObjectID deviceID,
+    UInt32 expectedInputStreams,
+    UInt32 expectedInputChannels,
+    UInt32 expectedOutputChannels
+) {
+    for (NSInteger attempt = 0; attempt < 300; ++attempt) {
+        UInt32 alive = 0;
+        const bool isAlive = readValue(
+            deviceID,
+            propertyAddress(kAudioDevicePropertyDeviceIsAlive),
+            alive
+        ) && alive != 0;
+        if (isAlive
+            && streamCount(deviceID, kAudioDevicePropertyScopeInput) == expectedInputStreams
+            && channelCount(deviceID, kAudioDevicePropertyScopeInput) >= expectedInputChannels
+            && channelCount(deviceID, kAudioDevicePropertyScopeOutput) >= expectedOutputChannels) {
+            return true;
+        }
+        usleep(10'000);
+    }
+    return false;
+}
+
 bool firstOutputStream(
     AudioObjectID deviceID,
     NSInteger& streamIndex,
@@ -200,6 +236,30 @@ struct ChannelContext final {
         : dsp(sampleRate, initialGain) {}
 };
 
+struct GraphChannelContext final {
+    __strong NSString* channelID;
+    AudioObjectID tapID;
+    __strong NSString* tapUID;
+    notchmixer::MixerDSP dsp;
+    std::atomic<bool> alive{true};
+
+    GraphChannelContext(
+        NSString* channelID,
+        AudioObjectID tapID,
+        NSString* tapUID,
+        double sampleRate,
+        float initialGain
+    ) noexcept
+        : channelID([channelID copy]),
+          tapID(tapID),
+          tapUID([tapUID copy]),
+          dsp(sampleRate, initialGain) {}
+};
+
+struct GraphRuntime final {
+    std::vector<GraphChannelContext*> channels;
+};
+
 void processAudio(
     const AudioTimeStamp* now,
     const AudioBufferList* input,
@@ -227,6 +287,130 @@ void processAudio(
     context->dsp.process(input, output, frameCount, hostTime);
 }
 
+void processGraphAudio(
+    const AudioTimeStamp* now,
+    const AudioBufferList* input,
+    AudioBufferList* output,
+    GraphRuntime* runtime
+) noexcept {
+    if (runtime == nullptr || output == nullptr || output->mNumberBuffers != 1) {
+        return;
+    }
+
+    auto& outputBuffer = output->mBuffers[0];
+    if (outputBuffer.mData == nullptr || outputBuffer.mDataByteSize == 0) {
+        return;
+    }
+    std::memset(outputBuffer.mData, 0, outputBuffer.mDataByteSize);
+
+    if (input == nullptr || input->mNumberBuffers == 0) {
+        return;
+    }
+
+    const auto outputChannelCount = std::max(outputBuffer.mNumberChannels, UInt32(1));
+    const UInt32 frameCount = outputBuffer.mDataByteSize
+        / static_cast<UInt32>(outputChannelCount * sizeof(float));
+    const auto hostTime = now != nullptr && (now->mFlags & kAudioTimeStampHostTimeValid) != 0
+        ? now->mHostTime
+        : 0;
+    const auto channelCount = std::min(
+        static_cast<size_t>(input->mNumberBuffers),
+        runtime->channels.size()
+    );
+
+    for (size_t index = 0; index < channelCount; ++index) {
+        auto* channel = runtime->channels[index];
+        if (channel == nullptr || !channel->alive.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        channel->dsp.mix(input->mBuffers[index], outputBuffer, frameCount, hostTime);
+    }
+}
+
+OSStatus graphIOProc(
+    AudioObjectID,
+    const AudioTimeStamp* now,
+    const AudioBufferList* input,
+    const AudioTimeStamp*,
+    AudioBufferList* output,
+    const AudioTimeStamp*,
+    void* clientData
+) noexcept {
+    processGraphAudio(
+        now,
+        input,
+        output,
+        static_cast<GraphRuntime*>(clientData)
+    );
+    return noErr;
+}
+
+std::unique_ptr<GraphChannelContext> createGraphChannel(
+    NSString* channelID,
+    NSArray<NSNumber*>* processObjectIDs,
+    NSString* outputDeviceUID,
+    NSInteger outputStreamIndex,
+    const AudioStreamBasicDescription& outputFormat,
+    float volume,
+    bool muted,
+    NSError** error
+) {
+    CATapDescription* tapDescription = [[CATapDescription alloc]
+        initWithProcesses:processObjectIDs
+        andDeviceUID:outputDeviceUID
+        withStream:outputStreamIndex];
+    tapDescription.UUID = NSUUID.UUID;
+    tapDescription.name = [NSString stringWithFormat:@"Notch Mixer · %@", channelID];
+    tapDescription.privateTap = YES;
+    tapDescription.muteBehavior = CATapMutedWhenTapped;
+
+    AudioObjectID tapID = kAudioObjectUnknown;
+    const auto status = AudioHardwareCreateProcessTap(tapDescription, &tapID);
+    if (status != noErr || tapID == kAudioObjectUnknown) {
+        if (error != nullptr) {
+            *error = makeError(EngineError::createTapFailed, @"无法创建应用音频 Tap。", status);
+        }
+        return nullptr;
+    }
+
+    NSString* tapUID = readString(tapID, propertyAddress(kAudioTapPropertyUID));
+    if (tapUID.length == 0) {
+        if (error != nullptr) {
+            *error = makeError(EngineError::tapUIDUnavailable, @"无法读取音频 Tap 标识。");
+        }
+        AudioHardwareDestroyProcessTap(tapID);
+        return nullptr;
+    }
+
+    AudioStreamBasicDescription tapFormat{};
+    if (!readValue(tapID, propertyAddress(kAudioTapPropertyFormat), tapFormat)) {
+        if (error != nullptr) {
+            *error = makeError(EngineError::tapFormatUnavailable, @"无法读取音频 Tap 格式。");
+        }
+        AudioHardwareDestroyProcessTap(tapID);
+        return nullptr;
+    }
+    if (!isSupportedFloatFormat(tapFormat) || !formatsMatch(tapFormat, outputFormat)) {
+        if (error != nullptr) {
+            *error = makeError(
+                EngineError::formatMismatch,
+                @"Tap 与输出设备格式不匹配，已放弃接管以保护原声。"
+            );
+        }
+        AudioHardwareDestroyProcessTap(tapID);
+        return nullptr;
+    }
+
+    const auto initialGain = muted ? 0.0F : std::clamp(volume, 0.0F, 1.0F);
+    return std::make_unique<GraphChannelContext>(
+        channelID,
+        tapID,
+        tapUID,
+        tapFormat.mSampleRate,
+        initialGain
+    );
+}
+
 } // namespace
 
 @interface NMAudioChannelMetrics ()
@@ -236,10 +420,443 @@ void processAudio(
 @property(nonatomic, readwrite) uint64_t invalidSampleCount;
 @property(nonatomic, readwrite) float inputPeak;
 @property(nonatomic, readwrite) float outputPeak;
+@property(nonatomic, readwrite) float inputRMS;
+@property(nonatomic, readwrite) float outputRMS;
 
 @end
 
 @implementation NMAudioChannelMetrics
+@end
+
+@interface NMAudioGraphEngine () {
+    AudioObjectID _outputDeviceID;
+    NSString* _outputDeviceUID;
+    NSInteger _outputStreamIndex;
+    AudioStreamBasicDescription _outputFormat;
+    AudioObjectID _aggregateDeviceID;
+    AudioDeviceIOProcID _ioProcID;
+    std::vector<std::unique_ptr<GraphChannelContext>> _channels;
+    std::unique_ptr<GraphRuntime> _runtime;
+}
+
+@property(nonatomic, readwrite, getter=isRunning) BOOL running;
+
+@end
+
+@implementation NMAudioGraphEngine
+
+- (instancetype)init {
+    self = [super init];
+    if (self == nil) {
+        return nil;
+    }
+    _outputDeviceID = kAudioObjectUnknown;
+    _outputStreamIndex = 0;
+    _outputFormat = {};
+    _aggregateDeviceID = kAudioObjectUnknown;
+    _ioProcID = nullptr;
+    return self;
+}
+
+- (void)dealloc {
+    [self stopImmediately];
+}
+
+- (BOOL)addChannelWithID:(NSString*)channelID
+        processObjectIDs:(NSArray<NSNumber*>*)processObjectIDs
+                  volume:(float)volume
+                   muted:(BOOL)muted
+                   error:(NSError* _Nullable* _Nullable)error {
+    if (processObjectIDs.count == 0) {
+        if (error != nullptr) {
+            *error = makeError(EngineError::invalidProcessList, @"没有可接管的音频进程。");
+        }
+        return NO;
+    }
+    if ([self contextForChannelID:channelID] != nullptr) {
+        if (error != nullptr) {
+            *error = makeError(EngineError::duplicateChannel, @"该应用音频通道已经存在。");
+        }
+        return NO;
+    }
+    if (_outputDeviceID == kAudioObjectUnknown && ![self prepareOutput:error]) {
+        return NO;
+    }
+
+    auto channel = createGraphChannel(
+        channelID,
+        processObjectIDs,
+        _outputDeviceUID,
+        _outputStreamIndex,
+        _outputFormat,
+        volume,
+        muted,
+        error
+    );
+    if (channel == nullptr) {
+        return NO;
+    }
+
+    _channels.push_back(std::move(channel));
+    if (_aggregateDeviceID == kAudioObjectUnknown) {
+        if (![self createAggregateDevice:error] || ![self startIO:error]) {
+            auto failedChannel = std::move(_channels.back());
+            _channels.pop_back();
+            AudioHardwareDestroyProcessTap(failedChannel->tapID);
+            [self destroyAggregateDevice];
+            [self resetOutput];
+            return NO;
+        }
+    } else if (![self reconfigureIO:error]) {
+        auto failedChannel = std::move(_channels.back());
+        _channels.pop_back();
+        AudioHardwareDestroyProcessTap(failedChannel->tapID);
+        [self reconfigureIO:nullptr];
+        return NO;
+    }
+
+    self.running = YES;
+    return YES;
+}
+
+- (void)setVolume:(float)volume muted:(BOOL)muted forChannelID:(NSString*)channelID {
+    auto* channel = [self contextForChannelID:channelID];
+    if (channel == nullptr) {
+        return;
+    }
+    const auto clampedVolume = std::clamp(std::isfinite(volume) ? volume : 1.0F, 0.0F, 1.0F);
+    channel->dsp.setTargetGain(muted ? 0.0F : clampedVolume);
+}
+
+- (NMAudioChannelMetrics*)metricsForChannelID:(NSString*)channelID {
+    NMAudioChannelMetrics* result = [[NMAudioChannelMetrics alloc] init];
+    auto* channel = [self contextForChannelID:channelID];
+    if (channel == nullptr) {
+        return result;
+    }
+    const auto metrics = channel->dsp.metrics();
+    result.callbackCount = metrics.callbackCount;
+    result.lastCallbackHostTime = metrics.lastCallbackHostTime;
+    result.invalidSampleCount = metrics.invalidSampleCount;
+    result.inputPeak = metrics.inputPeak;
+    result.outputPeak = metrics.outputPeak;
+    result.inputRMS = metrics.inputRMS;
+    result.outputRMS = metrics.outputRMS;
+    return result;
+}
+
+- (void)removeChannelWithID:(NSString*)channelID gracefully:(BOOL)gracefully {
+    const auto iterator = std::find_if(
+        _channels.begin(),
+        _channels.end(),
+        [channelID](const auto& channel) {
+            return [channel->channelID isEqualToString:channelID];
+        }
+    );
+    if (iterator == _channels.end()) {
+        return;
+    }
+
+    if (gracefully) {
+        (*iterator)->dsp.setTargetGain(1.0F);
+        usleep(20'000);
+    }
+    [self stopIO];
+
+    const auto index = static_cast<size_t>(std::distance(_channels.begin(), iterator));
+    auto removedChannel = std::move(*iterator);
+    removedChannel->alive.store(false, std::memory_order_relaxed);
+    _channels.erase(iterator);
+
+    if (_channels.empty()) {
+        [self destroyAggregateDevice];
+        AudioHardwareDestroyProcessTap(removedChannel->tapID);
+        [self resetOutput];
+        self.running = NO;
+        return;
+    }
+
+    NSError* reconfigurationError = nil;
+    if ([self setAggregateTapList:&reconfigurationError]
+        && [self waitForCurrentGraph:&reconfigurationError]
+        && [self startIO:&reconfigurationError]) {
+        AudioHardwareDestroyProcessTap(removedChannel->tapID);
+        self.running = YES;
+        return;
+    }
+
+    removedChannel->alive.store(true, std::memory_order_relaxed);
+    _channels.insert(_channels.begin() + index, std::move(removedChannel));
+    [self setAggregateTapList:nullptr];
+    [self waitForCurrentGraph:nullptr];
+    self.running = [self startIO:nullptr];
+}
+
+- (void)stopImmediately {
+    [self stopIO];
+    [self destroyAggregateDevice];
+    for (auto& channel : _channels) {
+        channel->alive.store(false, std::memory_order_relaxed);
+        if (channel->tapID != kAudioObjectUnknown) {
+            AudioHardwareDestroyProcessTap(channel->tapID);
+            channel->tapID = kAudioObjectUnknown;
+        }
+    }
+    _channels.clear();
+    [self resetOutput];
+    self.running = NO;
+}
+
+- (GraphChannelContext*)contextForChannelID:(NSString*)channelID {
+    const auto iterator = std::find_if(
+        _channels.begin(),
+        _channels.end(),
+        [channelID](const auto& channel) {
+            return [channel->channelID isEqualToString:channelID];
+        }
+    );
+    return iterator == _channels.end() ? nullptr : iterator->get();
+}
+
+- (BOOL)prepareOutput:(NSError* _Nullable* _Nullable)error {
+    if (!readValue(
+        kAudioObjectSystemObject,
+        propertyAddress(kAudioHardwarePropertyDefaultOutputDevice),
+        _outputDeviceID
+    ) || _outputDeviceID == kAudioObjectUnknown) {
+        if (error != nullptr) {
+            *error = makeError(EngineError::defaultOutputUnavailable, @"找不到默认输出设备。");
+        }
+        return NO;
+    }
+
+    _outputDeviceUID = readString(
+        _outputDeviceID,
+        propertyAddress(kAudioDevicePropertyDeviceUID)
+    );
+    if (_outputDeviceUID.length == 0) {
+        if (error != nullptr) {
+            *error = makeError(EngineError::defaultOutputUIDUnavailable, @"无法读取默认输出设备标识。");
+        }
+        return NO;
+    }
+
+    UInt32 outputTransportType = 0;
+    if (readValue(
+        _outputDeviceID,
+        propertyAddress(kAudioDevicePropertyTransportType),
+        outputTransportType
+    ) && outputTransportType == kAudioDeviceTransportTypeAggregate) {
+        if (error != nullptr) {
+            *error = makeError(
+                EngineError::unsupportedOutputDevice,
+                @"当前默认输出是聚合设备，暂不接管以保护原声。"
+            );
+        }
+        return NO;
+    }
+    if (channelCount(_outputDeviceID, kAudioDevicePropertyScopeInput) > 0) {
+        if (error != nullptr) {
+            *error = makeError(
+                EngineError::unsupportedOutputDevice,
+                @"当前输出设备同时包含输入通道，暂不接管以避免误路由麦克风。"
+            );
+        }
+        return NO;
+    }
+
+    if (!firstOutputStream(_outputDeviceID, _outputStreamIndex, _outputFormat)) {
+        if (error != nullptr) {
+            *error = makeError(EngineError::outputStreamUnavailable, @"默认设备没有可用的输出音频流。");
+        }
+        return NO;
+    }
+    if (!isSupportedFloatFormat(_outputFormat)) {
+        if (error != nullptr) {
+            *error = makeError(
+                EngineError::unsupportedOutputFormat,
+                @"当前输出设备不是可安全处理的 32 位浮点格式。"
+            );
+        }
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)createAggregateDevice:(NSError* _Nullable* _Nullable)error {
+    NSMutableArray<NSDictionary*>* tapList = [NSMutableArray arrayWithCapacity:_channels.size()];
+    for (const auto& channel : _channels) {
+        [tapList addObject:@{
+            @kAudioSubTapUIDKey: channel->tapUID,
+            @kAudioSubTapDriftCompensationKey: @YES
+        }];
+    }
+
+    NSString* aggregateUID = [
+        NSString stringWithFormat:@"com.cyleft.NotchMixer.graph.%@",
+        NSUUID.UUID.UUIDString
+    ];
+    NSDictionary* aggregateDescription = @{
+        @kAudioAggregateDeviceNameKey: @"Notch Mixer · Shared Audio Graph",
+        @kAudioAggregateDeviceUIDKey: aggregateUID,
+        @kAudioAggregateDeviceIsPrivateKey: @YES,
+        @kAudioAggregateDeviceIsStackedKey: @NO,
+        @kAudioAggregateDeviceMainSubDeviceKey: _outputDeviceUID,
+        @kAudioAggregateDeviceSubDeviceListKey: @[
+            @{
+                @kAudioSubDeviceUIDKey: _outputDeviceUID
+            }
+        ],
+        @kAudioAggregateDeviceTapListKey: tapList,
+        @kAudioAggregateDeviceTapAutoStartKey: @YES
+    };
+
+    const auto status = AudioHardwareCreateAggregateDevice(
+        (__bridge CFDictionaryRef)aggregateDescription,
+        &_aggregateDeviceID
+    );
+    if (status != noErr || _aggregateDeviceID == kAudioObjectUnknown) {
+        _aggregateDeviceID = kAudioObjectUnknown;
+        if (error != nullptr) {
+            *error = makeError(
+                EngineError::createAggregateFailed,
+                @"无法创建共享聚合音频设备。",
+                status
+            );
+        }
+        return NO;
+    }
+    return [self waitForCurrentGraph:error];
+}
+
+- (BOOL)setAggregateTapList:(NSError* _Nullable* _Nullable)error {
+    if (_aggregateDeviceID == kAudioObjectUnknown) {
+        return NO;
+    }
+    NSMutableArray<NSString*>* tapUIDs = [NSMutableArray arrayWithCapacity:_channels.size()];
+    for (const auto& channel : _channels) {
+        [tapUIDs addObject:channel->tapUID];
+    }
+    CFArrayRef tapList = (__bridge CFArrayRef)tapUIDs;
+    auto address = propertyAddress(kAudioAggregateDevicePropertyTapList);
+    const auto size = UInt32(sizeof(tapList));
+    const auto status = AudioObjectSetPropertyData(
+        _aggregateDeviceID,
+        &address,
+        0,
+        nullptr,
+        size,
+        &tapList
+    );
+    if (status != noErr) {
+        if (error != nullptr) {
+            *error = makeError(
+                EngineError::updateTapListFailed,
+                @"无法更新共享音频图中的应用列表。",
+                status
+            );
+        }
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)waitForCurrentGraph:(NSError* _Nullable* _Nullable)error {
+    const auto expectedChannels = _outputFormat.mChannelsPerFrame
+        * static_cast<UInt32>(_channels.size());
+    const auto ready = waitForGraphDevice(
+        _aggregateDeviceID,
+        static_cast<UInt32>(_channels.size()),
+        expectedChannels,
+        _outputFormat.mChannelsPerFrame
+    );
+    if (!ready && error != nullptr) {
+        *error = makeError(
+            EngineError::aggregateNotReady,
+            @"共享聚合音频设备未在限时内就绪。"
+        );
+    }
+    return ready;
+}
+
+- (BOOL)startIO:(NSError* _Nullable* _Nullable)error {
+    if (_channels.empty() || _aggregateDeviceID == kAudioObjectUnknown) {
+        return NO;
+    }
+
+    _runtime = std::make_unique<GraphRuntime>();
+    _runtime->channels.reserve(_channels.size());
+    for (const auto& channel : _channels) {
+        _runtime->channels.push_back(channel.get());
+    }
+
+    auto status = AudioDeviceCreateIOProcID(
+        _aggregateDeviceID,
+        graphIOProc,
+        _runtime.get(),
+        &_ioProcID
+    );
+    if (status != noErr || _ioProcID == nullptr) {
+        _ioProcID = nullptr;
+        _runtime.reset();
+        if (error != nullptr) {
+            *error = makeError(
+                EngineError::createIOProcFailed,
+                @"无法建立共享实时音频处理回调。",
+                status
+            );
+        }
+        return NO;
+    }
+
+    status = AudioDeviceStart(_aggregateDeviceID, _ioProcID);
+    if (status != noErr) {
+        AudioDeviceDestroyIOProcID(_aggregateDeviceID, _ioProcID);
+        _ioProcID = nullptr;
+        _runtime.reset();
+        if (error != nullptr) {
+            *error = makeError(
+                EngineError::startDeviceFailed,
+                @"无法启动共享应用音频通道。",
+                status
+            );
+        }
+        return NO;
+    }
+    return YES;
+}
+
+- (void)stopIO {
+    if (_aggregateDeviceID != kAudioObjectUnknown && _ioProcID != nullptr) {
+        AudioDeviceStop(_aggregateDeviceID, _ioProcID);
+        AudioDeviceDestroyIOProcID(_aggregateDeviceID, _ioProcID);
+    }
+    _ioProcID = nullptr;
+    _runtime.reset();
+}
+
+- (BOOL)reconfigureIO:(NSError* _Nullable* _Nullable)error {
+    [self stopIO];
+    return [self setAggregateTapList:error]
+        && [self waitForCurrentGraph:error]
+        && [self startIO:error];
+}
+
+- (void)destroyAggregateDevice {
+    [self stopIO];
+    if (_aggregateDeviceID != kAudioObjectUnknown) {
+        AudioHardwareDestroyAggregateDevice(_aggregateDeviceID);
+        _aggregateDeviceID = kAudioObjectUnknown;
+    }
+}
+
+- (void)resetOutput {
+    _outputDeviceID = kAudioObjectUnknown;
+    _outputDeviceUID = nil;
+    _outputStreamIndex = 0;
+    _outputFormat = {};
+}
+
 @end
 
 @interface NMAudioChannelEngine () {
@@ -551,6 +1168,8 @@ void processAudio(
     result.invalidSampleCount = snapshot.invalidSampleCount;
     result.inputPeak = snapshot.inputPeak;
     result.outputPeak = snapshot.outputPeak;
+    result.inputRMS = snapshot.inputRMS;
+    result.outputRMS = snapshot.outputRMS;
     return result;
 }
 

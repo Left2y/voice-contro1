@@ -1,12 +1,14 @@
 .DS_Store
 DerivedData/
 .derived-*/
+.derived-*.log
 build/
 .build/
 .swiftpm/
 *.xcuserstate
 *.xccheckout
 *.xcscmblueprint
+*.profraw
 xcuserdata/
 NotchMixer.xcodeproj/project.xcworkspace/xcuserdata/
 NotchMixer.xcodeproj/xcuserdata/

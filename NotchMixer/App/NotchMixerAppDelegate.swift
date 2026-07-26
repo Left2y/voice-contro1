@@ -14,12 +14,13 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
     )
 
     override init() {
-        let existingInstance = Self.runningInstance()
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let existingInstance = isRunningTests ? nil : Self.runningInstance()
         self.existingInstance = existingInstance
-        ownsAudioSession = existingInstance == nil
+        ownsAudioSession = !isRunningTests && existingInstance == nil
         model = AppModel(
-            startsMonitoring: existingInstance == nil,
-            restoresStoredChannels: existingInstance == nil
+            startsMonitoring: !isRunningTests && existingInstance == nil,
+            restoresStoredChannels: !isRunningTests && existingInstance == nil
         )
         super.init()
         Self.current = self

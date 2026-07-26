@@ -25,12 +25,38 @@ struct AppIconView: View {
     }
 
     private var applicationIcon: NSImage? {
-        guard
-            let bundleID = channel.bundleID,
-            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        else {
+        guard let bundleID = channel.bundleID else { return nil }
+        return AppIconCache.shared.icon(for: bundleID)
+    }
+}
+
+/// App icons are immutable for the lifetime of this process. Resolving and
+/// decoding them from disk inside `View.body` used to contend with the island
+/// spring on the main thread whenever expanded content was mounted.
+@MainActor
+final class AppIconCache {
+    static let shared = AppIconCache()
+
+    private let images = NSCache<NSString, NSImage>()
+
+    func prewarm(_ channels: [AppChannelSnapshot]) {
+        for bundleID in channels.compactMap(\.bundleID) {
+            _ = icon(for: bundleID)
+        }
+    }
+
+    func icon(for bundleID: String) -> NSImage? {
+        let key = bundleID as NSString
+        if let cached = images.object(forKey: key) {
+            return cached
+        }
+        guard let url = NSWorkspace.shared.urlForApplication(
+            withBundleIdentifier: bundleID
+        ) else {
             return nil
         }
-        return NSWorkspace.shared.icon(forFile: url.path)
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        images.setObject(icon, forKey: key)
+        return icon
     }
 }

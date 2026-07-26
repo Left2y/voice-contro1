@@ -18,16 +18,47 @@ final class NotchIslandPresentation: ObservableObject {
         self.geometry = geometry
     }
 
+    /// A stable transparent canvas for every island state.
+    ///
+    /// Resizing an NSWindow is paced by AppKit's window server while the
+    /// SwiftUI tree is paced by the display link. Keeping the window fixed
+    /// lets the silhouette and its contents share one display-synchronised
+    /// spring instead of visibly chasing one another.
+    var windowSize: CGSize {
+        let topFlareWidth = NotchIslandShape.topCurl * 2
+        let maximumWidth = max(
+            468,
+            geometry.notchWidth + 188,
+            geometry.notchWidth + 104
+        )
+        return CGSize(
+            width: maximumWidth + topFlareWidth,
+            height: geometry.notchHeight + 660
+        )
+    }
+
     var visibleSize: CGSize {
+        size(for: mode)
+    }
+
+    func size(for mode: Mode) -> CGSize {
+        let topFlareWidth = NotchIslandShape.topCurl * 2
+
         switch mode {
         case .compact:
             if geometry.hasPhysicalNotch {
-                return CGSize(width: geometry.notchWidth + 104, height: geometry.notchHeight)
+                return CGSize(
+                    width: geometry.notchWidth + 104 + topFlareWidth,
+                    height: geometry.notchHeight
+                )
             }
-            return CGSize(width: 216, height: max(geometry.notchHeight, 28))
+            return CGSize(
+                width: 216 + topFlareWidth,
+                height: max(geometry.notchHeight, 28)
+            )
         case .peek:
             return CGSize(
-                width: max(geometry.notchWidth + 188, 356),
+                width: max(geometry.notchWidth + 188, 356) + topFlareWidth,
                 height: geometry.notchHeight + 62
             )
         case .expanded:
@@ -35,9 +66,12 @@ final class NotchIslandPresentation: ObservableObject {
             if channelCount == 0 {
                 bodyHeight = 292
             } else {
-                bodyHeight = min(454, 138 + CGFloat(channelCount) * 82)
+                bodyHeight = min(660, 132 + CGFloat(channelCount) * 75)
             }
-            return CGSize(width: 468, height: geometry.notchHeight + bodyHeight)
+            return CGSize(
+                width: 468 + topFlareWidth,
+                height: geometry.notchHeight + bodyHeight
+            )
         }
     }
 

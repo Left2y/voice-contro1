@@ -3,14 +3,31 @@ SCHEME := NotchMixer
 INTEGRATION_SCHEME := NotchMixerAudioIntegration
 REAL_APP_INTEGRATION_SCHEME := NotchMixerRealAppIntegration
 DESTINATION := platform=macOS
+RELEASE_DERIVED_DATA := .build/ReleaseDerivedData
+LOCAL_APP := $(abspath ../NotchMixer.app)
 
-.PHONY: project build test integration-test real-app-test clean
+.PHONY: project build release install-local test integration-test real-app-test clean
 
 project:
 	xcodegen generate
 
 build: project
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination '$(DESTINATION)' build
+
+release: project
+	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -configuration Release \
+		-destination 'generic/platform=macOS' \
+		-derivedDataPath '$(RELEASE_DERIVED_DATA)' \
+		ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO \
+		ENABLE_CODE_COVERAGE=NO \
+		CLANG_ENABLE_CODE_COVERAGE=NO \
+		CLANG_COVERAGE_MAPPING=NO \
+		GCC_GENERATE_TEST_COVERAGE_FILES=NO \
+		GCC_INSTRUMENT_PROGRAM_FLOW_ARCS=NO build
+
+install-local: release
+	ditto '$(RELEASE_DERIVED_DATA)/Build/Products/Release/NotchMixer.app' '$(LOCAL_APP)'
+	./scripts/sign-local.sh '$(LOCAL_APP)'
 
 test: project
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination '$(DESTINATION)' test

@@ -43,6 +43,9 @@ struct StereoBufferList {
     XCTAssertEqual(metrics.lastCallbackHostTime, 123ULL);
     XCTAssertEqualWithAccuracy(metrics.inputPeak, 1.0F, 0.0001F);
     XCTAssertEqualWithAccuracy(metrics.outputPeak, 1.0F, 0.0001F);
+    const auto expectedRMS = std::sqrt(0.46875F);
+    XCTAssertEqualWithAccuracy(metrics.inputRMS, expectedRMS, 0.0001F);
+    XCTAssertEqualWithAccuracy(metrics.outputRMS, expectedRMS, 0.0001F);
 }
 
 - (void)testGainChangeRampsWithoutDiscontinuity {
@@ -93,6 +96,36 @@ struct StereoBufferList {
     XCTAssertEqual(output[0], 0.0F);
     XCTAssertEqual(output[1], 0.0F);
     XCTAssertEqual(dsp.metrics().invalidSampleCount, 2ULL);
+}
+
+- (void)testIndependentDSPsMixIntoOneOutputWithoutChangingEachOther {
+    constexpr UInt32 frameCount = 2;
+    std::vector<float> firstInput{0.8F, -0.8F, 0.4F, -0.4F};
+    std::vector<float> secondInput{0.2F, -0.2F, 0.6F, -0.6F};
+    std::vector<float> output(frameCount * 2, 0.0F);
+    StereoBufferList firstList(firstInput.data(), frameCount);
+    StereoBufferList secondList(secondInput.data(), frameCount);
+    StereoBufferList outputList(output.data(), frameCount);
+    notchmixer::MixerDSP firstDSP(48'000.0, 0.25F);
+    notchmixer::MixerDSP secondDSP(48'000.0, 0.5F);
+
+    firstDSP.mix(firstList.list.mBuffers[0], outputList.list.mBuffers[0], frameCount, 11);
+    secondDSP.mix(secondList.list.mBuffers[0], outputList.list.mBuffers[0], frameCount, 11);
+
+    XCTAssertEqualWithAccuracy(output[0], 0.30F, 0.0001F);
+    XCTAssertEqualWithAccuracy(output[1], -0.30F, 0.0001F);
+    XCTAssertEqualWithAccuracy(output[2], 0.40F, 0.0001F);
+    XCTAssertEqualWithAccuracy(output[3], -0.40F, 0.0001F);
+    XCTAssertEqualWithAccuracy(
+        firstDSP.metrics().outputPeak / firstDSP.metrics().inputPeak,
+        0.25F,
+        0.0001F
+    );
+    XCTAssertEqualWithAccuracy(
+        secondDSP.metrics().outputPeak / secondDSP.metrics().inputPeak,
+        0.5F,
+        0.0001F
+    );
 }
 
 @end
