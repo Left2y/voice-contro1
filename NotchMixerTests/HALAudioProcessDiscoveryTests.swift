@@ -8,5 +8,96 @@ final class HALAudioProcessDiscoveryTests: XCTestCase {
 
         XCTAssertEqual(Set(objectIDs).count, objectIDs.count)
         XCTAssertTrue(processes.allSatisfy { $0.processID > 0 })
+        XCTAssertFalse(processes.contains(where: { $0.processID == getpid() }))
+    }
+
+    func testResolverPromotesBrowserAudioHelperToParentApplication() {
+        let resolver = AudioProcessApplicationResolver(
+            applicationLookup: { processID in
+                processID == 100
+                    ? AudioProcessApplicationIdentity(
+                        bundleID: "company.thebrowser.dia",
+                        displayName: "Dia"
+                    )
+                    : nil
+            },
+            parentProcessLookup: { processID in
+                processID == 101 ? 100 : nil
+            },
+            registeredApplicationLookup: { _ in nil }
+        )
+
+        let application = resolver.resolve(
+            processID: 101,
+            audioBundleID: "company.thebrowser.browser.helper"
+        )
+
+        XCTAssertEqual(
+            application,
+            AudioProcessApplicationIdentity(
+                bundleID: "company.thebrowser.dia",
+                displayName: "Dia"
+            )
+        )
+    }
+
+    func testResolverUsesRegisteredHostNameWhenAudioBundleIDIsAlreadyCorrect() {
+        let resolver = AudioProcessApplicationResolver(
+            applicationLookup: { processID in
+                processID == 201
+                    ? AudioProcessApplicationIdentity(
+                        bundleID: "com.apple.WebKit.WebContent",
+                        displayName: "helper"
+                    )
+                    : nil
+            },
+            parentProcessLookup: { _ in 1 },
+            registeredApplicationLookup: { bundleID in
+                bundleID == "com.apple.Safari"
+                    ? AudioProcessApplicationIdentity(bundleID: bundleID, displayName: "Safari")
+                    : nil
+            }
+        )
+
+        let application = resolver.resolve(
+            processID: 201,
+            audioBundleID: "com.apple.Safari"
+        )
+
+        XCTAssertEqual(
+            application,
+            AudioProcessApplicationIdentity(bundleID: "com.apple.Safari", displayName: "Safari")
+        )
+    }
+
+    func testResolverLeavesUnrelatedAudioApplicationUnchanged() {
+        let resolver = AudioProcessApplicationResolver(
+            applicationLookup: { processID in
+                processID == 301
+                    ? AudioProcessApplicationIdentity(
+                        bundleID: "com.tencent.QQMusicMac",
+                        displayName: "QQ音乐"
+                    )
+                    : nil
+            },
+            parentProcessLookup: { _ in
+                XCTFail("A normal application should not require a parent-process lookup")
+                return nil
+            },
+            registeredApplicationLookup: { _ in nil }
+        )
+
+        let application = resolver.resolve(
+            processID: 301,
+            audioBundleID: "com.tencent.QQMusicMac"
+        )
+
+        XCTAssertEqual(
+            application,
+            AudioProcessApplicationIdentity(
+                bundleID: "com.tencent.QQMusicMac",
+                displayName: "QQ音乐"
+            )
+        )
     }
 }
