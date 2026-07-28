@@ -91,8 +91,10 @@ final class AppModel: ObservableObject {
         .sorted { lhs, rhs in
             let lhsSetting = storedSettings[lhs.id]
             let rhsSetting = storedSettings[rhs.id]
-            if lhsSetting?.isFavorite != rhsSetting?.isFavorite {
-                return lhsSetting?.isFavorite == true
+            let lhsIsFavorite = lhsSetting?.isFavorite == true
+            let rhsIsFavorite = rhsSetting?.isFavorite == true
+            if lhsIsFavorite != rhsIsFavorite {
+                return lhsIsFavorite
             }
             if lhs.isRunningOutput != rhs.isRunningOutput {
                 return lhs.isRunningOutput
@@ -161,6 +163,7 @@ final class AppModel: ObservableObject {
     func unignore(_ channel: AppChannelSnapshot) {
         var setting = storedSettings[channel.id] ?? .native
         setting.isIgnored = false
+        setting.lastUsedAt = Date()
         storedSettings[channel.id] = setting
         saveSettingsImmediately()
         objectWillChange.send()
@@ -185,7 +188,6 @@ final class AppModel: ObservableObject {
     }
 
     func saveCurrentScene() {
-        let sceneNumber = scenes.count + 1
         let channelControls = Dictionary(
             uniqueKeysWithValues: visibleChannels.map { channel in
                 let control = control(for: channel)
@@ -197,14 +199,15 @@ final class AppModel: ObservableObject {
         )
         guard !channelControls.isEmpty else { return }
         scenes.append(
-            MixerScene(name: "场景 \(sceneNumber)", channelControls: channelControls)
+            MixerScene(name: nextSceneName(), channelControls: channelControls)
         )
         sceneStore.save(scenes)
     }
 
     func applyScene(_ scene: MixerScene) {
         let channelsByID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
-        for (channelID, sceneControl) in scene.channelControls {
+        for (channelID, storedSceneControl) in scene.channelControls {
+            let sceneControl = storedSceneControl.normalized
             var setting = storedSettings[channelID] ?? .native
             setting.volume = sceneControl.volume
             setting.isMuted = sceneControl.isMuted
@@ -233,6 +236,15 @@ final class AppModel: ObservableObject {
     func deleteScene(_ scene: MixerScene) {
         scenes.removeAll(where: { $0.id == scene.id })
         sceneStore.save(scenes)
+    }
+
+    private func nextSceneName() -> String {
+        let existingNames = Set(scenes.map(\.name))
+        var index = 1
+        while existingNames.contains("场景 \(index)") {
+            index += 1
+        }
+        return "场景 \(index)"
     }
 
     func canRetry(_ channel: AppChannelSnapshot) -> Bool {

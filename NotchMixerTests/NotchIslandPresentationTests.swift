@@ -227,45 +227,96 @@ final class NotchIslandPresentationTests: XCTestCase {
     }
 }
 
-final class NotchIslandMouseEventPolicyTests: XCTestCase {
-    func testExpandedPanelOnlyCapturesVisibleSurface() {
-        XCTAssertTrue(
-            NotchIslandMouseEventPolicy.ignoresMouseEvents(
-                mode: .expanded,
-                isCursorInside: false
+final class NotchIslandWindowInteractionPolicyTests: XCTestCase {
+    func testExpandedPanelUsesItsRealInteractiveWindow() {
+        XCTAssertFalse(
+            NotchIslandWindowInteractionPolicy.mainWindowIgnoresMouseEvents(
+                mode: .expanded
             )
         )
         XCTAssertFalse(
-            NotchIslandMouseEventPolicy.ignoresMouseEvents(
-                mode: .expanded,
-                isCursorInside: true
-            )
+            NotchIslandWindowInteractionPolicy.usesHitWindow(mode: .expanded)
         )
     }
 
-    func testActivePointerGestureKeepsWindowInteractiveOutsideSurface() {
-        XCTAssertFalse(
-            NotchIslandMouseEventPolicy.ignoresMouseEvents(
-                mode: .expanded,
-                isCursorInside: false,
-                isPointerGestureActive: true
+    func testCompactAndPeekUseExactSizeHitWindow() {
+        XCTAssertTrue(
+            NotchIslandWindowInteractionPolicy.mainWindowIgnoresMouseEvents(
+                mode: .compact
             )
+        )
+        XCTAssertTrue(
+            NotchIslandWindowInteractionPolicy.mainWindowIgnoresMouseEvents(
+                mode: .peek
+            )
+        )
+        XCTAssertTrue(
+            NotchIslandWindowInteractionPolicy.usesHitWindow(mode: .compact)
+        )
+        XCTAssertTrue(
+            NotchIslandWindowInteractionPolicy.usesHitWindow(mode: .peek)
         )
     }
 
-    func testCompactPanelOnlyCapturesMouseInsideVisibleSurface() {
-        XCTAssertTrue(
-            NotchIslandMouseEventPolicy.ignoresMouseEvents(
-                mode: .compact,
-                isCursorInside: false
-            )
-        )
+    func testCollapseKeepsOldPanelInteractiveUntilSpringSettles() {
         XCTAssertFalse(
-            NotchIslandMouseEventPolicy.ignoresMouseEvents(
+            NotchIslandWindowInteractionPolicy.mainWindowIgnoresMouseEvents(
                 mode: .compact,
-                isCursorInside: true
+                isCollapseSettling: true
             )
         )
+    }
+}
+
+@MainActor
+final class NotchIslandHitViewTests: XCTestCase {
+    func testHitWindowCanReceiveTheFirstClickWithoutBecomingMain() {
+        let window = NotchIslandHitWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 320, height: 32),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        XCTAssertTrue(window.canBecomeKey)
+        XCTAssertFalse(window.canBecomeMain)
+        XCTAssertTrue(window.styleMask.contains(.nonactivatingPanel))
+    }
+
+    func testHitViewRoutesHoverAndFirstPressWithoutActivation() throws {
+        let view = NotchIslandHitView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 32)
+        )
+        var entered = 0
+        var exited = 0
+        var pressed = 0
+        view.onPointerEntered = { entered += 1 }
+        view.onPointerExited = { exited += 1 }
+        view.onPointerPressed = { pressed += 1 }
+        let event = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: CGPoint(x: 160, y: 16),
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            )
+        )
+
+        view.mouseEntered(with: event)
+        view.mouseDown(with: event)
+        view.mouseExited(with: event)
+        XCTAssertTrue(view.accessibilityPerformPress())
+
+        XCTAssertEqual(entered, 1)
+        XCTAssertEqual(pressed, 2)
+        XCTAssertEqual(exited, 1)
+        XCTAssertFalse(view.acceptsFirstResponder)
+        XCTAssertTrue(view.acceptsFirstMouse(for: event))
     }
 }
 

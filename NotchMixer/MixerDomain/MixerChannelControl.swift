@@ -61,40 +61,53 @@ struct StoredMixerSetting: Codable, Equatable, Sendable {
         lastUsedAt: Date? = nil,
         deviceControls: [String: StoredDeviceControl] = [:]
     ) {
-        self.volume = volume
+        self.volume = Self.clampedVolume(volume)
         self.isMuted = isMuted
         self.isEnabled = isEnabled
         self.isFavorite = isFavorite
         self.isIgnored = isIgnored
         self.lastUsedAt = lastUsedAt
-        self.deviceControls = deviceControls
+        self.deviceControls = deviceControls.mapValues(\.normalized)
     }
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        volume = try container.decode(Float.self, forKey: .volume)
+        volume = Self.clampedVolume(
+            try container.decode(Float.self, forKey: .volume)
+        )
         isMuted = try container.decode(Bool.self, forKey: .isMuted)
         isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
         isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         isIgnored = try container.decodeIfPresent(Bool.self, forKey: .isIgnored) ?? false
         lastUsedAt = try container.decodeIfPresent(Date.self, forKey: .lastUsedAt)
-        deviceControls = try container.decodeIfPresent(
+        deviceControls = (try container.decodeIfPresent(
             [String: StoredDeviceControl].self,
             forKey: .deviceControls
-        ) ?? [:]
+        ) ?? [:]).mapValues(\.normalized)
     }
 
     func control(forDeviceUID uid: String?) -> StoredDeviceControl {
         guard let uid, let deviceControl = deviceControls[uid] else {
             return StoredDeviceControl(volume: volume, isMuted: isMuted)
         }
-        return deviceControl
+        return deviceControl.normalized
+    }
+
+    private static func clampedVolume(_ volume: Float) -> Float {
+        min(max(volume.isFinite ? volume : 1, 0), 1)
     }
 }
 
 struct StoredDeviceControl: Codable, Equatable, Sendable {
     var volume: Float
     var isMuted: Bool
+
+    var normalized: StoredDeviceControl {
+        StoredDeviceControl(
+            volume: min(max(volume.isFinite ? volume : 1, 0), 1),
+            isMuted: isMuted
+        )
+    }
 }
 
 struct MixerScene: Codable, Equatable, Identifiable, Sendable {

@@ -52,6 +52,37 @@ final class MixerSettingsStoreTests: XCTestCase {
         XCTAssertTrue(migrated.deviceControls.isEmpty)
     }
 
+    func testLoadedVolumesAreNormalizedBeforeUse() throws {
+        let suiteName = "MixerSettingsStoreTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let JSON = """
+        {
+          "com.example.music": {
+            "volume": 4,
+            "isMuted": false,
+            "isEnabled": true,
+            "deviceControls": {
+              "speaker": {
+                "volume": -2,
+                "isMuted": true
+              }
+            }
+          }
+        }
+        """
+        defaults.set(Data(JSON.utf8), forKey: "test")
+        let store = UserDefaultsMixerSettingsStore(defaults: defaults, key: "test")
+
+        let loaded = try XCTUnwrap(store.load()["com.example.music"])
+
+        XCTAssertEqual(loaded.volume, 1)
+        XCTAssertEqual(
+            loaded.control(forDeviceUID: "speaker"),
+            StoredDeviceControl(volume: 0, isMuted: true)
+        )
+    }
+
     func testRoundTripsPerDeviceSettingsAndScenes() throws {
         let suiteName = "MixerSettingsStoreTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
