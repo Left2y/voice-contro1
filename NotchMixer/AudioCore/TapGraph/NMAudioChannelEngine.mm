@@ -40,7 +40,12 @@ enum class EngineError : NSInteger {
     createIOProcFailed,
     startDeviceFailed,
     duplicateChannel,
-    updateTapListFailed
+    updateTapListFailed,
+    tapOrderMismatch,
+    stopDeviceFailed,
+    destroyIOProcFailed,
+    destroyAggregateFailed,
+    rollbackFailed
 };
 
 NSString* fourCC(OSStatus status) {
@@ -96,7 +101,15 @@ bool isSupportedFloatFormat(const AudioStreamBasicDescription& format) noexcept 
     if ((format.mFormatFlags & requiredFlags) != requiredFlags) {
         return false;
     }
-    return format.mBitsPerChannel == 32 && format.mBytesPerFrame > 0;
+    if ((format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        || (format.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0) {
+        return false;
+    }
+    const auto expectedBytesPerFrame = format.mChannelsPerFrame * sizeof(float);
+    return format.mBitsPerChannel == 32
+        && format.mFramesPerPacket == 1
+        && format.mBytesPerFrame == expectedBytesPerFrame
+        && format.mBytesPerPacket == expectedBytesPerFrame;
 }
 
 bool formatsMatch(
@@ -241,6 +254,7 @@ struct GraphChannelContext final {
     AudioObjectID tapID;
     __strong NSString* tapUID;
     notchmixer::MixerDSP dsp;
+    float desiredGain;
     std::atomic<bool> alive{true};
 
     GraphChannelContext(
@@ -253,7 +267,8 @@ struct GraphChannelContext final {
         : channelID([channelID copy]),
           tapID(tapID),
           tapUID([tapUID copy]),
-          dsp(sampleRate, initialGain) {}
+          dsp(sampleRate, 1.0F),
+          desiredGain(initialGain) {}
 };
 
 struct GraphRuntime final {
@@ -325,6 +340,7 @@ void processGraphAudio(
         }
         channel->dsp.mix(input->mBuffers[index], outputBuffer, frameCount, hostTime);
     }
+    notchmixer::applySafetyLimiter(outputBuffer);
 }
 
 OSStatus graphIOProc(
@@ -418,10 +434,18 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
 @property(nonatomic, readwrite) uint64_t callbackCount;
 @property(nonatomic, readwrite) uint64_t lastCallbackHostTime;
 @property(nonatomic, readwrite) uint64_t invalidSampleCount;
+@property(nonatomic, readwrite) uint64_t validFrameCount;
+@property(nonatomic, readwrite) uint64_t emptyBufferCount;
+@property(nonatomic, readwrite) uint64_t lastValidHostTime;
+@property(nonatomic, readwrite) uint64_t meterUpdateCount;
 @property(nonatomic, readwrite) float inputPeak;
 @property(nonatomic, readwrite) float outputPeak;
 @property(nonatomic, readwrite) float inputRMS;
 @property(nonatomic, readwrite) float outputRMS;
+@property(nonatomic, readwrite) float meterInputPeak;
+@property(nonatomic, readwrite) float meterOutputPeak;
+@property(nonatomic, readwrite) float meterInputRMS;
+@property(nonatomic, readwrite) float meterOutputRMS;
 
 @end
 
@@ -440,6 +464,12 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
 }
 
 @property(nonatomic, readwrite, getter=isRunning) BOOL running;
+
+- (BOOL)stopIO:(NSError* _Nullable* _Nullable)error;
+- (BOOL)destroyAggregateDevice:(NSError* _Nullable* _Nullable)error;
+- (void)fadeAllToNative;
+- (void)restoreDesiredGains;
+- (void)teardownGraphFailOpen;
 
 @end
 
@@ -500,18 +530,43 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
     _channels.push_back(std::move(channel));
     if (_aggregateDeviceID == kAudioObjectUnknown) {
         if (![self createAggregateDevice:error] || ![self startIO:error]) {
-            auto failedChannel = std::move(_channels.back());
-            _channels.pop_back();
-            AudioHardwareDestroyProcessTap(failedChannel->tapID);
-            [self destroyAggregateDevice];
-            [self resetOutput];
+            [self teardownGraphFailOpen];
             return NO;
         }
+        [self restoreDesiredGains];
     } else if (![self reconfigureIO:error]) {
         auto failedChannel = std::move(_channels.back());
         _channels.pop_back();
-        AudioHardwareDestroyProcessTap(failedChannel->tapID);
-        [self reconfigureIO:nullptr];
+
+        // If IOProc destruction itself failed, the old aggregate composition is
+        // still authoritative. Do not mutate its tap list underneath a live or
+        // registered callback.
+        if (_ioProcID != nullptr) {
+            AudioHardwareDestroyProcessTap(failedChannel->tapID);
+            [self restoreDesiredGains];
+            return NO;
+        }
+
+        NSError* rollbackError = nil;
+        const auto rolledBack = [self setAggregateTapList:&rollbackError]
+            && [self waitForCurrentGraph:&rollbackError]
+            && [self startIO:&rollbackError];
+        if (rolledBack) {
+            [self restoreDesiredGains];
+            AudioHardwareDestroyProcessTap(failedChannel->tapID);
+            self.running = YES;
+            return NO;
+        }
+
+        _channels.push_back(std::move(failedChannel));
+        [self teardownGraphFailOpen];
+        if (error != nullptr) {
+            *error = makeError(
+                EngineError::rollbackFailed,
+                @"共享音频图回滚失败，已停止全部接管并恢复系统原声。",
+                noErr
+            );
+        }
         return NO;
     }
 
@@ -525,7 +580,8 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
         return;
     }
     const auto clampedVolume = std::clamp(std::isfinite(volume) ? volume : 1.0F, 0.0F, 1.0F);
-    channel->dsp.setTargetGain(muted ? 0.0F : clampedVolume);
+    channel->desiredGain = muted ? 0.0F : clampedVolume;
+    channel->dsp.setTargetGain(channel->desiredGain);
 }
 
 - (NMAudioChannelMetrics*)metricsForChannelID:(NSString*)channelID {
@@ -538,10 +594,18 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
     result.callbackCount = metrics.callbackCount;
     result.lastCallbackHostTime = metrics.lastCallbackHostTime;
     result.invalidSampleCount = metrics.invalidSampleCount;
+    result.validFrameCount = metrics.validFrameCount;
+    result.emptyBufferCount = metrics.emptyBufferCount;
+    result.lastValidHostTime = metrics.lastValidHostTime;
+    result.meterUpdateCount = metrics.meterUpdateCount;
     result.inputPeak = metrics.inputPeak;
     result.outputPeak = metrics.outputPeak;
     result.inputRMS = metrics.inputRMS;
     result.outputRMS = metrics.outputRMS;
+    result.meterInputPeak = metrics.meterInputPeak;
+    result.meterOutputPeak = metrics.meterOutputPeak;
+    result.meterInputRMS = metrics.meterInputRMS;
+    result.meterOutputRMS = metrics.meterOutputRMS;
     return result;
 }
 
@@ -561,7 +625,12 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
         (*iterator)->dsp.setTargetGain(1.0F);
         usleep(20'000);
     }
-    [self stopIO];
+    [self fadeAllToNative];
+    NSError* stopError = nil;
+    if (![self stopIO:&stopError]) {
+        [self restoreDesiredGains];
+        return;
+    }
 
     const auto index = static_cast<size_t>(std::distance(_channels.begin(), iterator));
     auto removedChannel = std::move(*iterator);
@@ -569,7 +638,16 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
     _channels.erase(iterator);
 
     if (_channels.empty()) {
-        [self destroyAggregateDevice];
+        if (![self destroyAggregateDevice:nullptr]) {
+            // The callback is already gone, so releasing the tap is safer than
+            // resurrecting a half-destroyed aggregate and risking persistent
+            // silence. Private aggregate devices are reclaimed by coreaudiod.
+            AudioHardwareDestroyProcessTap(removedChannel->tapID);
+            _aggregateDeviceID = kAudioObjectUnknown;
+            [self resetOutput];
+            self.running = NO;
+            return;
+        }
         AudioHardwareDestroyProcessTap(removedChannel->tapID);
         [self resetOutput];
         self.running = NO;
@@ -580,6 +658,7 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
     if ([self setAggregateTapList:&reconfigurationError]
         && [self waitForCurrentGraph:&reconfigurationError]
         && [self startIO:&reconfigurationError]) {
+        [self restoreDesiredGains];
         AudioHardwareDestroyProcessTap(removedChannel->tapID);
         self.running = YES;
         return;
@@ -590,11 +669,22 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
     [self setAggregateTapList:nullptr];
     [self waitForCurrentGraph:nullptr];
     self.running = [self startIO:nullptr];
+    if (self.running) {
+        [self restoreDesiredGains];
+        return;
+    }
+
+    [self teardownGraphFailOpen];
 }
 
 - (void)stopImmediately {
-    [self stopIO];
-    [self destroyAggregateDevice];
+    [self fadeAllToNative];
+    if (![self stopIO:nullptr]) {
+        [self restoreDesiredGains];
+        self.running = _ioProcID != nullptr;
+        return;
+    }
+    const auto aggregateDestroyed = [self destroyAggregateDevice:nullptr];
     for (auto& channel : _channels) {
         channel->alive.store(false, std::memory_order_relaxed);
         if (channel->tapID != kAudioObjectUnknown) {
@@ -603,6 +693,9 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
         }
     }
     _channels.clear();
+    if (!aggregateDestroyed) {
+        _aggregateDeviceID = kAudioObjectUnknown;
+    }
     [self resetOutput];
     self.running = NO;
 }
@@ -776,11 +869,46 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
             @"共享聚合音频设备未在限时内就绪。"
         );
     }
-    return ready;
+    if (!ready) {
+        return NO;
+    }
+
+    CFArrayRef rawTapList = nullptr;
+    UInt32 tapListSize = sizeof(rawTapList);
+    auto tapListAddress = propertyAddress(kAudioAggregateDevicePropertyTapList);
+    const auto tapListStatus = AudioObjectGetPropertyData(
+        _aggregateDeviceID,
+        &tapListAddress,
+        0,
+        nullptr,
+        &tapListSize,
+        &rawTapList
+    );
+    NSArray* actualTapList = rawTapList == nullptr
+        ? nil
+        : CFBridgingRelease(rawTapList);
+    NSMutableArray<NSString*>* expectedTapList = [
+        NSMutableArray arrayWithCapacity:_channels.size()
+    ];
+    for (const auto& channel : _channels) {
+        [expectedTapList addObject:channel->tapUID];
+    }
+    const auto orderMatches = tapListStatus == noErr
+        && [actualTapList isEqualToArray:expectedTapList];
+    if (!orderMatches && error != nullptr) {
+        *error = makeError(
+            EngineError::tapOrderMismatch,
+            @"共享音频图中的 Tap 顺序与应用线路不一致，已放弃接管。",
+            tapListStatus
+        );
+    }
+    return orderMatches;
 }
 
 - (BOOL)startIO:(NSError* _Nullable* _Nullable)error {
-    if (_channels.empty() || _aggregateDeviceID == kAudioObjectUnknown) {
+    if (_channels.empty()
+        || _aggregateDeviceID == kAudioObjectUnknown
+        || _ioProcID != nullptr) {
         return NO;
     }
 
@@ -826,28 +954,113 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
     return YES;
 }
 
-- (void)stopIO {
+- (BOOL)stopIO:(NSError* _Nullable* _Nullable)error {
     if (_aggregateDeviceID != kAudioObjectUnknown && _ioProcID != nullptr) {
-        AudioDeviceStop(_aggregateDeviceID, _ioProcID);
-        AudioDeviceDestroyIOProcID(_aggregateDeviceID, _ioProcID);
+        const auto stopStatus = AudioDeviceStop(_aggregateDeviceID, _ioProcID);
+        if (stopStatus != noErr
+            && stopStatus != kAudioHardwareNotRunningError) {
+            if (error != nullptr) {
+                *error = makeError(
+                    EngineError::stopDeviceFailed,
+                    @"无法安全停止共享实时音频回调。",
+                    stopStatus
+                );
+            }
+            return NO;
+        }
+        const auto destroyStatus = AudioDeviceDestroyIOProcID(
+            _aggregateDeviceID,
+            _ioProcID
+        );
+        if (destroyStatus != noErr) {
+            if (error != nullptr) {
+                *error = makeError(
+                    EngineError::destroyIOProcFailed,
+                    @"无法安全销毁共享实时音频回调。",
+                    destroyStatus
+                );
+            }
+            return NO;
+        }
     }
     _ioProcID = nullptr;
     _runtime.reset();
+    return YES;
 }
 
 - (BOOL)reconfigureIO:(NSError* _Nullable* _Nullable)error {
-    [self stopIO];
-    return [self setAggregateTapList:error]
+    [self fadeAllToNative];
+    if (![self stopIO:error]) {
+        [self restoreDesiredGains];
+        return NO;
+    }
+    const auto configured = [self setAggregateTapList:error]
         && [self waitForCurrentGraph:error]
         && [self startIO:error];
+    if (configured) {
+        [self restoreDesiredGains];
+    }
+    return configured;
 }
 
-- (void)destroyAggregateDevice {
-    [self stopIO];
+- (BOOL)destroyAggregateDevice:(NSError* _Nullable* _Nullable)error {
+    if (![self stopIO:error]) {
+        return NO;
+    }
     if (_aggregateDeviceID != kAudioObjectUnknown) {
-        AudioHardwareDestroyAggregateDevice(_aggregateDeviceID);
+        const auto status = AudioHardwareDestroyAggregateDevice(
+            _aggregateDeviceID
+        );
+        if (status != noErr) {
+            if (error != nullptr) {
+                *error = makeError(
+                    EngineError::destroyAggregateFailed,
+                    @"无法销毁共享聚合音频设备。",
+                    status
+                );
+            }
+            return NO;
+        }
         _aggregateDeviceID = kAudioObjectUnknown;
     }
+    return YES;
+}
+
+- (void)fadeAllToNative {
+    if (!self.running || _ioProcID == nullptr) {
+        return;
+    }
+    for (const auto& channel : _channels) {
+        channel->dsp.setTargetGain(1.0F);
+    }
+    usleep(20'000);
+}
+
+- (void)restoreDesiredGains {
+    for (const auto& channel : _channels) {
+        channel->dsp.setTargetGain(channel->desiredGain);
+    }
+}
+
+- (void)teardownGraphFailOpen {
+    if (![self stopIO:nullptr]) {
+        [self restoreDesiredGains];
+        return;
+    }
+    const auto aggregateDestroyed = [self destroyAggregateDevice:nullptr];
+    for (auto& channel : _channels) {
+        channel->alive.store(false, std::memory_order_relaxed);
+        if (channel->tapID != kAudioObjectUnknown) {
+            AudioHardwareDestroyProcessTap(channel->tapID);
+            channel->tapID = kAudioObjectUnknown;
+        }
+    }
+    _channels.clear();
+    if (!aggregateDestroyed) {
+        _aggregateDeviceID = kAudioObjectUnknown;
+    }
+    [self resetOutput];
+    self.running = NO;
 }
 
 - (void)resetOutput {
@@ -1166,10 +1379,15 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
     result.callbackCount = snapshot.callbackCount;
     result.lastCallbackHostTime = snapshot.lastCallbackHostTime;
     result.invalidSampleCount = snapshot.invalidSampleCount;
+    result.meterUpdateCount = snapshot.meterUpdateCount;
     result.inputPeak = snapshot.inputPeak;
     result.outputPeak = snapshot.outputPeak;
     result.inputRMS = snapshot.inputRMS;
     result.outputRMS = snapshot.outputRMS;
+    result.meterInputPeak = snapshot.meterInputPeak;
+    result.meterOutputPeak = snapshot.meterOutputPeak;
+    result.meterInputRMS = snapshot.meterInputRMS;
+    result.meterOutputRMS = snapshot.meterOutputRMS;
     return result;
 }
 

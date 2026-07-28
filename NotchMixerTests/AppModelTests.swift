@@ -47,6 +47,44 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.control(for: model.visibleChannels[0]).volume, 0.55)
     }
 
+    func testFavoritesSortFirstAndIgnoredAppsDisappear() throws {
+        let discovery = StaticAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 110,
+                processID: 1_010,
+                bundleID: "com.example.meeting",
+                displayName: "Meeting",
+                isRunningOutput: true
+            ),
+            AudioProcessSnapshot(
+                objectID: 111,
+                processID: 1_011,
+                bundleID: "com.example.music",
+                displayName: "Music",
+                isRunningOutput: false
+            )
+        ])
+        let settings = StaticMixerSettingsStore(settings: [
+            "com.example.music": StoredMixerSetting(
+                volume: 0.5,
+                isMuted: false,
+                isEnabled: false,
+                isFavorite: true
+            )
+        ])
+        let model = AppModel(
+            discovery: discovery,
+            settingsStore: settings,
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+
+        XCTAssertEqual(model.visibleChannels.map(\.displayName), ["Music", "Meeting"])
+        let music = try XCTUnwrap(model.visibleChannels.first)
+        model.ignore(music)
+        XCTAssertEqual(model.visibleChannels.map(\.displayName), ["Meeting"])
+    }
+
     private func makeModel() -> AppModel {
         let discovery = StaticAudioProcessDiscovery(processes: [
             AudioProcessSnapshot(

@@ -7,10 +7,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) uint64_t callbackCount;
 @property(nonatomic, readonly) uint64_t lastCallbackHostTime;
 @property(nonatomic, readonly) uint64_t invalidSampleCount;
+@property(nonatomic, readonly) uint64_t validFrameCount;
+@property(nonatomic, readonly) uint64_t emptyBufferCount;
+@property(nonatomic, readonly) uint64_t lastValidHostTime;
+@property(nonatomic, readonly) uint64_t meterUpdateCount;
 @property(nonatomic, readonly) float inputPeak;
 @property(nonatomic, readonly) float outputPeak;
 @property(nonatomic, readonly) float inputRMS;
 @property(nonatomic, readonly) float outputRMS;
+@property(nonatomic, readonly) float meterInputPeak;
+@property(nonatomic, readonly) float meterOutputPeak;
+@property(nonatomic, readonly) float meterInputRMS;
+@property(nonatomic, readonly) float meterOutputRMS;
 
 @end
 

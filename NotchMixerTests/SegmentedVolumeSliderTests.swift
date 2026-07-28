@@ -13,8 +13,8 @@ final class SegmentedVolumeSliderTests: XCTestCase {
                     get: { value },
                     set: { value = $0 }
                 ),
-                level: 0.5,
-                phase: 2,
+                waveformSamples: Array(repeating: 0.5, count: 128),
+                scrollProgress: 1,
                 isMuted: false,
                 accent: .green,
                 accessibilityLabel: "测试音量"
@@ -104,137 +104,198 @@ final class SegmentedVolumeSliderTests: XCTestCase {
         )
     }
 
-    func testEqualizerBarsNeverFillEveryRow() {
-        for column in 0..<80 {
-            let height = SegmentedVolumeSliderNSView.equalizerBarHeight(
-                column: column,
-                level: 1,
-                phase: 3.2
+    func testFilledMatrixKeepsEveryCellVisibleAtSilence() {
+        for row in 0..<5 {
+            let alpha = SegmentedVolumeSliderNSView.matrixCellOpacity(
+                intensity: 0,
+                isFilled: true,
+                row: row,
+                isMuted: false
             )
-            XCTAssertGreaterThanOrEqual(height, 1)
-            XCTAssertLessThanOrEqual(height, 4)
+            XCTAssertGreaterThanOrEqual(alpha, 0.11)
         }
     }
 
-    func testSilentEqualizerDoesNotDrawGreenBaseline() {
-        let heights = (0..<80).map {
-            SegmentedVolumeSliderNSView.equalizerBarHeight(
-                column: $0,
-                level: 0,
-                phase: 4
-            )
-        }
+    func testCellsAfterThumbRemainQuieterThanFilledMatrix() {
+        let filled = SegmentedVolumeSliderNSView.matrixCellOpacity(
+            intensity: 0,
+            isFilled: true,
+            row: 2,
+            isMuted: false
+        )
+        let unfilled = SegmentedVolumeSliderNSView.matrixCellOpacity(
+            intensity: 1,
+            isFilled: false,
+            row: 2,
+            isMuted: false
+        )
 
-        XCTAssertEqual(Set(heights), [0])
+        XCTAssertGreaterThan(filled, unfilled * 3)
     }
 
-    func testEqualizerBarsHaveControlledVariation() {
-        let heights = Set((0..<80).map {
-            SegmentedVolumeSliderNSView.equalizerBarHeight(
-                column: $0,
-                level: 1,
-                phase: 2.4
-            )
-        })
+    func testMatrixOpacityReflectsCapturedVariation() {
+        let pattern: [CGFloat] = [0, 0.08, 0.28, 0.58, 1]
+        let samples = (0..<128).map { pattern[$0 % pattern.count] }
+        let intensities = (0..<20).flatMap { column in
+            (0..<5).map { row in
+                SegmentedVolumeSliderNSView.matrixCellIntensity(
+                    column: column,
+                    row: row,
+                    samples: samples,
+                    scrollProgress: 1
+                )
+            }
+        }
 
-        XCTAssertGreaterThanOrEqual(heights.count, 3)
-        XCTAssertGreaterThanOrEqual(
-            (heights.max() ?? 0) - (heights.min() ?? 0),
-            2
+        XCTAssertGreaterThan(
+            (intensities.max() ?? 0) - (intensities.min() ?? 0),
+            0.5
         )
     }
 
-    func testMusicLevelMakesEqualizerBarsTaller() {
-        let quietHeights = (0..<80).map {
-            SegmentedVolumeSliderNSView.equalizerBarHeight(
-                column: $0,
-                level: 0,
-                phase: 1
-            )
-        }
-        let loudHeights = (0..<80).map {
-            SegmentedVolumeSliderNSView.equalizerBarHeight(
-                column: $0,
-                level: 1,
-                phase: 1
-            )
-        }
-        let quietAverage = Double(quietHeights.reduce(0, +))
-            / Double(quietHeights.count)
-        let loudAverage = Double(loudHeights.reduce(0, +))
-            / Double(loudHeights.count)
+    func testLouderHistoryMakesMatrixBrighter() {
+        let quietSamples = Array(repeating: CGFloat(0.08), count: 128)
+        let loudSamples = Array(repeating: CGFloat(0.8), count: 128)
+        let quiet = SegmentedVolumeSliderNSView.matrixCellIntensity(
+            column: 10,
+            row: 2,
+            samples: quietSamples,
+            scrollProgress: 1
+        )
+        let loud = SegmentedVolumeSliderNSView.matrixCellIntensity(
+            column: 10,
+            row: 2,
+            samples: loudSamples,
+            scrollProgress: 1
+        )
 
-        XCTAssertGreaterThan(loudAverage, quietAverage + 0.5)
+        XCTAssertGreaterThan(loud, quiet + 0.3)
     }
 
-    func testPhaseChangesEqualizerPattern() {
+    func testRowsProduceDifferentLuminanceTexture() {
+        let samples = (0..<128).map { index in
+            CGFloat(index % 5) / 4
+        }
+        let rows = (0..<5).map { row in
+            SegmentedVolumeSliderNSView.matrixCellIntensity(
+                column: 7,
+                row: row,
+                samples: samples,
+                scrollProgress: 0.6
+            )
+        }
+
+        XCTAssertGreaterThan(Set(rows).count, 2)
+    }
+
+    func testLowEnergyIsBottomWeightedWithoutHidingUpperCells() {
+        let samples = Array(repeating: CGFloat(0.2), count: 128)
+        let bottom = SegmentedVolumeSliderNSView.matrixCellIntensity(
+            column: 7,
+            row: 0,
+            samples: samples,
+            scrollProgress: 1
+        )
+        let top = SegmentedVolumeSliderNSView.matrixCellIntensity(
+            column: 7,
+            row: 4,
+            samples: samples,
+            scrollProgress: 1
+        )
+
+        XCTAssertGreaterThan(bottom - top, 0.65)
+        XCTAssertGreaterThan(
+            SegmentedVolumeSliderNSView.matrixCellOpacity(
+                intensity: top,
+                isFilled: true,
+                row: 4,
+                isMuted: false
+            ),
+            0.1
+        )
+    }
+
+    func testBeatOnsetBrightensUpperRows() {
+        let onset = [CGFloat(0.72), 0.1]
+            + Array(repeating: CGFloat(0.1), count: 126)
+        let steady = Array(repeating: CGFloat(0.72), count: 128)
+        let onsetTop = SegmentedVolumeSliderNSView.matrixCellIntensity(
+            column: 0,
+            row: 4,
+            samples: onset,
+            scrollProgress: 1
+        )
+        let steadyTop = SegmentedVolumeSliderNSView.matrixCellIntensity(
+            column: 0,
+            row: 4,
+            samples: steady,
+            scrollProgress: 1
+        )
+
+        XCTAssertGreaterThan(onsetTop, steadyTop + 0.1)
+    }
+
+    func testScrollProgressChangesMatrixTexture() {
+        let samples = (0..<128).map { index in
+            CGFloat(index % 7) / 6
+        }
         let first = (0..<32).map {
-            SegmentedVolumeSliderNSView.equalizerBarHeight(
+            SegmentedVolumeSliderNSView.matrixCellIntensity(
                 column: $0,
-                level: 0.7,
-                phase: 0
+                row: 3,
+                samples: samples,
+                scrollProgress: 0
             )
         }
         let second = (0..<32).map {
-            SegmentedVolumeSliderNSView.equalizerBarHeight(
+            SegmentedVolumeSliderNSView.matrixCellIntensity(
                 column: $0,
-                level: 0.7,
-                phase: 1
+                row: 3,
+                samples: samples,
+                scrollProgress: 1
             )
         }
 
         XCTAssertNotEqual(first, second)
     }
 
-    func testPhaseMovesEqualizerPatternOneColumnToTheRight() {
-        let initial = (0..<31).map {
-            SegmentedVolumeSliderNSView.equalizerBarHeight(
-                column: $0,
-                level: 0.7,
-                phase: 0
-            )
-        }
-        let movedRight = (1..<32).map {
-            SegmentedVolumeSliderNSView.equalizerBarHeight(
-                column: $0,
-                level: 0.7,
-                phase: 1
-            )
+    func testActiveBlockGradientRunsBrightBottomToDarkTop() {
+        let tones = (0..<5).map {
+            SegmentedVolumeSliderNSView.blockTone(row: $0)
         }
 
-        XCTAssertEqual(movedRight, initial)
+        XCTAssertEqual(tones.first, 1)
+        XCTAssertEqual(tones.last, 0)
+        XCTAssertEqual(tones, tones.sorted(by: >))
     }
 
-    func testActiveBlocksHaveVisibleDepthVariation() {
-        let tones = (0..<40).flatMap { column in
-            (0..<4).map { row in
-                SegmentedVolumeSliderNSView.blockTone(
-                    row: row,
-                    column: column,
-                    phase: 2.3
-                )
-            }
-        }
-
-        XCTAssertGreaterThan(
-            (tones.max() ?? 0) - (tones.min() ?? 0),
-            0.75
+    func testBlockGradientClampsOutsideTheGrid() {
+        XCTAssertEqual(
+            SegmentedVolumeSliderNSView.blockTone(row: -1),
+            1
+        )
+        XCTAssertEqual(
+            SegmentedVolumeSliderNSView.blockTone(row: 8),
+            0
         )
     }
 
-    func testBlockDepthTextureMovesToTheRightWithTheBars() {
-        let initial = SegmentedVolumeSliderNSView.blockTone(
+    func testMatrixOpacityChangesContinuouslyWithoutThresholds() {
+        let first = SegmentedVolumeSliderNSView.matrixCellOpacity(
+            intensity: 0.49,
+            isFilled: true,
             row: 2,
-            column: 8,
-            phase: 0
+            isMuted: false
         )
-        let movedRight = SegmentedVolumeSliderNSView.blockTone(
+        let second = SegmentedVolumeSliderNSView.matrixCellOpacity(
+            intensity: 0.51,
+            isFilled: true,
             row: 2,
-            column: 9,
-            phase: 1
+            isMuted: false
         )
 
-        XCTAssertEqual(movedRight, initial, accuracy: 0.000_001)
+        XCTAssertGreaterThan(second, first)
+        XCTAssertLessThan(second - first, 0.02)
     }
 
     private func nativeSlider(in view: NSView) -> NSSlider? {

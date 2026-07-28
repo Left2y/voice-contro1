@@ -100,4 +100,40 @@ final class HALAudioProcessDiscoveryTests: XCTestCase {
             )
         )
     }
+
+    func testResolverPromotesLaunchdOwnedWebKitHelperUsingDecoratedName() {
+        let resolver = AudioProcessApplicationResolver(
+            applicationLookup: { processID in
+                processID == 401
+                    ? AudioProcessApplicationIdentity(
+                        bundleID: "com.apple.WebKit.GPU",
+                        displayName: "QQ音乐 Graphics and Media"
+                    )
+                    : nil
+            },
+            parentProcessLookup: { _ in 1 },
+            registeredApplicationLookup: { _ in nil },
+            decoratedHostLookup: { name in
+                name == "QQ音乐"
+                    ? AudioProcessApplicationIdentity(
+                        bundleID: "com.tencent.QQMusicMac",
+                        displayName: name
+                    )
+                    : nil
+            }
+        )
+
+        let application = resolver.resolve(
+            processID: 401,
+            audioBundleID: "com.apple.WebKit.GPU"
+        )
+
+        XCTAssertEqual(
+            application,
+            AudioProcessApplicationIdentity(
+                bundleID: "com.tencent.QQMusicMac",
+                displayName: "QQ音乐"
+            )
+        )
+    }
 }

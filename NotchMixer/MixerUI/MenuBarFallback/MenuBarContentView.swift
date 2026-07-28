@@ -92,6 +92,14 @@ struct MenuBarContentView: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                Button {
+                    model.toggleFavorite(channel)
+                } label: {
+                    Image(systemName: model.isFavorite(channel) ? "star.fill" : "star")
+                        .foregroundStyle(model.isFavorite(channel) ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(model.isFavorite(channel) ? "取消置顶" : "收藏并置顶")
                 healthBadge(control.health)
             }
 
@@ -111,7 +119,12 @@ struct MenuBarContentView: View {
                         get: { Double(control.volume) },
                         set: { model.setVolume(Float($0), for: channel) }
                     ),
-                    in: 0...1
+                    in: 0...1,
+                    onEditingChanged: { isEditing in
+                        if !isEditing {
+                            model.volumeInteractionEnded(for: channel)
+                        }
+                    }
                 )
                 .accessibilityLabel("\(channel.displayName) 音量")
                 .accessibilityValue("\(Int(control.volume * 100))%")
@@ -134,6 +147,8 @@ struct MenuBarContentView: View {
                     Button("重试") { model.retry(channel) }
                         .buttonStyle(.borderless)
                         .disabled(!model.canRetry(channel))
+                    Button("权限设置") { model.openAudioCaptureSettings() }
+                        .buttonStyle(.borderless)
                     Button("原声") { model.restoreNative(channel) }
                         .buttonStyle(.borderless)
                 }
@@ -141,6 +156,14 @@ struct MenuBarContentView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+        .contextMenu {
+            Button(model.isFavorite(channel) ? "取消收藏" : "收藏并置顶") {
+                model.toggleFavorite(channel)
+            }
+            Button("忽略此应用", role: .destructive) {
+                model.ignore(channel)
+            }
+        }
     }
 
     private func healthBadge(_ health: MixerChannelHealth) -> some View {
@@ -168,6 +191,54 @@ struct MenuBarContentView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack {
+                Menu {
+                    ForEach(model.availableOutputDevices) { device in
+                        Button {
+                            model.selectOutputDevice(device.uid)
+                        } label: {
+                            if device.uid == model.outputDeviceUID {
+                                Label(device.name, systemImage: "checkmark")
+                            } else {
+                                Text(device.name)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(model.outputDeviceName, systemImage: "hifispeaker")
+                }
+                .menuStyle(.borderlessButton)
+                .help("选择系统输出设备")
+
+                Menu {
+                    Button("保存当前场景", action: model.saveCurrentScene)
+                    if !model.scenes.isEmpty {
+                        Divider()
+                        ForEach(model.scenes) { scene in
+                            Menu(scene.name) {
+                                Button("应用") {
+                                    model.applyScene(scene)
+                                }
+                                Button("删除", role: .destructive) {
+                                    model.deleteScene(scene)
+                                }
+                            }
+                        }
+                    }
+                    if !model.ignoredChannels.isEmpty {
+                        Divider()
+                        Menu("忽略的应用") {
+                            ForEach(model.ignoredChannels) { channel in
+                                Button("重新显示 \(channel.displayName)") {
+                                    model.unignore(channel)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("场景", systemImage: "square.stack.3d.up")
+                }
+                .menuStyle(.borderlessButton)
+
                 if let date = model.lastUpdatedAt {
                     Text("更新于 \(date.formatted(date: .omitted, time: .standard))")
                         .font(.caption2)
@@ -184,7 +255,6 @@ struct MenuBarContentView: View {
                         .buttonStyle(.borderless)
                 }
                 Button("退出") {
-                    model.restoreAllNative()
                     NSApplication.shared.terminate(nil)
                 }
                 .buttonStyle(.borderless)

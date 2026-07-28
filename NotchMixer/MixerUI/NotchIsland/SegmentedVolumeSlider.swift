@@ -3,35 +3,54 @@ import SwiftUI
 
 /// A native volume slider that draws a matrix of small gradient squares.
 ///
-/// Discrete equalizer columns rise from the bottom of the dim matrix left of
-/// the thumb. `level` controls their height while `phase` moves the entire
-/// staggered pattern continuously from left to right. The tallest column
-/// always leaves one row empty, avoiding a solid filled track.
+/// Every square left of the thumb stays present, while this channel's own
+/// recent Peak + RMS history changes each square's opacity. New samples enter
+/// from the left and create a full-height, scrolling luminance texture.
 ///
 /// The root view is the `NSSlider` itself. There is no SwiftUI or AppKit
 /// overlay above its tracking cell, so every mouse-down and drag goes through
 /// the system's continuous slider implementation.
 struct SegmentedVolumeSlider: NSViewRepresentable {
     @Binding var value: Float
-    let level: CGFloat
-    let phase: CGFloat
+    let waveformSamples: [CGFloat]
+    let scrollProgress: CGFloat
     let isMuted: Bool
     let accent: Color
     let accessibilityLabel: String
+    let onEditingEnded: () -> Void
+
+    init(
+        value: Binding<Float>,
+        waveformSamples: [CGFloat],
+        scrollProgress: CGFloat,
+        isMuted: Bool,
+        accent: Color,
+        accessibilityLabel: String,
+        onEditingEnded: @escaping () -> Void = {}
+    ) {
+        _value = value
+        self.waveformSamples = waveformSamples
+        self.scrollProgress = scrollProgress
+        self.isMuted = isMuted
+        self.accent = accent
+        self.accessibilityLabel = accessibilityLabel
+        self.onEditingEnded = onEditingEnded
+    }
 
     func makeNSView(context: Context) -> SegmentedVolumeSliderNSView {
         let slider = SegmentedVolumeSliderNSView()
         slider.onValueChange = { newValue in
             value = newValue
         }
+        slider.onEditingEnded = onEditingEnded
         updateNSView(slider, context: context)
         return slider
     }
 
     func updateNSView(_ slider: SegmentedVolumeSliderNSView, context: Context) {
         slider.accent = NSColor(accent).usingColorSpace(.deviceRGB) ?? .systemGreen
-        slider.level = level
-        slider.phase = phase
+        slider.waveformSamples = waveformSamples
+        slider.scrollProgress = scrollProgress
         slider.isMuted = isMuted
         if !slider.isTrackingMouse {
             slider.doubleValue = Double(min(max(value, 0), 1))
@@ -43,19 +62,36 @@ struct SegmentedVolumeSlider: NSViewRepresentable {
 
 @MainActor
 final class SegmentedVolumeSliderNSView: NSSlider {
-    var level: CGFloat = 0 {
-        didSet { needsDisplay = true }
+    var waveformSamples: [CGFloat] = [] {
+        didSet {
+            if oldValue != waveformSamples {
+                needsDisplay = true
+            }
+        }
     }
-    var phase: CGFloat = 0 {
-        didSet { needsDisplay = true }
+    var scrollProgress: CGFloat = 1 {
+        didSet {
+            if abs(oldValue - scrollProgress) > 0.0001 {
+                needsDisplay = true
+            }
+        }
     }
     var isMuted = false {
-        didSet { needsDisplay = true }
+        didSet {
+            if oldValue != isMuted {
+                needsDisplay = true
+            }
+        }
     }
     var accent: NSColor = .systemGreen {
-        didSet { needsDisplay = true }
+        didSet {
+            if !oldValue.isEqual(accent) {
+                needsDisplay = true
+            }
+        }
     }
     var onValueChange: ((Float) -> Void)?
+    var onEditingEnded: (() -> Void)?
     private(set) var isTrackingMouse = false
 
     private let trackHeight: CGFloat = 20
@@ -86,7 +122,10 @@ final class SegmentedVolumeSliderNSView: NSSlider {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isTrackingMouse = true
-        defer { isTrackingMouse = false }
+        defer {
+            isTrackingMouse = false
+            onEditingEnded?()
+        }
 
         // A trackpad tap should jump to the pointed volume immediately. Keep
         // tracking the same mouse sequence ourselves so a press-and-move drag
@@ -116,7 +155,7 @@ final class SegmentedVolumeSliderNSView: NSSlider {
         maxValue = 1
         isContinuous = true
         sliderType = .linear
-        focusRingType = .none
+        focusRingType = .default
         target = self
         action = #selector(valueChanged(_:))
     }
@@ -187,6 +226,13 @@ final class SegmentedVolumeSliderNSView: NSSlider {
         ))
         context.fillPath()
 
+        let thumbX = thumbPosition(for: CGFloat(doubleValue), in: width)
+        drawFilledTrack(
+            in: context,
+            trackRect: trackRect,
+            thumbX: thumbX
+        )
+
         let insetX = trackHeight * 0.3
         let columnPitch = squareSize + columnGap
         let rowPitch = squareSize + rowGap
@@ -197,27 +243,11 @@ final class SegmentedVolumeSliderNSView: NSSlider {
         let originY = (height - gridHeight) / 2
 
         let thumbRadius = thumbDiameter / 2
-        let thumbX = thumbPosition(for: CGFloat(doubleValue), in: width)
-        let glow = min(max(level, 0), 1)
 
         for column in 0..<columnCount {
             let squareX = insetX + CGFloat(column) * columnPitch
             let centerX = squareX + squareSize / 2
             let isBeforeThumb = centerX <= thumbX
-            let barHeight = isBeforeThumb
-                ? Self.equalizerBarHeight(
-                    column: column,
-                    level: glow,
-                    phase: phase,
-                    rowCount: rowCount
-                )
-                : 0
-            let gradientFraction = min(
-                max(centerX / max(thumbX, 1), 0),
-                1
-            )
-            let isHead = isBeforeThumb && centerX + columnPitch > thumbX
-
             for row in 0..<rowCount {
                 let rowY = Self.rowOriginY(
                     for: row,
@@ -233,35 +263,27 @@ final class SegmentedVolumeSliderNSView: NSSlider {
                     height: squareSize
                 )
 
-                guard row < barHeight else {
-                    context.setFillColor(gray: 1, alpha: 0.075)
-                    fill(rect: rect, in: context)
-                    continue
-                }
-
-                let verticalFraction = CGFloat(row)
-                    / CGFloat(max(rowCount - 1, 1))
+                let intensity = Self.matrixCellIntensity(
+                    column: column,
+                    row: row,
+                    samples: waveformSamples,
+                    scrollProgress: scrollProgress,
+                    rowCount: rowCount
+                )
                 let cellTone = Self.blockTone(
                     row: row,
-                    column: column,
-                    phase: phase
+                    rowCount: rowCount
                 )
-                var alpha = 0.64
-                    + verticalFraction * 0.14
-                    + cellTone * 0.20
-                var brighten = glow * (0.05 + verticalFraction * 0.14)
-                    + cellTone * 0.06
-                if isMuted {
-                    alpha *= 0.52
-                    brighten = 0
-                } else if isHead {
-                    brighten += glow * 0.28
-                }
+                let alpha = Self.matrixCellOpacity(
+                    intensity: intensity,
+                    isFilled: isBeforeThumb,
+                    row: row,
+                    rowCount: rowCount,
+                    isMuted: isMuted
+                )
                 let components = blockColor(
-                    horizontalFraction: gradientFraction,
-                    verticalFraction: verticalFraction,
                     cellTone: cellTone,
-                    brighten: brighten
+                    isMuted: isMuted
                 )
                 context.setFillColor(
                     red: components.r,
@@ -286,6 +308,61 @@ final class SegmentedVolumeSliderNSView: NSSlider {
             width: thumbDiameter,
             height: thumbDiameter
         ))
+        context.restoreGState()
+    }
+
+    private func drawFilledTrack(
+        in context: CGContext,
+        trackRect: CGRect,
+        thumbX: CGFloat
+    ) {
+        let fillWidth = min(
+            max(thumbX - trackRect.minX, 0),
+            trackRect.width
+        )
+        guard fillWidth > 0 else { return }
+
+        let fillColor = isMuted
+            ? NSColor(
+                calibratedRed: 0.95,
+                green: 0.62,
+                blue: 0.25,
+                alpha: 1
+            )
+            : accent
+        let startColor = NSColor(
+            calibratedWhite: 0.72,
+            alpha: 0.055
+        ).cgColor
+        let endColor = fillColor.withAlphaComponent(
+            isMuted ? 0.08 : 0.13
+        ).cgColor
+        guard let gradient = CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: [startColor, endColor] as CFArray,
+            locations: [0, 1]
+        ) else { return }
+
+        context.saveGState()
+        context.addPath(CGPath(
+            roundedRect: trackRect,
+            cornerWidth: trackHeight / 2,
+            cornerHeight: trackHeight / 2,
+            transform: nil
+        ))
+        context.clip()
+        context.clip(to: CGRect(
+            x: trackRect.minX,
+            y: trackRect.minY,
+            width: fillWidth,
+            height: trackRect.height
+        ))
+        context.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: trackRect.minX, y: trackRect.midY),
+            end: CGPoint(x: thumbX, y: trackRect.midY),
+            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+        )
         context.restoreGState()
     }
 
@@ -316,91 +393,102 @@ final class SegmentedVolumeSliderNSView: NSSlider {
         return originY + CGFloat(coordinateRow) * rowPitch
     }
 
-    static func equalizerBarHeight(
+    static func matrixCellIntensity(
         column: Int,
-        level: CGFloat,
-        phase: CGFloat,
+        row: Int,
+        samples: [CGFloat],
+        scrollProgress: CGFloat,
         rowCount: Int = 5
-    ) -> Int {
-        guard rowCount > 1 else { return max(rowCount, 0) }
-
-        let clampedLevel = min(max(level, 0), 1)
-        guard clampedLevel >= 0.015 else { return 0 }
-
-        // Increasing `phase` subtracts from the sampled column, so the value
-        // previously drawn at column N appears at column N + 1: a strictly
-        // left-to-right conveyor motion. Every frequency shares this same
-        // translated coordinate and therefore cannot drift backward.
-        let scrollingColumn = CGFloat(column) - phase
-        let broadBeat = (sin(scrollingColumn * 0.34) + 1) / 2
-        let stagger = (sin(scrollingColumn * 0.83 + 0.7) + 1) / 2
-        let pulse = (sin(scrollingColumn * 0.11 + 1.8) + 1) / 2
-        let pattern = broadBeat * 0.46 + stagger * 0.38 + pulse * 0.16
-        let expandedPattern = min(max((pattern - 0.25) / 0.50, 0), 1)
-
-        // Expand normal music across the full 1...4-row range instead of
-        // compressing most columns into adjacent heights. The current level
-        // also raises or lowers the whole pattern on beats.
-        let maximumHeight = rowCount - 1
-        let responsiveLevel = pow(clampedLevel, 0.35)
-        let beatLift = (clampedLevel - 0.45) * 0.35
-        let rhythmicPattern = min(max(expandedPattern + beatLift, 0), 1)
-        let availableRise = min(
-            CGFloat(max(maximumHeight - 1, 0)),
-            2.15 + responsiveLevel * 0.85
+    ) -> CGFloat {
+        guard rowCount > 0 else { return 0 }
+        let clampedRow = min(max(row, 0), rowCount - 1)
+        let rowPosition = rowCount > 1
+            ? CGFloat(clampedRow) / CGFloat(rowCount - 1)
+            : 0
+        // Every row in a column represents the exact same audio instant.
+        // The old row offset made the matrix visually attractive but shifted
+        // upper cells away from the beat heard at that moment.
+        let samplePosition = CGFloat(max(column, 0))
+        let energy = ChannelWaveformHistory.energy(
+            in: samples,
+            atPosition: samplePosition,
+            scrollProgress: scrollProgress
         )
-        let height = 1 + Int((rhythmicPattern * availableRise).rounded())
-        return min(max(height, 1), maximumHeight)
+        let olderEnergy = ChannelWaveformHistory.energy(
+            in: samples,
+            atPosition: samplePosition + 0.9,
+            scrollProgress: scrollProgress
+        )
+        let clampedEnergy = min(max(energy, 0), 1)
+        let threshold = 0.10 + rowPosition * 0.72
+        let activation = smoothStep(
+            edge0: threshold - 0.14,
+            edge1: threshold + 0.12,
+            value: clampedEnergy
+        )
+        let onset = min(max(clampedEnergy - olderEnergy, 0) * 3.2, 1)
+        let intensity = activation * 0.82
+            + pow(clampedEnergy, 1.15) * 0.18
+            + onset * (0.10 + rowPosition * 0.24)
+        return min(max(intensity, 0), 1)
+    }
+
+    static func smoothStep(
+        edge0: CGFloat,
+        edge1: CGFloat,
+        value: CGFloat
+    ) -> CGFloat {
+        guard edge1 > edge0 else { return value >= edge1 ? 1 : 0 }
+        let normalized = min(max((value - edge0) / (edge1 - edge0), 0), 1)
+        return normalized * normalized * (3 - 2 * normalized)
+    }
+
+    static func matrixCellOpacity(
+        intensity: CGFloat,
+        isFilled: Bool,
+        row: Int,
+        rowCount: Int = 5,
+        isMuted: Bool
+    ) -> CGFloat {
+        guard isFilled else { return isMuted ? 0.025 : 0.035 }
+        let tone = blockTone(row: row, rowCount: rowCount)
+        let baseAlpha = 0.11 + tone * 0.04
+        let peakAlpha = 0.84 + tone * 0.12
+        var alpha = baseAlpha
+            + (peakAlpha - baseAlpha)
+                * pow(min(max(intensity, 0), 1), 0.82)
+        if isMuted {
+            alpha *= 0.52
+        }
+        return alpha
     }
 
     static func blockTone(
         row: Int,
-        column: Int,
-        phase: CGFloat
+        rowCount: Int = 5
     ) -> CGFloat {
-        let scrollingColumn = CGFloat(column) - phase
-        let fineTexture = sin(
-            scrollingColumn * 1.37 + CGFloat(row) * 1.91
-        )
-        let crossTexture = sin(
-            scrollingColumn * 0.43 - CGFloat(row) * 0.77 + 1.2
-        )
-        return min(
-            max((fineTexture * 0.62 + crossTexture * 0.38 + 1) / 2, 0),
-            1
-        )
+        guard rowCount > 1 else { return rowCount == 1 ? 1 : 0 }
+        let clampedRow = min(max(row, 0), rowCount - 1)
+        return 1 - CGFloat(clampedRow) / CGFloat(rowCount - 1)
     }
 
     private func blockColor(
-        horizontalFraction: CGFloat,
-        verticalFraction: CGFloat,
         cellTone: CGFloat,
-        brighten: CGFloat
+        isMuted: Bool
     ) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
         let base: (r: CGFloat, g: CGFloat, b: CGFloat) = isMuted
             ? (0.95, 0.62, 0.25)
             : (accent.redComponent, accent.greenComponent, accent.blueComponent)
 
-        let vertical = min(max(verticalFraction, 0), 1)
-        let horizontal = min(max(horizontalFraction, 0), 1)
         let tone = min(max(cellTone, 0), 1)
-        let depth = (0.62 + vertical * 0.28) * (0.78 + tone * 0.22)
-        let lift = 0.03
-            + vertical * 0.14
-            + horizontal * 0.08
-            + tone * 0.08
+        let depth = 0.52 + tone * 0.36
+        let lift = 0.01 + tone * 0.12
         var red = base.r * depth
         var green = base.g * depth
         var blue = base.b * depth
         red += (1 - red) * lift
         green += (1 - green) * lift
         blue += (1 - blue) * lift
-        if brighten > 0 {
-            let amount = min(brighten, 1)
-            red += (1 - red) * amount
-            green += (1 - green) * amount
-            blue += (1 - blue) * amount
-        }
         return (red, green, blue)
     }
 

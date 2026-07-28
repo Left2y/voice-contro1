@@ -22,13 +22,25 @@ final class NotchIslandHostingView: NSHostingView<NotchIslandView> {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let size = presentation.visibleSize
+        let surfaceMinY = isFlipped ? bounds.minY : bounds.maxY - size.height
         let interactiveRect = NSRect(
             x: bounds.midX - size.width / 2,
-            y: bounds.maxY - size.height,
+            y: surfaceMinY,
             width: size.width,
             height: size.height
         )
-        return interactiveRect.contains(point) ? super.hitTest(point) : nil
+        guard interactiveRect.contains(point) else { return nil }
+
+        let topLeftPoint = CGPoint(
+            x: point.x - interactiveRect.minX,
+            y: isFlipped
+                ? point.y - interactiveRect.minY
+                : interactiveRect.maxY - point.y
+        )
+        guard NotchIslandHitRegion.contains(topLeftPoint, size: size) else {
+            return nil
+        }
+        return super.hitTest(point)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {

@@ -10,9 +10,33 @@ final class NotchIslandWindow: NSWindow {
 enum NotchIslandMouseEventPolicy {
     static func ignoresMouseEvents(
         mode: NotchIslandPresentation.Mode,
-        isCursorInside: Bool
+        isCursorInside: Bool,
+        isPointerGestureActive: Bool = false
     ) -> Bool {
-        mode == .expanded ? false : !isCursorInside
+        _ = mode
+        return !isCursorInside && !isPointerGestureActive
+    }
+}
+
+enum NotchIslandEscapePolicy {
+    /// AppKit ends menu tracking before the local key monitor receives the
+    /// Escape key that dismissed the menu. Keep that same key from also
+    /// collapsing the island.
+    static let menuDismissalGrace: TimeInterval = 0.25
+
+    static func shouldCollapse(
+        isExpanded: Bool,
+        eventBelongsToIsland: Bool,
+        isMenuTracking: Bool,
+        timeSinceMenuEnded: TimeInterval?
+    ) -> Bool {
+        guard isExpanded,
+              eventBelongsToIsland,
+              !isMenuTracking else {
+            return false
+        }
+        guard let timeSinceMenuEnded else { return true }
+        return timeSinceMenuEnded > menuDismissalGrace
     }
 }
 
@@ -30,10 +54,14 @@ final class NotchIslandWindowController {
     private var screenChangeObserver: NSObjectProtocol?
     private var sessionLockedObserver: NSObjectProtocol?
     private var sessionUnlockedObserver: NSObjectProtocol?
-    private var windowResignKeyObserver: NSObjectProtocol?
     private var workspaceActivationObserver: NSObjectProtocol?
+    private var menuBeginTrackingObserver: NSObjectProtocol?
+    private var menuEndTrackingObserver: NSObjectProtocol?
     private var subscriptions: Set<AnyCancellable> = []
     private var isSessionLocked = false
+    private var isPointerGestureActive = false
+    private var isMenuTracking = false
+    private var lastMenuTrackingEndedAt: TimeInterval?
 
     init(mixer: AppModel) {
         let screen = NotchDisplaySelector.targetScreen()
@@ -79,12 +107,12 @@ final class NotchIslandWindowController {
 
     func show() {
         installKeyboardHandling()
+        observeMenuTracking()
         installMouseTracking()
         observeScreenChanges()
         observeSessionState()
         observeFocusChanges()
         repositionForCurrentScreen()
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     func revealForLaunch() {
@@ -119,17 +147,21 @@ final class NotchIslandWindowController {
         if let observer = sessionUnlockedObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
         }
-        if let observer = windowResignKeyObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
         if let observer = workspaceActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        if let observer = menuBeginTrackingObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = menuEndTrackingObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
         screenChangeObserver = nil
         sessionLockedObserver = nil
         sessionUnlockedObserver = nil
-        windowResignKeyObserver = nil
         workspaceActivationObserver = nil
+        menuBeginTrackingObserver = nil
+        menuEndTrackingObserver = nil
 
         subscriptions.removeAll()
         window.orderOut(nil)
@@ -138,12 +170,54 @@ final class NotchIslandWindowController {
     private func installKeyboardHandling() {
         guard localKeyMonitor == nil else { return }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard event.keyCode == 53 else { return event }
+            // Let an open menu/popover consume Escape first. Only collapse
+            // when the key event belongs to the island window itself.
+            guard event.keyCode == 53, let self else {
+                return event
+            }
+            let timeSinceMenuEnded = self.lastMenuTrackingEndedAt.map {
+                ProcessInfo.processInfo.systemUptime - $0
+            }
+            guard NotchIslandEscapePolicy.shouldCollapse(
+                isExpanded: self.presentation.mode == .expanded,
+                eventBelongsToIsland: event.window === self.window,
+                isMenuTracking: self.isMenuTracking,
+                timeSinceMenuEnded: timeSinceMenuEnded
+            ) else {
+                return event
+            }
             Task { @MainActor in
-                guard let self, self.presentation.mode == .expanded else { return }
+                guard self.presentation.mode == .expanded else { return }
                 self.presentation.collapse()
             }
             return nil
+        }
+    }
+
+    private func observeMenuTracking() {
+        guard menuBeginTrackingObserver == nil,
+              menuEndTrackingObserver == nil else {
+            return
+        }
+        menuBeginTrackingObserver = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.isMenuTracking = true
+                self?.lastMenuTrackingEndedAt = nil
+            }
+        }
+        menuEndTrackingObserver = NotificationCenter.default.addObserver(
+            forName: NSMenu.didEndTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.isMenuTracking = false
+                self?.lastMenuTrackingEndedAt = ProcessInfo.processInfo.systemUptime
+            }
         }
     }
 
@@ -158,22 +232,31 @@ final class NotchIslandWindowController {
             let cursor = NSEvent.mouseLocation
             Task { @MainActor in
                 guard let self else { return }
-                self.updateMouseEventsBasedOnCursor(at: cursor)
-                if event.type == .leftMouseDown {
+                let isInside = self.isCursorInsideSurface(at: cursor)
+                switch event.type {
+                case .leftMouseDown:
                     if self.presentation.mode == .expanded {
-                        self.collapseIfCursorIsInsideCloseControl(at: cursor)
-                    } else {
+                        if isInside {
+                            self.isPointerGestureActive = true
+                            self.activateWindowForInteraction()
+                        }
+                    } else if isInside {
                         self.expandIfCursorIsInsideIsland(at: cursor)
                     }
+                case .leftMouseUp:
+                    self.isPointerGestureActive = false
+                default:
+                    break
                 }
+                self.updateMouseEventsBasedOnCursor(at: cursor)
             }
         }
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.mouseMoved, .leftMouseDown],
+            matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp],
             handler: handler
         )
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.mouseMoved, .leftMouseDown]
+            matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
         ) { event in
             handler(event)
             return event
@@ -184,13 +267,14 @@ final class NotchIslandWindowController {
         // so the fixed transparent window always becomes interactive before a
         // normal click, including when the pointer was already over the notch.
         let timer = Timer(
-            timeInterval: 0.1,
+            timeInterval: 1.0 / 60.0,
             repeats: true
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.updateMouseEventsBasedOnCursor()
             }
         }
+        timer.tolerance = 0.006
         RunLoop.main.add(timer, forMode: .common)
         mouseTrackingTimer = timer
     }
@@ -200,18 +284,12 @@ final class NotchIslandWindowController {
     ) {
         guard window.isVisible else { return }
 
-        let frame = window.frame
-        let topLeftPoint = CGPoint(
-            x: cursor.x - frame.minX,
-            y: frame.maxY - cursor.y
-        )
-        let isInside = visibleSurfaceBounds(
-            in: frame.size
-        ).contains(topLeftPoint)
+        let isInside = isCursorInsideSurface(at: cursor)
         let shouldIgnoreMouseEvents = NotchIslandMouseEventPolicy
             .ignoresMouseEvents(
                 mode: presentation.mode,
-                isCursorInside: isInside
+                isCursorInside: isInside,
+                isPointerGestureActive: isPointerGestureActive
             )
 
         if window.ignoresMouseEvents != shouldIgnoreMouseEvents {
@@ -220,18 +298,12 @@ final class NotchIslandWindowController {
         if presentation.mode == .expanded {
             if wasCursorInside != isInside {
                 wasCursorInside = isInside
-                if isInside {
-                    activateWindowForInteraction()
-                }
             }
             return
         }
 
         if wasCursorInside != isInside {
             wasCursorInside = isInside
-            if isInside {
-                activateWindowForInteraction()
-            }
             presentation.hoverChanged(isInside)
         }
     }
@@ -243,13 +315,8 @@ final class NotchIslandWindowController {
         for mode: NotchIslandPresentation.Mode
     ) {
         if mode == .expanded {
-            window.ignoresMouseEvents = false
             window.orderFrontRegardless()
-            activateWindowForInteraction()
-            wasCursorInside = true
-            return
         }
-
         updateMouseEventsBasedOnCursor()
     }
 
@@ -258,13 +325,17 @@ final class NotchIslandWindowController {
         window.makeKey()
     }
 
-    private func visibleSurfaceBounds(in containerSize: CGSize) -> CGRect {
+    private func isCursorInsideSurface(at cursor: CGPoint) -> Bool {
+        let frame = window.frame
+        let topLeftPoint = CGPoint(
+            x: cursor.x - frame.minX,
+            y: frame.maxY - cursor.y
+        )
         let surfaceSize = presentation.visibleSize
-        return CGRect(
-            x: (containerSize.width - surfaceSize.width) / 2,
-            y: 0,
-            width: surfaceSize.width,
-            height: surfaceSize.height
+        return NotchIslandHitRegion.contains(
+            topLeftPoint,
+            containerSize: frame.size,
+            surfaceSize: surfaceSize
         )
     }
 
@@ -275,43 +346,13 @@ final class NotchIslandWindowController {
     private func expandIfCursorIsInsideIsland(at cursor: CGPoint) {
         guard presentation.mode != .expanded else { return }
 
-        let frame = window.frame
-        let topLeftPoint = CGPoint(
-            x: cursor.x - frame.minX,
-            y: frame.maxY - cursor.y
-        )
-        guard visibleSurfaceBounds(
-            in: frame.size
-        ).contains(topLeftPoint) else {
-            return
-        }
+        guard isCursorInsideSurface(at: cursor) else { return }
 
         window.ignoresMouseEvents = false
         presentation.expand()
-        applyMouseEventPolicy(for: .expanded)
-    }
-
-    /// The fixed transparent window can become click-through between a mouse
-    /// down and mouse up. Collapse from the top-right control on mouse down so
-    /// that transition cannot swallow the release event.
-    private func collapseIfCursorIsInsideCloseControl(at cursor: CGPoint) {
-        guard presentation.mode == .expanded else { return }
-
-        let frame = window.frame
-        let topLeftPoint = CGPoint(
-            x: cursor.x - frame.minX,
-            y: frame.maxY - cursor.y
-        )
-        let surfaceBounds = visibleSurfaceBounds(in: frame.size)
-        let closeControlBounds = CGRect(
-            x: surfaceBounds.maxX - 104,
-            y: surfaceBounds.minY,
-            width: 104,
-            height: max(presentation.geometry.notchHeight, 28)
-        )
-        guard closeControlBounds.contains(topLeftPoint) else { return }
-
-        presentation.collapse()
+        window.orderFrontRegardless()
+        activateWindowForInteraction()
+        wasCursorInside = true
     }
 
     private func observeScreenChanges() {
@@ -354,21 +395,12 @@ final class NotchIslandWindowController {
     /// Keep the mixer open while it is being adjusted, then get it out of the
     /// way as soon as the user returns to another application.
     private func observeFocusChanges() {
-        guard windowResignKeyObserver == nil,
-              workspaceActivationObserver == nil else {
-            return
-        }
+        guard workspaceActivationObserver == nil else { return }
 
-        windowResignKeyObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didResignKeyNotification,
-            object: window,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.collapseAfterExternalFocusChange()
-            }
-        }
-
+        // Do not collapse merely because the panel temporarily resigns key
+        // status: SwiftUI menus and popovers do that while the user is still
+        // operating inside Notch Mixer. Collapse only when another app truly
+        // becomes active.
         workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,

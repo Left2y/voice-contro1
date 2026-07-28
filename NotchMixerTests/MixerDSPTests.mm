@@ -98,6 +98,157 @@ struct StereoBufferList {
     XCTAssertEqual(dsp.metrics().invalidSampleCount, 2ULL);
 }
 
+- (void)testSafetyLimiterLeavesNormalAudioUntouchedAndContainsMixedPeaks {
+    std::vector<float> samples{
+        0.5F,
+        -0.9F,
+        1.2F,
+        -2.0F,
+        std::numeric_limits<float>::quiet_NaN()
+    };
+    AudioBuffer buffer{
+        .mNumberChannels = 1,
+        .mDataByteSize = static_cast<UInt32>(samples.size() * sizeof(float)),
+        .mData = samples.data()
+    };
+
+    notchmixer::applySafetyLimiter(buffer);
+
+    XCTAssertEqualWithAccuracy(samples[0], 0.5F, 0.0001F);
+    XCTAssertEqualWithAccuracy(samples[1], -0.9F, 0.0001F);
+    XCTAssertGreaterThan(samples[2], 0.9F);
+    XCTAssertLessThan(samples[2], 1.0F);
+    XCTAssertGreaterThan(samples[3], -1.0F);
+    XCTAssertLessThan(samples[3], -0.9F);
+    XCTAssertEqual(samples[4], 0.0F);
+}
+
+- (void)testMeterWindowKeepsRemainderAcrossCommonCallbackSizes {
+    constexpr UInt32 callbackFrames = 512;
+    std::vector<float> input(callbackFrames * 2, 0.5F);
+    std::vector<float> output(callbackFrames * 2, 0.0F);
+    StereoBufferList inputList(input.data(), callbackFrames);
+    StereoBufferList outputList(output.data(), callbackFrames);
+    notchmixer::MixerDSP dsp(48'000.0, 1.0F);
+
+    for (int callback = 0; callback < 10; ++callback) {
+        std::fill(output.begin(), output.end(), 0.0F);
+        dsp.process(
+            &inputList.list,
+            &outputList.list,
+            callbackFrames,
+            static_cast<std::uint64_t>(callback + 1)
+        );
+    }
+
+    const auto metrics = dsp.metrics();
+    XCTAssertEqual(metrics.meterUpdateCount, 3ULL);
+    XCTAssertEqual(metrics.validFrameCount, 5'120ULL);
+    XCTAssertEqual(metrics.emptyBufferCount, 0ULL);
+    XCTAssertEqualWithAccuracy(metrics.meterInputRMS, 0.5F, 0.0001F);
+}
+
+- (void)testMeterPublishesACompleteThirtyHertzWindow {
+    constexpr UInt32 frameCount = 800;
+    std::vector<float> loudInput(frameCount * 2, 0.9F);
+    std::vector<float> quietInput(frameCount * 2, 0.1F);
+    std::vector<float> output(frameCount * 2, 0.0F);
+    StereoBufferList loudList(loudInput.data(), frameCount);
+    StereoBufferList quietList(quietInput.data(), frameCount);
+    StereoBufferList outputList(output.data(), frameCount);
+    notchmixer::MixerDSP dsp(48'000.0, 1.0F);
+
+    dsp.process(&loudList.list, &outputList.list, frameCount, 1);
+    XCTAssertEqual(dsp.metrics().meterUpdateCount, 0ULL);
+
+    dsp.process(&quietList.list, &outputList.list, frameCount, 2);
+    const auto metrics = dsp.metrics();
+    const auto expectedRMS = std::sqrt((0.9F * 0.9F + 0.1F * 0.1F) / 2.0F);
+
+    XCTAssertEqual(metrics.meterUpdateCount, 1ULL);
+    XCTAssertEqualWithAccuracy(metrics.meterInputPeak, 0.9F, 0.0001F);
+    XCTAssertEqualWithAccuracy(metrics.meterInputRMS, expectedRMS, 0.001F);
+}
+
+- (void)testEqualRouteInputsHaveEqualMeterAmplitudeAtDifferentVolumes {
+    constexpr UInt32 frameCount = 1'600;
+    std::vector<float> input(frameCount * 2, 0.6F);
+    std::vector<float> quietOutput(frameCount * 2, 0.0F);
+    std::vector<float> loudOutput(frameCount * 2, 0.0F);
+    StereoBufferList inputList(input.data(), frameCount);
+    StereoBufferList quietOutputList(quietOutput.data(), frameCount);
+    StereoBufferList loudOutputList(loudOutput.data(), frameCount);
+    notchmixer::MixerDSP quietRoute(48'000.0, 0.2F);
+    notchmixer::MixerDSP loudRoute(48'000.0, 0.9F);
+
+    quietRoute.process(
+        &inputList.list,
+        &quietOutputList.list,
+        frameCount,
+        1
+    );
+    loudRoute.process(
+        &inputList.list,
+        &loudOutputList.list,
+        frameCount,
+        1
+    );
+
+    const auto quietMetrics = quietRoute.metrics();
+    const auto loudMetrics = loudRoute.metrics();
+    XCTAssertEqualWithAccuracy(
+        quietMetrics.meterInputPeak,
+        loudMetrics.meterInputPeak,
+        0.0001F
+    );
+    XCTAssertEqualWithAccuracy(
+        quietMetrics.meterInputRMS,
+        loudMetrics.meterInputRMS,
+        0.0001F
+    );
+    XCTAssertLessThan(
+        quietMetrics.meterOutputPeak,
+        loudMetrics.meterOutputPeak
+    );
+}
+
+- (void)testDifferentRoutesKeepTheirOwnMeterAmplitude {
+    constexpr UInt32 frameCount = 1'600;
+    std::vector<float> loudInput(frameCount * 2, 0.8F);
+    std::vector<float> quietInput(frameCount * 2, 0.2F);
+    std::vector<float> loudOutput(frameCount * 2, 0.0F);
+    std::vector<float> quietOutput(frameCount * 2, 0.0F);
+    StereoBufferList loudInputList(loudInput.data(), frameCount);
+    StereoBufferList quietInputList(quietInput.data(), frameCount);
+    StereoBufferList loudOutputList(loudOutput.data(), frameCount);
+    StereoBufferList quietOutputList(quietOutput.data(), frameCount);
+    notchmixer::MixerDSP loudRoute(48'000.0, 1.0F);
+    notchmixer::MixerDSP quietRoute(48'000.0, 1.0F);
+
+    loudRoute.process(
+        &loudInputList.list,
+        &loudOutputList.list,
+        frameCount,
+        1
+    );
+    quietRoute.process(
+        &quietInputList.list,
+        &quietOutputList.list,
+        frameCount,
+        1
+    );
+
+    const auto loudMetrics = loudRoute.metrics();
+    const auto quietMetrics = quietRoute.metrics();
+    XCTAssertEqualWithAccuracy(loudMetrics.meterInputPeak, 0.8F, 0.0001F);
+    XCTAssertEqualWithAccuracy(quietMetrics.meterInputPeak, 0.2F, 0.0001F);
+    XCTAssertEqualWithAccuracy(
+        loudMetrics.meterInputRMS / quietMetrics.meterInputRMS,
+        4.0F,
+        0.001F
+    );
+}
+
 - (void)testIndependentDSPsMixIntoOneOutputWithoutChangingEachOther {
     constexpr UInt32 frameCount = 2;
     std::vector<float> firstInput{0.8F, -0.8F, 0.4F, -0.4F};

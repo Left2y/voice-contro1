@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import NotchMixer
 
 final class NotchScreenGeometryTests: XCTestCase {
@@ -125,6 +126,33 @@ final class NotchScreenGeometryTests: XCTestCase {
 
 @MainActor
 final class NotchIslandPresentationTests: XCTestCase {
+    func testHostingViewHitTestUsesVisibleTopSurface() {
+        let presentation = NotchIslandPresentation(
+            geometry: NotchScreenGeometry(
+                notchWidth: 200,
+                notchHeight: 32,
+                hasPhysicalNotch: true
+            )
+        )
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let host = NotchIslandHostingView(
+            rootView: NotchIslandView(
+                mixer: model,
+                presentation: presentation
+            ),
+            presentation: presentation
+        )
+        host.frame = CGRect(x: 0, y: 0, width: 500, height: 700)
+
+        XCTAssertTrue(host.isFlipped)
+        XCTAssertNotNil(host.hitTest(CGPoint(x: 250, y: 16)))
+        XCTAssertNil(host.hitTest(CGPoint(x: 250, y: 684)))
+        XCTAssertNil(host.hitTest(CGPoint(x: 91, y: 31)))
+    }
+
     func testThreeModesGrowFromNotchToMixerPanel() {
         let presentation = NotchIslandPresentation(
             geometry: NotchScreenGeometry(
@@ -200,8 +228,8 @@ final class NotchIslandPresentationTests: XCTestCase {
 }
 
 final class NotchIslandMouseEventPolicyTests: XCTestCase {
-    func testExpandedPanelNeverBecomesClickThrough() {
-        XCTAssertFalse(
+    func testExpandedPanelOnlyCapturesVisibleSurface() {
+        XCTAssertTrue(
             NotchIslandMouseEventPolicy.ignoresMouseEvents(
                 mode: .expanded,
                 isCursorInside: false
@@ -211,6 +239,16 @@ final class NotchIslandMouseEventPolicyTests: XCTestCase {
             NotchIslandMouseEventPolicy.ignoresMouseEvents(
                 mode: .expanded,
                 isCursorInside: true
+            )
+        )
+    }
+
+    func testActivePointerGestureKeepsWindowInteractiveOutsideSurface() {
+        XCTAssertFalse(
+            NotchIslandMouseEventPolicy.ignoresMouseEvents(
+                mode: .expanded,
+                isCursorInside: false,
+                isPointerGestureActive: true
             )
         )
     }
@@ -227,6 +265,134 @@ final class NotchIslandMouseEventPolicyTests: XCTestCase {
                 mode: .compact,
                 isCursorInside: true
             )
+        )
+    }
+}
+
+final class NotchIslandEscapePolicyTests: XCTestCase {
+    func testNormalEscapeCollapsesExpandedIsland() {
+        XCTAssertTrue(
+            NotchIslandEscapePolicy.shouldCollapse(
+                isExpanded: true,
+                eventBelongsToIsland: true,
+                isMenuTracking: false,
+                timeSinceMenuEnded: nil
+            )
+        )
+    }
+
+    func testEscapeUsedToDismissMenuDoesNotAlsoCollapseIsland() {
+        XCTAssertFalse(
+            NotchIslandEscapePolicy.shouldCollapse(
+                isExpanded: true,
+                eventBelongsToIsland: true,
+                isMenuTracking: false,
+                timeSinceMenuEnded: 0.01
+            )
+        )
+    }
+
+    func testLaterEscapeCanCollapseAfterMenuDismissal() {
+        XCTAssertTrue(
+            NotchIslandEscapePolicy.shouldCollapse(
+                isExpanded: true,
+                eventBelongsToIsland: true,
+                isMenuTracking: false,
+                timeSinceMenuEnded: NotchIslandEscapePolicy.menuDismissalGrace + 0.01
+            )
+        )
+    }
+
+    func testMenuTrackingAndForeignWindowEscapesAreIgnored() {
+        XCTAssertFalse(
+            NotchIslandEscapePolicy.shouldCollapse(
+                isExpanded: true,
+                eventBelongsToIsland: true,
+                isMenuTracking: true,
+                timeSinceMenuEnded: nil
+            )
+        )
+        XCTAssertFalse(
+            NotchIslandEscapePolicy.shouldCollapse(
+                isExpanded: true,
+                eventBelongsToIsland: false,
+                isMenuTracking: false,
+                timeSinceMenuEnded: nil
+            )
+        )
+    }
+}
+
+final class AppAccentPaletteTests: XCTestCase {
+    func testSameApplicationKeepsTheSameColorAcrossRefreshes() {
+        XCTAssertEqual(
+            AppAccentPalette.index(for: "com.tencent.QQMusicMac"),
+            AppAccentPalette.index(for: "com.tencent.QQMusicMac")
+        )
+    }
+
+    func testCommonAudioApplicationsReceiveDifferentColors() {
+        let identities = [
+            "com.tencent.QQMusicMac",
+            "company.thebrowser.dia",
+            "com.netease.uuremote",
+            "com.apple.Safari"
+        ]
+        let colorSlots = Set(
+            identities.map { AppAccentPalette.index(for: $0) }
+        )
+
+        XCTAssertEqual(colorSlots.count, identities.count)
+    }
+
+    func testWebKitAudioHelperUsesItsHostApplicationsColor() {
+        let qqMusic = channel(
+            id: "com.tencent.QQMusicMac",
+            bundleID: "com.tencent.QQMusicMac",
+            displayName: "QQ音乐"
+        )
+        let qqMusicGraphics = channel(
+            id: "com.apple.WebKit.GPU",
+            bundleID: "com.apple.WebKit.GPU",
+            displayName: "QQ音乐 Graphics and Media"
+        )
+
+        XCTAssertEqual(
+            AppAccentPalette.index(for: qqMusic),
+            AppAccentPalette.index(for: qqMusicGraphics)
+        )
+    }
+
+    func testDifferentWebKitHostApplicationsUseDifferentColors() {
+        let qqMusicGraphics = channel(
+            id: "qq-gpu",
+            bundleID: "com.apple.WebKit.GPU",
+            displayName: "QQ音乐 Graphics and Media"
+        )
+        let safariGraphics = channel(
+            id: "safari-gpu",
+            bundleID: "com.apple.WebKit.GPU",
+            displayName: "Safari浏览器 Graphics and Media"
+        )
+
+        XCTAssertNotEqual(
+            AppAccentPalette.index(for: qqMusicGraphics),
+            AppAccentPalette.index(for: safariGraphics)
+        )
+    }
+
+    private func channel(
+        id: String,
+        bundleID: String?,
+        displayName: String
+    ) -> AppChannelSnapshot {
+        AppChannelSnapshot(
+            id: id,
+            bundleID: bundleID,
+            displayName: displayName,
+            processObjectIDs: [],
+            processIDs: [],
+            isRunningOutput: true
         )
     }
 }

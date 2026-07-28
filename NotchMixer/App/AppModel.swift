@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 @MainActor
@@ -7,6 +8,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var lastUpdatedAt: Date?
     @Published private(set) var errorMessage: String?
     @Published private(set) var outputDeviceName: String = "系统默认输出"
+    @Published private(set) var outputDeviceUID: String?
+    @Published private(set) var availableOutputDevices: [HALAudioOutputDevice.Snapshot] = []
+    @Published private(set) var scenes: [MixerScene] = []
 
     private static let channelStartTimeout: Duration = .seconds(30)
 
@@ -14,6 +18,7 @@ final class AppModel: ObservableObject {
     private let processMonitor: HALAudioProcessMonitor
     private let topologyMonitor: HALAudioTopologyMonitor
     private let settingsStore: any MixerSettingsStoring
+    private let sceneStore: any MixerSceneStoring
     private let audioGraph = SharedAudioGraph()
     private let restoresStoredChannels: Bool
     private var storedSettings: [String: StoredMixerSetting]
@@ -23,12 +28,19 @@ final class AppModel: ObservableObject {
     private var suspendedAutoRestoreIDs: Set<String> = []
     private var watchdogTimer: Timer?
     private var topologyRebuildTask: Task<Void, Never>?
+    private var processRefreshTask: Task<Void, Never>?
+    private var settingsSaveTask: Task<Void, Never>?
+    private var controlDispatchTasks: [String: Task<Void, Never>] = [:]
+    private var controlRevisions: [String: UInt64] = [:]
+    private var stoppingChannels: [String: PendingChannelStop] = [:]
+    private var queuedActivations: [String: QueuedChannelActivation] = [:]
 
     init(
         discovery: any AudioProcessDiscovering = HALAudioProcessDiscovery(),
         processMonitor: HALAudioProcessMonitor = HALAudioProcessMonitor(),
         topologyMonitor: HALAudioTopologyMonitor = HALAudioTopologyMonitor(),
         settingsStore: any MixerSettingsStoring = UserDefaultsMixerSettingsStore(),
+        sceneStore: any MixerSceneStoring = UserDefaultsMixerSceneStore(),
         startsMonitoring: Bool = true,
         restoresStoredChannels: Bool = true
     ) {
@@ -36,8 +48,10 @@ final class AppModel: ObservableObject {
         self.processMonitor = processMonitor
         self.topologyMonitor = topologyMonitor
         self.settingsStore = settingsStore
+        self.sceneStore = sceneStore
         self.restoresStoredChannels = restoresStoredChannels
         storedSettings = settingsStore.load()
+        scenes = sceneStore.load()
         refresh()
         if startsMonitoring {
             startMonitoring()
@@ -66,11 +80,39 @@ final class AppModel: ObservableObject {
     var visibleChannels: [AppChannelSnapshot] {
         channels.filter { channel in
             let setting = storedSettings[channel.id]
+            guard setting?.isIgnored != true else { return false }
             return channel.isRunningOutput
                 || setting?.isEnabled == true
+                || setting?.isFavorite == true
+                || setting?.lastUsedAt.map { Date().timeIntervalSince($0) < 600 } == true
                 || controls[channel.id]?.health.isControlled == true
                 || controls[channel.id]?.health.isFailed == true
         }
+        .sorted { lhs, rhs in
+            let lhsSetting = storedSettings[lhs.id]
+            let rhsSetting = storedSettings[rhs.id]
+            if lhsSetting?.isFavorite != rhsSetting?.isFavorite {
+                return lhsSetting?.isFavorite == true
+            }
+            if lhs.isRunningOutput != rhs.isRunningOutput {
+                return lhs.isRunningOutput
+            }
+            let lhsRecent = lhsSetting?.lastUsedAt ?? .distantPast
+            let rhsRecent = rhsSetting?.lastUsedAt ?? .distantPast
+            if lhsRecent != rhsRecent {
+                return lhsRecent > rhsRecent
+            }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    var ignoredChannels: [AppChannelSnapshot] {
+        channels
+            .filter { storedSettings[$0.id]?.isIgnored == true }
+            .sorted {
+                $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
+                    == .orderedAscending
+            }
     }
 
     func control(for channel: AppChannelSnapshot) -> MixerChannelControl {
@@ -78,12 +120,119 @@ final class AppModel: ObservableObject {
             return control
         }
         let setting = storedSettings[channel.id] ?? .native
+        let deviceControl = setting.control(forDeviceUID: outputDeviceUID)
         return MixerChannelControl(
-            volume: setting.volume,
-            isMuted: setting.isMuted,
+            volume: deviceControl.volume,
+            isMuted: deviceControl.isMuted,
             peak: 0,
             health: .native
         )
+    }
+
+    func isFavorite(_ channel: AppChannelSnapshot) -> Bool {
+        storedSettings[channel.id]?.isFavorite == true
+    }
+
+    func toggleFavorite(_ channel: AppChannelSnapshot) {
+        var setting = storedSettings[channel.id] ?? .native
+        setting.isFavorite.toggle()
+        setting.isIgnored = false
+        setting.lastUsedAt = Date()
+        storedSettings[channel.id] = setting
+        saveSettingsImmediately()
+        objectWillChange.send()
+    }
+
+    func ignore(_ channel: AppChannelSnapshot) {
+        queuedActivations.removeValue(forKey: channel.id)
+        cancelControlUpdate(channel.id)
+        cancelPendingStart(channel.id, restoreNative: true)
+        cancelRebuild(channel.id)
+        stopChannel(channel.id, gracefully: true, updateControl: false)
+        var setting = storedSettings[channel.id] ?? .native
+        setting.isIgnored = true
+        setting.isFavorite = false
+        setting.isEnabled = false
+        storedSettings[channel.id] = setting
+        controls[channel.id] = .native
+        saveSettingsImmediately()
+    }
+
+    func unignore(_ channel: AppChannelSnapshot) {
+        var setting = storedSettings[channel.id] ?? .native
+        setting.isIgnored = false
+        storedSettings[channel.id] = setting
+        saveSettingsImmediately()
+        objectWillChange.send()
+    }
+
+    func selectOutputDevice(_ uid: String) {
+        let status = HALAudioOutputDevice.select(uid: uid)
+        guard status == noErr else {
+            errorMessage = "无法切换输出设备（OSStatus \(status)）。"
+            return
+        }
+        errorMessage = nil
+    }
+
+    func openAudioCaptureSettings() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ) else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    func saveCurrentScene() {
+        let sceneNumber = scenes.count + 1
+        let channelControls = Dictionary(
+            uniqueKeysWithValues: visibleChannels.map { channel in
+                let control = control(for: channel)
+                return (
+                    channel.id,
+                    StoredDeviceControl(volume: control.volume, isMuted: control.isMuted)
+                )
+            }
+        )
+        guard !channelControls.isEmpty else { return }
+        scenes.append(
+            MixerScene(name: "场景 \(sceneNumber)", channelControls: channelControls)
+        )
+        sceneStore.save(scenes)
+    }
+
+    func applyScene(_ scene: MixerScene) {
+        let channelsByID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
+        for (channelID, sceneControl) in scene.channelControls {
+            var setting = storedSettings[channelID] ?? .native
+            setting.volume = sceneControl.volume
+            setting.isMuted = sceneControl.isMuted
+            setting.isEnabled = true
+            setting.isIgnored = false
+            setting.lastUsedAt = Date()
+            if let outputDeviceUID {
+                setting.deviceControls[outputDeviceUID] = sceneControl
+            }
+            storedSettings[channelID] = setting
+
+            guard let channel = channelsByID[channelID] else { continue }
+            var control = control(for: channel)
+            control.volume = sceneControl.volume
+            control.isMuted = sceneControl.isMuted
+            controls[channelID] = control
+            if let active = activeChannels[channelID] {
+                scheduleControlUpdate(channelID: channelID, worker: active.worker)
+            } else if channel.isRunningOutput {
+                activate(channel)
+            }
+        }
+        saveSettingsImmediately()
+    }
+
+    func deleteScene(_ scene: MixerScene) {
+        scenes.removeAll(where: { $0.id == scene.id })
+        sceneStore.save(scenes)
     }
 
     func canRetry(_ channel: AppChannelSnapshot) -> Bool {
@@ -91,7 +240,11 @@ final class AppModel: ObservableObject {
     }
 
     func metricsSnapshot(for channel: AppChannelSnapshot) async -> AudioChannelMetricsSnapshot? {
-        guard let active = activeChannels[channel.id] else { return nil }
+        await metricsSnapshot(forChannelID: channel.id)
+    }
+
+    func metricsSnapshot(forChannelID channelID: String) async -> AudioChannelMetricsSnapshot? {
+        guard let active = activeChannels[channelID] else { return nil }
         return await active.worker.metrics()
     }
 
@@ -109,7 +262,8 @@ final class AppModel: ObservableObject {
             let processes = try discovery.discoverProcesses()
             let projectedChannels = AppChannelProjector.project(processes)
             channels = projectedChannels
-            outputDeviceName = HALAudioOutputDevice.currentName() ?? "系统默认输出"
+            updateOutputDevices()
+            updateRecentUsage(for: projectedChannels)
             initializeControls(for: projectedChannels)
             if restoresStoredChannels {
                 reconcileActiveChannels(with: projectedChannels)
@@ -136,9 +290,7 @@ final class AppModel: ObservableObject {
         persist(control, enabled: true, for: channel.id)
 
         if let active = activeChannels[channel.id] {
-            Task {
-                await active.worker.setControl(volume: control.volume, muted: control.isMuted)
-            }
+            scheduleControlUpdate(channelID: channel.id, worker: active.worker)
         } else {
             activate(channel)
         }
@@ -151,12 +303,15 @@ final class AppModel: ObservableObject {
         persist(control, enabled: true, for: channel.id)
 
         if let active = activeChannels[channel.id] {
-            Task {
-                await active.worker.setControl(volume: control.volume, muted: control.isMuted)
-            }
+            scheduleControlUpdate(channelID: channel.id, worker: active.worker)
         } else {
             activate(channel)
         }
+    }
+
+    func volumeInteractionEnded(for channel: AppChannelSnapshot) {
+        guard storedSettings[channel.id] != nil else { return }
+        saveSettingsImmediately()
     }
 
     func retry(_ channel: AppChannelSnapshot) {
@@ -166,21 +321,35 @@ final class AppModel: ObservableObject {
         if var setting = storedSettings[channel.id] {
             setting.isEnabled = true
             storedSettings[channel.id] = setting
-            settingsStore.save(storedSettings)
+            saveSettingsImmediately()
         }
         activate(channel)
     }
 
     func restoreNative(_ channel: AppChannelSnapshot) {
+        queuedActivations.removeValue(forKey: channel.id)
+        cancelControlUpdate(channel.id)
         cancelPendingStart(channel.id, restoreNative: true)
         cancelRebuild(channel.id)
         stopChannel(channel.id, gracefully: true, updateControl: false)
         controls[channel.id] = .native
-        storedSettings[channel.id] = .native
-        settingsStore.save(storedSettings)
+        var setting = storedSettings[channel.id] ?? .native
+        setting.volume = 1
+        setting.isMuted = false
+        setting.isEnabled = false
+        if let outputDeviceUID {
+            setting.deviceControls[outputDeviceUID] = StoredDeviceControl(
+                volume: 1,
+                isMuted: false
+            )
+        }
+        storedSettings[channel.id] = setting
+        saveSettingsImmediately()
     }
 
     func restoreAllNative() {
+        queuedActivations.removeAll()
+        cancelAllControlUpdates()
         for channelID in Array(pendingStarts.keys) {
             cancelPendingStart(channelID, restoreNative: true)
         }
@@ -191,13 +360,43 @@ final class AppModel: ObservableObject {
             stopChannel(channelID, gracefully: true, updateControl: false)
         }
         for channelID in storedSettings.keys {
-            storedSettings[channelID] = .native
+            var setting = storedSettings[channelID] ?? .native
+            setting.volume = 1
+            setting.isMuted = false
+            setting.isEnabled = false
+            if let outputDeviceUID {
+                setting.deviceControls[outputDeviceUID] = StoredDeviceControl(
+                    volume: 1,
+                    isMuted: false
+                )
+            }
+            storedSettings[channelID] = setting
         }
         for channel in channels {
             controls[channel.id] = .native
         }
-        settingsStore.save(storedSettings)
+        saveSettingsImmediately()
         Diagnostics.recovery.notice("Restored all channels to native audio")
+    }
+
+    /// Stops every tap for process shutdown without erasing the user's saved
+    /// per-application volume, mute, or auto-restore preferences.
+    func stopAllAudioPreservingPreferences() {
+        queuedActivations.removeAll()
+        cancelAllControlUpdates()
+        saveSettingsImmediately()
+        for channelID in Array(pendingStarts.keys) {
+            cancelPendingStart(channelID, restoreNative: true)
+        }
+        for channelID in Array(rebuildTasks.keys) {
+            cancelRebuild(channelID)
+        }
+        for channelID in Array(activeChannels.keys) {
+            stopChannel(channelID, gracefully: true, updateControl: false)
+        }
+        Diagnostics.recovery.notice(
+            "Stopped all audio channels while preserving mixer preferences"
+        )
     }
 
     func diagnosticsReport() -> String {
@@ -226,9 +425,10 @@ final class AppModel: ObservableObject {
     private func initializeControls(for channels: [AppChannelSnapshot]) {
         for channel in channels where controls[channel.id] == nil {
             let setting = storedSettings[channel.id] ?? .native
+            let deviceControl = setting.control(forDeviceUID: outputDeviceUID)
             controls[channel.id] = MixerChannelControl(
-                volume: setting.volume,
-                isMuted: setting.isMuted,
+                volume: deviceControl.volume,
+                isMuted: deviceControl.isMuted,
                 peak: 0,
                 health: .native
             )
@@ -258,6 +458,13 @@ final class AppModel: ObservableObject {
 
     private func activate(_ channel: AppChannelSnapshot, recoveryAttempts: Int = 0) {
         guard !channel.processObjectIDs.isEmpty else { return }
+        if stoppingChannels[channel.id] != nil {
+            queuedActivations[channel.id] = QueuedChannelActivation(
+                channel: channel,
+                recoveryAttempts: recoveryAttempts
+            )
+            return
+        }
         guard activeChannels[channel.id] == nil,
               pendingStarts[channel.id] == nil,
               rebuildTasks[channel.id] == nil else { return }
@@ -286,7 +493,7 @@ final class AppModel: ObservableObject {
                     return
                 }
 
-                self?.finishSuccessfulStart(
+                await self?.finishSuccessfulStart(
                     channel: channel,
                     token: pending.token,
                     worker: worker,
@@ -317,7 +524,7 @@ final class AppModel: ObservableObject {
         token: UUID,
         worker: AudioChannelWorker,
         recoveryAttempts: Int
-    ) {
+    ) async {
         guard let pending = pendingStarts[channel.id], pending.token == token else {
             Task { await worker.stopImmediately() }
             return
@@ -333,13 +540,27 @@ final class AppModel: ObservableObject {
             return
         }
 
+        let latestControl = control(for: channel)
+        await worker.setControl(
+            volume: latestControl.volume,
+            muted: latestControl.isMuted
+        )
+        guard let currentPending = pendingStarts[channel.id],
+              currentPending.token == token,
+              !currentPending.timedOut,
+              !currentPending.cancelled else {
+            await worker.stopImmediately()
+            finishCancelledStart(channelID: channel.id, token: token)
+            return
+        }
+
         pendingStarts.removeValue(forKey: channel.id)
         activeChannels[channel.id] = ActiveChannel(
             worker: worker,
             processObjectIDs: channel.processObjectIDs,
             recoveryAttempts: recoveryAttempts
         )
-        var control = control(for: channel)
+        var control = latestControl
         control.health = .active
         controls[channel.id] = control
         suspendedAutoRestoreIDs.remove(channel.id)
@@ -446,13 +667,18 @@ final class AppModel: ObservableObject {
     }
 
     private func stopChannel(_ channelID: String, gracefully: Bool, updateControl: Bool) {
+        cancelControlUpdate(channelID)
         guard let active = activeChannels.removeValue(forKey: channelID) else { return }
-        Task {
+        let pendingStop = PendingChannelStop()
+        stoppingChannels[channelID] = pendingStop
+        pendingStop.task = Task { [weak self, pendingStop] in
             if gracefully {
                 await active.worker.stopGracefully()
             } else {
                 await active.worker.stopImmediately()
             }
+            guard !Task.isCancelled else { return }
+            self?.finishStop(channelID: channelID, token: pendingStop.token)
         }
         if updateControl, var control = controls[channelID] {
             control.health = .native
@@ -461,13 +687,119 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func finishStop(channelID: String, token: UUID) {
+        guard stoppingChannels[channelID]?.token == token else { return }
+        stoppingChannels.removeValue(forKey: channelID)
+        guard let queued = queuedActivations.removeValue(forKey: channelID) else {
+            return
+        }
+        activate(queued.channel, recoveryAttempts: queued.recoveryAttempts)
+    }
+
     private func persist(_ control: MixerChannelControl, enabled: Bool, for channelID: String) {
-        storedSettings[channelID] = StoredMixerSetting(
-            volume: control.volume,
-            isMuted: control.isMuted,
-            isEnabled: enabled
-        )
+        var setting = storedSettings[channelID] ?? .native
+        setting.volume = control.volume
+        setting.isMuted = control.isMuted
+        setting.isEnabled = enabled
+        setting.isIgnored = false
+        setting.lastUsedAt = Date()
+        if let outputDeviceUID {
+            setting.deviceControls[outputDeviceUID] = StoredDeviceControl(
+                volume: control.volume,
+                isMuted: control.isMuted
+            )
+        }
+        storedSettings[channelID] = setting
+        scheduleSettingsSave()
+    }
+
+    private func updateOutputDevices() {
+        let previousUID = outputDeviceUID
+        let current = HALAudioOutputDevice.current()
+        outputDeviceName = current?.name ?? "系统默认输出"
+        outputDeviceUID = current?.uid
+        availableOutputDevices = HALAudioOutputDevice.available()
+
+        guard previousUID != nil, previousUID != outputDeviceUID else { return }
+        for channel in channels {
+            guard let setting = storedSettings[channel.id] else { continue }
+            let deviceControl = setting.control(forDeviceUID: outputDeviceUID)
+            var control = controls[channel.id] ?? .native
+            control.volume = deviceControl.volume
+            control.isMuted = deviceControl.isMuted
+            controls[channel.id] = control
+        }
+    }
+
+    private func updateRecentUsage(for channels: [AppChannelSnapshot]) {
+        let now = Date()
+        var changed = false
+        for channel in channels where channel.isRunningOutput {
+            var setting = storedSettings[channel.id] ?? .native
+            if setting.lastUsedAt.map({ now.timeIntervalSince($0) >= 60 }) ?? true {
+                setting.lastUsedAt = now
+                storedSettings[channel.id] = setting
+                changed = true
+            }
+        }
+        if changed {
+            scheduleSettingsSave()
+        }
+    }
+
+    private func scheduleSettingsSave() {
+        settingsSaveTask?.cancel()
+        settingsSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            self.settingsSaveTask = nil
+            self.settingsStore.save(self.storedSettings)
+        }
+    }
+
+    private func saveSettingsImmediately() {
+        settingsSaveTask?.cancel()
+        settingsSaveTask = nil
         settingsStore.save(storedSettings)
+    }
+
+    private func scheduleControlUpdate(
+        channelID: String,
+        worker: AudioChannelWorker
+    ) {
+        let revision = (controlRevisions[channelID] ?? 0) &+ 1
+        controlRevisions[channelID] = revision
+        controlDispatchTasks.removeValue(forKey: channelID)?.cancel()
+        controlDispatchTasks[channelID] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(16))
+            guard !Task.isCancelled,
+                  let self,
+                  self.controlRevisions[channelID] == revision,
+                  let control = self.controls[channelID] else {
+                return
+            }
+            await worker.setControl(
+                volume: control.volume,
+                muted: control.isMuted
+            )
+            guard self.controlRevisions[channelID] == revision else { return }
+            self.controlDispatchTasks.removeValue(forKey: channelID)
+        }
+    }
+
+    private func cancelControlUpdate(_ channelID: String) {
+        controlDispatchTasks.removeValue(forKey: channelID)?.cancel()
+        controlRevisions[channelID] = (controlRevisions[channelID] ?? 0) &+ 1
+    }
+
+    private func cancelAllControlUpdates() {
+        for task in controlDispatchTasks.values {
+            task.cancel()
+        }
+        controlDispatchTasks.removeAll()
+        for channelID in controlRevisions.keys {
+            controlRevisions[channelID] = (controlRevisions[channelID] ?? 0) &+ 1
+        }
     }
 
     private func disableAutoRestore(for channelID: String) {
@@ -478,7 +810,7 @@ final class AppModel: ObservableObject {
         do {
             try processMonitor.start { [weak self] in
                 Task { @MainActor in
-                    self?.refresh()
+                    self?.scheduleProcessRefresh()
                 }
             }
         } catch {
@@ -496,13 +828,23 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func scheduleProcessRefresh() {
+        processRefreshTask?.cancel()
+        processRefreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self else { return }
+            self.processRefreshTask = nil
+            self.refresh()
+        }
+    }
+
     private func scheduleTopologyRebuild() {
         topologyRebuildTask?.cancel()
         topologyRebuildTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self else { return }
-            rebuildAll(reason: "output topology changed")
             refresh()
+            rebuildAll(reason: "output topology changed")
         }
     }
 
@@ -527,17 +869,33 @@ final class AppModel: ObservableObject {
 
             guard channelsByID[channelID]?.isRunningOutput == true else {
                 active.stalledPollCount = 0
+                active.stablePollCount = 0
                 active.lastCallbackCount = metrics.callbackCount
+                active.lastValidFrameCount = metrics.validFrameCount
+                active.lastEmptyBufferCount = metrics.emptyBufferCount
                 continue
             }
 
-            if metrics.callbackCount == active.lastCallbackCount {
+            let callbackAdvanced = metrics.callbackCount > active.lastCallbackCount
+            let validAudioAdvanced = metrics.validFrameCount > active.lastValidFrameCount
+            let emptyBuffersAdvanced = metrics.emptyBufferCount > active.lastEmptyBufferCount
+
+            if !callbackAdvanced || (!validAudioAdvanced && emptyBuffersAdvanced) {
                 active.stalledPollCount += 1
+                active.stablePollCount = 0
             } else {
                 active.stalledPollCount = 0
-                active.recoveryAttempts = 0
-                active.lastCallbackCount = metrics.callbackCount
+                active.stablePollCount += 1
+                // A single callback after a rebuild is not enough evidence to
+                // erase the retry budget. Require 30 seconds of stable valid
+                // PCM before considering the route recovered.
+                if active.stablePollCount >= 30 {
+                    active.recoveryAttempts = 0
+                }
             }
+            active.lastCallbackCount = metrics.callbackCount
+            active.lastValidFrameCount = metrics.validFrameCount
+            active.lastEmptyBufferCount = metrics.emptyBufferCount
 
             guard active.stalledPollCount >= 3, let channel = channelsByID[channelID] else { continue }
             if active.recoveryAttempts >= 2 {
@@ -566,10 +924,18 @@ struct AudioChannelMetricsSnapshot: Sendable {
     let callbackCount: UInt64
     let lastCallbackHostTime: UInt64
     let invalidSampleCount: UInt64
+    let validFrameCount: UInt64
+    let emptyBufferCount: UInt64
+    let lastValidHostTime: UInt64
+    let meterUpdateCount: UInt64
     let inputPeak: Float
     let outputPeak: Float
     let inputRMS: Float
     let outputRMS: Float
+    let meterInputPeak: Float
+    let meterOutputPeak: Float
+    let meterInputRMS: Float
+    let meterOutputRMS: Float
 }
 
 private actor SharedAudioGraph {
@@ -599,10 +965,18 @@ private actor SharedAudioGraph {
             callbackCount: metrics.callbackCount,
             lastCallbackHostTime: metrics.lastCallbackHostTime,
             invalidSampleCount: metrics.invalidSampleCount,
+            validFrameCount: metrics.validFrameCount,
+            emptyBufferCount: metrics.emptyBufferCount,
+            lastValidHostTime: metrics.lastValidHostTime,
+            meterUpdateCount: metrics.meterUpdateCount,
             inputPeak: metrics.inputPeak,
             outputPeak: metrics.outputPeak,
             inputRMS: metrics.inputRMS,
-            outputRMS: metrics.outputRMS
+            outputRMS: metrics.outputRMS,
+            meterInputPeak: metrics.meterInputPeak,
+            meterOutputPeak: metrics.meterOutputPeak,
+            meterInputRMS: metrics.meterInputRMS,
+            meterOutputRMS: metrics.meterOutputRMS
         )
     }
 
@@ -667,11 +1041,25 @@ private final class PendingChannelStart {
 }
 
 @MainActor
+private final class PendingChannelStop {
+    let token = UUID()
+    var task: Task<Void, Never>?
+}
+
+private struct QueuedChannelActivation {
+    let channel: AppChannelSnapshot
+    let recoveryAttempts: Int
+}
+
+@MainActor
 private final class ActiveChannel {
     let worker: AudioChannelWorker
     var processObjectIDs: Set<UInt32>
     var lastCallbackCount: UInt64 = 0
+    var lastValidFrameCount: UInt64 = 0
+    var lastEmptyBufferCount: UInt64 = 0
     var stalledPollCount = 0
+    var stablePollCount = 0
     var recoveryAttempts = 0
 
     init(

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 @MainActor
 final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
@@ -7,6 +8,8 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
     let model: AppModel
     private var islandController: NotchIslandWindowController?
     private var revealRequestObserver: NSObjectProtocol?
+    private var globalHotKey: EventHotKeyRef?
+    private var hotKeyHandler: EventHandlerRef?
     private let existingInstance: NSRunningApplication?
     private let ownsAudioSession: Bool
     private static let revealRequestNotification = Notification.Name(
@@ -41,6 +44,7 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         islandController = NotchIslandWindowController(mixer: model)
         observeRevealRequests()
+        registerGlobalHotKey()
         islandController?.show()
     }
 
@@ -51,8 +55,9 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
         }
         islandController?.invalidate()
         islandController = nil
+        unregisterGlobalHotKey()
         if ownsAudioSession {
-            model.restoreAllNative()
+            model.stopAllAudioPreservingPreferences()
         }
     }
 
@@ -82,6 +87,84 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
 
     private func revealMixer() {
         islandController?.revealForLaunch()
+    }
+
+    /// Carbon hot keys provide a global shortcut without asking for
+    /// Accessibility or Input Monitoring permission.
+    private func registerGlobalHotKey() {
+        guard globalHotKey == nil, hotKeyHandler == nil else { return }
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let context = UnsafeMutableRawPointer(
+            Unmanaged.passUnretained(self).toOpaque()
+        )
+        let installStatus = InstallEventHandler(
+            GetApplicationEventTarget(),
+            Self.hotKeyCallback,
+            1,
+            &eventType,
+            context,
+            &hotKeyHandler
+        )
+        guard installStatus == noErr else {
+            hotKeyHandler = nil
+            return
+        }
+
+        let hotKeyID = EventHotKeyID(
+            signature: OSType(0x4E_4D_58_52), // "NMXR"
+            id: 1
+        )
+        let registerStatus = RegisterEventHotKey(
+            UInt32(kVK_ANSI_M),
+            UInt32(cmdKey | shiftKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &globalHotKey
+        )
+        if registerStatus != noErr {
+            unregisterGlobalHotKey()
+        }
+    }
+
+    private func unregisterGlobalHotKey() {
+        if let globalHotKey {
+            UnregisterEventHotKey(globalHotKey)
+            self.globalHotKey = nil
+        }
+        if let hotKeyHandler {
+            RemoveEventHandler(hotKeyHandler)
+            self.hotKeyHandler = nil
+        }
+    }
+
+    private static let hotKeyCallback: EventHandlerUPP = { _, event, context in
+        guard let event, let context else {
+            return OSStatus(eventNotHandledErr)
+        }
+        var hotKeyID = EventHotKeyID()
+        let status = GetEventParameter(
+            event,
+            EventParamName(kEventParamDirectObject),
+            EventParamType(typeEventHotKeyID),
+            nil,
+            MemoryLayout<EventHotKeyID>.size,
+            nil,
+            &hotKeyID
+        )
+        guard status == noErr, hotKeyID.id == 1 else {
+            return OSStatus(eventNotHandledErr)
+        }
+        let delegate = Unmanaged<NotchMixerAppDelegate>
+            .fromOpaque(context)
+            .takeUnretainedValue()
+        Task { @MainActor in
+            delegate.revealMixer()
+        }
+        return noErr
     }
 
     private static func runningInstance() -> NSRunningApplication? {

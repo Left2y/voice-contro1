@@ -10,9 +10,23 @@ final class HALAudioTopologyMonitor {
     func start(onChange: @escaping @Sendable () -> Void) throws {
         guard systemListener == nil else { return }
 
-        let systemBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        let systemBlock: AudioObjectPropertyListenerBlock = { [weak self] count, addresses in
             guard let self else { return }
-            self.bindCurrentDevice(onChange: onChange)
+            let serviceRestarted = (0..<Int(count)).contains { index in
+                addresses[index].mSelector == kAudioHardwarePropertyServiceRestarted
+            }
+            if serviceRestarted {
+                self.unbindCurrentDevice()
+                // Audio-server restart invalidates cached HAL objects and may
+                // invalidate listener registrations. Reinstall on the next
+                // queue turn, then resolve the new default device from scratch.
+                self.queue.async { [weak self] in
+                    self?.reinstallSystemListeners()
+                    self?.bindCurrentDevice(onChange: onChange)
+                }
+            } else {
+                self.bindCurrentDevice(onChange: onChange)
+            }
             onChange()
         }
 
@@ -79,11 +93,49 @@ final class HALAudioTopologyMonitor {
         let block: AudioObjectPropertyListenerBlock = { _, _ in
             onChange()
         }
+        var registeredAddresses: [AudioObjectPropertyAddress] = []
         for var address in Self.deviceAddresses {
-            AudioObjectAddPropertyListenerBlock(deviceID, &address, queue, block)
+            let status = AudioObjectAddPropertyListenerBlock(deviceID, &address, queue, block)
+            guard status == noErr else {
+                for var registeredAddress in registeredAddresses {
+                    AudioObjectRemovePropertyListenerBlock(
+                        deviceID,
+                        &registeredAddress,
+                        queue,
+                        block
+                    )
+                }
+                Diagnostics.recovery.error(
+                    "Failed to observe output topology selector \(address.mSelector, privacy: .public): \(status, privacy: .public)"
+                )
+                return
+            }
+            registeredAddresses.append(address)
         }
         observedDeviceID = deviceID
         deviceListener = block
+    }
+
+    private func reinstallSystemListeners() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let systemListener else { return }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        for var address in Self.systemAddresses {
+            AudioObjectRemovePropertyListenerBlock(system, &address, queue, systemListener)
+        }
+        for var address in Self.systemAddresses {
+            let status = AudioObjectAddPropertyListenerBlock(
+                system,
+                &address,
+                queue,
+                systemListener
+            )
+            if status != noErr {
+                Diagnostics.recovery.error(
+                    "Failed to reinstall HAL listener \(address.mSelector, privacy: .public): \(status, privacy: .public)"
+                )
+            }
+        }
     }
 
     private func unbindCurrentDevice() {
