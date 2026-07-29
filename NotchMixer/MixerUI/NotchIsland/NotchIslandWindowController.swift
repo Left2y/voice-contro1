@@ -2,106 +2,18 @@ import AppKit
 import Combine
 import SwiftUI
 
-final class NotchIslandWindow: NSWindow {
+final class NotchIslandWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-}
-
-final class NotchIslandHitWindow: NSPanel {
-    // A non-activating panel receives the first mouse event even while another
-    // application is focused. The press explicitly expands and activates the
-    // real mixer window; hover never steals focus.
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-}
-
-@MainActor
-final class NotchIslandHitView: NSView {
-    var onPointerEntered: (() -> Void)?
-    var onPointerExited: (() -> Void)?
-    var onPointerPressed: (() -> Void)?
-
-    private var pointerTrackingArea: NSTrackingArea?
-
-    override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { false }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        // A compositor-visible alpha keeps the WindowServer hit region alive
-        // while remaining visually indistinguishable from transparent.
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.001).cgColor
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        setAccessibilityLabel("展开 Notch Mixer")
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let pointerTrackingArea {
-            removeTrackingArea(pointerTrackingArea)
-        }
-        let trackingArea = NSTrackingArea(
-            rect: .zero,
-            options: [
-                .mouseEnteredAndExited,
-                .mouseMoved,
-                .activeAlways,
-                .inVisibleRect
-            ],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(trackingArea)
-        pointerTrackingArea = trackingArea
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        onPointerEntered?()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        onPointerExited?()
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onPointerPressed?()
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        onPointerPressed?()
-        return true
-    }
 }
 
 enum NotchIslandWindowInteractionPolicy {
-    static func usesHitWindow(
+    static func keepsPreviousFrameWhileClosing(
+        previousMode: NotchIslandPresentation.Mode?,
         mode: NotchIslandPresentation.Mode
     ) -> Bool {
-        mode != .expanded
-    }
-
-    static func mainWindowIgnoresMouseEvents(
-        mode: NotchIslandPresentation.Mode,
-        isCollapseSettling: Bool = false
-    ) -> Bool {
-        switch mode {
-        case .expanded:
-            false
-        case .compact:
-            !isCollapseSettling
-        case .peek:
-            true
-        }
+        mode == .compact
+            && (previousMode == .peek || previousMode == .expanded)
     }
 }
 
@@ -129,12 +41,10 @@ enum NotchIslandEscapePolicy {
 
 @MainActor
 final class NotchIslandWindowController {
-    let window: NSWindow
+    let window: NotchIslandWindow
     let presentation: NotchIslandPresentation
 
     private let host: NotchIslandHostingView
-    private let hitWindow: NotchIslandHitWindow
-    private let hitView: NotchIslandHitView
     private var localKeyMonitor: Any?
     private var collapseInteractionTask: Task<Void, Never>?
     private var screenChangeObserver: NSObjectProtocol?
@@ -157,8 +67,8 @@ final class NotchIslandWindowController {
         )
 
         window = NotchIslandWindow(
-            contentRect: NSRect(origin: .zero, size: presentation.windowSize),
-            styleMask: [.borderless, .fullSizeContentView],
+            contentRect: NSRect(origin: .zero, size: presentation.visibleSize),
+            styleMask: [.borderless, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -173,9 +83,12 @@ final class NotchIslandWindowController {
             .ignoresCycle
         ]
         window.isMovable = false
+        window.isFloatingPanel = true
+        window.becomesKeyOnlyIfNeeded = true
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
         window.acceptsMouseMovedEvents = true
+        window.ignoresMouseEvents = false
 
         host = NotchIslandHostingView(
             rootView: NotchIslandView(mixer: mixer, presentation: presentation),
@@ -183,43 +96,6 @@ final class NotchIslandWindowController {
         )
         host.autoresizingMask = [.width, .height]
         window.contentView = host
-
-        hitView = NotchIslandHitView(
-            frame: NSRect(origin: .zero, size: presentation.visibleSize)
-        )
-        hitView.autoresizingMask = [.width, .height]
-        hitWindow = NotchIslandHitWindow(
-            contentRect: NSRect(origin: .zero, size: presentation.visibleSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        hitWindow.isOpaque = false
-        hitWindow.backgroundColor = .clear
-        hitWindow.hasShadow = false
-        hitWindow.level = NSWindow.Level(
-            rawValue: window.level.rawValue + 1
-        )
-        hitWindow.collectionBehavior = window.collectionBehavior
-        hitWindow.isMovable = false
-        hitWindow.isFloatingPanel = true
-        hitWindow.becomesKeyOnlyIfNeeded = true
-        hitWindow.isReleasedWhenClosed = false
-        hitWindow.isExcludedFromWindowsMenu = true
-        hitWindow.hidesOnDeactivate = false
-        hitWindow.acceptsMouseMovedEvents = true
-        hitWindow.ignoresMouseEvents = false
-        hitWindow.contentView = hitView
-
-        hitView.onPointerEntered = { [weak presentation] in
-            presentation?.hoverChanged(true)
-        }
-        hitView.onPointerExited = { [weak presentation] in
-            presentation?.hoverChanged(false)
-        }
-        hitView.onPointerPressed = { [weak self] in
-            self?.expandFromHitWindow()
-        }
 
         presentation.$mode
             .combineLatest(presentation.$channelCount)
@@ -284,7 +160,6 @@ final class NotchIslandWindowController {
         menuEndTrackingObserver = nil
 
         subscriptions.removeAll()
-        hitWindow.orderOut(nil)
         window.orderOut(nil)
     }
 
@@ -342,12 +217,9 @@ final class NotchIslandWindowController {
         }
     }
 
-    /// Mouse routing is deterministic:
-    ///
-    /// - compact/peek use a clear window whose frame exactly matches the
-    ///   visible island, so the very first click is captured without polling;
-    /// - expanded mode shrinks the real content window to the visible panel
-    ///   and keeps it interactive, leaving no transparent canvas below it.
+    /// Every mode uses the real content window. Its frame never extends below
+    /// the visible island, so controls receive the first click directly and no
+    /// transparent overlay can intercept input.
     private func applyInteractionMode(
         _ mode: NotchIslandPresentation.Mode
     ) {
@@ -365,55 +237,17 @@ final class NotchIslandWindowController {
             appliedInteractionMode = mode
         }
 
-        switch mode {
-        case .expanded:
-            hitWindow.orderOut(nil)
-            updateWindowFrame(
-                on: screen,
-                size: presentation.visibleSize
-            )
-            window.ignoresMouseEvents = NotchIslandWindowInteractionPolicy
-                .mainWindowIgnoresMouseEvents(mode: mode)
-            window.orderFrontRegardless()
+        window.ignoresMouseEvents = false
+        window.orderFrontRegardless()
 
-        case .peek:
-            window.ignoresMouseEvents = NotchIslandWindowInteractionPolicy
-                .mainWindowIgnoresMouseEvents(mode: mode)
-            updateWindowFrame(
-                on: screen,
-                size: presentation.windowSize
-            )
-            updateHitWindowFrame(on: screen)
-            window.orderFrontRegardless()
-            hitWindow.orderFrontRegardless()
+        if mode == .expanded, previousMode != .expanded {
+            activateWindowForInteraction()
+        }
 
-        case .compact:
-            updateHitWindowFrame(on: screen)
-            window.orderFrontRegardless()
-            hitWindow.orderFrontRegardless()
-
-            guard previousMode == .expanded else {
-                // A channel-count or geometry refresh must not interrupt an
-                // in-flight close spring. The settling task owns the main
-                // window until it restores the fixed click-through canvas.
-                guard collapseInteractionTask == nil else { return }
-                window.ignoresMouseEvents = NotchIslandWindowInteractionPolicy
-                    .mainWindowIgnoresMouseEvents(mode: mode)
-                updateWindowFrame(
-                    on: screen,
-                    size: presentation.windowSize
-                )
-                return
-            }
-
-            // Keep the old interactive bounds alive while the black surface
-            // contracts. Once the close spring has settled, return the visual
-            // window to its large click-through canvas.
-            window.ignoresMouseEvents = NotchIslandWindowInteractionPolicy
-                .mainWindowIgnoresMouseEvents(
-                    mode: mode,
-                    isCollapseSettling: true
-                )
+        if NotchIslandWindowInteractionPolicy.keepsPreviousFrameWhileClosing(
+            previousMode: previousMode,
+            mode: mode
+        ) {
             collapseInteractionTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(380))
                 guard !Task.isCancelled,
@@ -422,28 +256,24 @@ final class NotchIslandWindowController {
                       let screen = NotchDisplaySelector.targetScreen() else {
                     return
                 }
-                self.window.ignoresMouseEvents = NotchIslandWindowInteractionPolicy
-                    .mainWindowIgnoresMouseEvents(mode: .compact)
                 self.updateWindowFrame(
                     on: screen,
-                    size: self.presentation.windowSize
+                    size: self.presentation.visibleSize
                 )
-                self.updateHitWindowFrame(on: screen)
-                self.hitWindow.orderFrontRegardless()
                 self.collapseInteractionTask = nil
             }
+            return
         }
+
+        // Data or geometry refreshes during the close spring must not resize
+        // the window early and clip the compositor-owned closing animation.
+        guard collapseInteractionTask == nil else { return }
+        updateWindowFrame(on: screen, size: presentation.visibleSize)
     }
 
     private func activateWindowForInteraction() {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKey()
-    }
-
-    private func expandFromHitWindow() {
-        guard presentation.mode != .expanded else { return }
-        presentation.expand()
-        activateWindowForInteraction()
     }
 
     private func observeScreenChanges() {
@@ -467,7 +297,6 @@ final class NotchIslandWindowController {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.isSessionLocked = true
-                self?.hitWindow.orderOut(nil)
                 self?.window.orderOut(nil)
             }
         }
@@ -518,7 +347,6 @@ final class NotchIslandWindowController {
 
     private func repositionForCurrentScreen() {
         guard let screen = NotchDisplaySelector.targetScreen() else {
-            hitWindow.orderOut(nil)
             window.orderOut(nil)
             return
         }
@@ -530,7 +358,6 @@ final class NotchIslandWindowController {
         ) {
             applyInteractionMode(presentation.mode)
         } else {
-            hitWindow.orderOut(nil)
             window.orderOut(nil)
         }
     }
@@ -550,16 +377,4 @@ final class NotchIslandWindowController {
         window.setFrame(targetFrame, display: true)
     }
 
-    private func updateHitWindowFrame(on screen: NSScreen) {
-        let size = presentation.visibleSize
-        let screenFrame = screen.frame
-        let targetFrame = NSRect(
-            x: screenFrame.midX - size.width / 2,
-            y: screenFrame.maxY - size.height,
-            width: size.width,
-            height: size.height
-        )
-        guard hitWindow.frame != targetFrame else { return }
-        hitWindow.setFrame(targetFrame, display: true)
-    }
 }

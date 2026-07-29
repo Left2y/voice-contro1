@@ -18,12 +18,10 @@ final class NotchIslandPresentation: ObservableObject {
         self.geometry = geometry
     }
 
-    /// A stable transparent canvas for every island state.
+    /// Maximum layout envelope used by geometry regression tests.
     ///
-    /// Resizing an NSWindow is paced by AppKit's window server while the
-    /// SwiftUI tree is paced by the display link. Keeping the window fixed
-    /// lets the silhouette and its contents share one display-synchronised
-    /// spring instead of visibly chasing one another.
+    /// The real NSPanel is always sized to `visibleSize`; this envelope is not
+    /// installed as a transparent input window.
     var windowSize: CGSize {
         let topFlareWidth = NotchIslandShape.topCurl * 2
         let maximumWidth = max(
