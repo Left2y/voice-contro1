@@ -148,6 +148,7 @@ final class NotchIslandPresentationTests: XCTestCase {
         host.frame = CGRect(x: 0, y: 0, width: 500, height: 700)
 
         XCTAssertTrue(host.isFlipped)
+        XCTAssertTrue(host.acceptsFirstMouse(for: nil))
         XCTAssertNotNil(host.hitTest(CGPoint(x: 250, y: 16)))
         XCTAssertNil(host.hitTest(CGPoint(x: 250, y: 684)))
         XCTAssertNil(host.hitTest(CGPoint(x: 91, y: 31)))
@@ -227,42 +228,40 @@ final class NotchIslandPresentationTests: XCTestCase {
     }
 }
 
-final class NotchIslandWindowInteractionPolicyTests: XCTestCase {
-    func testExpandedAndPeekTransitionsResizeImmediately() {
-        XCTAssertFalse(
-            NotchIslandWindowInteractionPolicy.keepsPreviousFrameWhileClosing(
-                previousMode: .compact,
-                mode: .peek
+final class NotchIslandPointerRoutingTests: XCTestCase {
+    func testSurfaceIsTopCenteredInsideTheStableWindow() {
+        XCTAssertEqual(
+            NotchIslandPointerRouting.surfaceRect(
+                containerSize: CGSize(width: 500, height: 700),
+                surfaceSize: CGSize(width: 220, height: 32)
+            ),
+            CGRect(x: 140, y: 668, width: 220, height: 32)
+        )
+    }
+
+    func testPointerInsideVisibleSurfaceEnablesTheRealWindow() {
+        XCTAssertTrue(
+            NotchIslandPointerRouting.contains(
+                CGPoint(x: 250, y: 684),
+                containerSize: CGSize(width: 500, height: 700),
+                surfaceSize: CGSize(width: 220, height: 32)
             )
         )
         XCTAssertFalse(
-            NotchIslandWindowInteractionPolicy.keepsPreviousFrameWhileClosing(
-                previousMode: .peek,
-                mode: .expanded
+            NotchIslandPointerRouting.contains(
+                CGPoint(x: 250, y: 600),
+                containerSize: CGSize(width: 500, height: 700),
+                surfaceSize: CGSize(width: 220, height: 32)
             )
         )
     }
 
-    func testClosingKeepsThePreviousFrameUntilTheSpringSettles() {
-        XCTAssertTrue(
-            NotchIslandWindowInteractionPolicy.keepsPreviousFrameWhileClosing(
-                previousMode: .expanded,
-                mode: .compact
-            )
-        )
-        XCTAssertTrue(
-            NotchIslandWindowInteractionPolicy.keepsPreviousFrameWhileClosing(
-                previousMode: .peek,
-                mode: .compact
-            )
-        )
-    }
-
-    func testStableCompactModeDoesNotDelayGeometryRefreshes() {
+    func testInvalidGeometryAlwaysRemainsClickThrough() {
         XCTAssertFalse(
-            NotchIslandWindowInteractionPolicy.keepsPreviousFrameWhileClosing(
-                previousMode: .compact,
-                mode: .compact
+            NotchIslandPointerRouting.contains(
+                CGPoint(x: 10, y: 10),
+                containerSize: .zero,
+                surfaceSize: CGSize(width: 220, height: 32)
             )
         )
     }
@@ -270,17 +269,17 @@ final class NotchIslandWindowInteractionPolicyTests: XCTestCase {
 
 @MainActor
 final class NotchIslandWindowTests: XCTestCase {
-    func testRealContentPanelReceivesFirstMouseWithoutAnOverlayWindow() {
+    func testSingleRealContentWindowCanBecomeKeyWithoutBecomingMain() {
         let window = NotchIslandWindow(
-            contentRect: CGRect(x: 0, y: 0, width: 320, height: 32),
-            styleMask: [.borderless, .fullSizeContentView, .nonactivatingPanel],
+            contentRect: CGRect(x: 0, y: 0, width: 500, height: 700),
+            styleMask: [.borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
 
         XCTAssertTrue(window.canBecomeKey)
         XCTAssertFalse(window.canBecomeMain)
-        XCTAssertTrue(window.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(window.styleMask.contains(.nonactivatingPanel))
     }
 }
 

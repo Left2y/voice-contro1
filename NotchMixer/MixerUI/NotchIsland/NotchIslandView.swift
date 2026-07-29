@@ -82,11 +82,9 @@ struct NotchIslandView: View {
     var body: some View {
         islandSurface
             .frame(
-                width: presentation.visibleSize.width,
-                height: presentation.visibleSize.height
+                width: presentation.windowSize.width,
+                height: presentation.windowSize.height
             )
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .onHover(perform: presentation.hoverChanged)
             .onAppear {
                 renderedContentMode = presentation.mode
                 presentation.updateChannelCount(mixer.visibleChannels.count)

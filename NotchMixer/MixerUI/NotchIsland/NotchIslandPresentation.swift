@@ -18,10 +18,9 @@ final class NotchIslandPresentation: ObservableObject {
         self.geometry = geometry
     }
 
-    /// Maximum layout envelope used by geometry regression tests.
-    ///
-    /// The real NSPanel is always sized to `visibleSize`; this envelope is not
-    /// installed as a transparent input window.
+    /// Stable canvas shared by every state, following Agent Island's window
+    /// architecture. The controller makes this window click-through outside
+    /// `visibleSize`, while the hosting view performs the precise shape test.
     var windowSize: CGSize {
         let topFlareWidth = NotchIslandShape.topCurl * 2
         let maximumWidth = max(
