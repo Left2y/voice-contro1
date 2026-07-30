@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 enum AppAccentPalette {
@@ -70,21 +69,14 @@ struct NotchIslandView: View {
     @ObservedObject var mixer: AppModel
     @ObservedObject var presentation: NotchIslandPresentation
 
-    @State private var diagnosticsCopied = false
-    @State private var diagnosticsResetTask: Task<Void, Never>?
     @State private var renderedContentMode: NotchIslandPresentation.Mode = .compact
-    @State private var contentTransitionTask: Task<Void, Never>?
-    @State private var settledRefreshTask: Task<Void, Never>?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let accent = Color(red: 0.35, green: 0.86, blue: 0.72)
 
     var body: some View {
         islandSurface
-            .frame(
-                width: presentation.windowSize.width,
-                height: presentation.windowSize.height
-            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .onHover(perform: presentation.hoverChanged)
             .onAppear {
                 renderedContentMode = presentation.mode
                 presentation.updateChannelCount(mixer.visibleChannels.count)
@@ -97,54 +89,20 @@ struct NotchIslandView: View {
             .onChange(of: presentation.mode) { _, mode in
                 stageContent(for: mode)
             }
-            .onDisappear {
-                diagnosticsResetTask?.cancel()
-                diagnosticsResetTask = nil
-                contentTransitionTask?.cancel()
-                contentTransitionTask = nil
-                settledRefreshTask?.cancel()
-                settledRefreshTask = nil
-            }
     }
 
     private var islandSurface: some View {
         ZStack(alignment: .top) {
-            NotchIslandChromeView(
-                surfaceSize: presentation.visibleSize,
-                motion: chromeMotion
-            )
-            .allowsHitTesting(false)
-
             stagedContent
-                .frame(
-                    width: presentation.size(for: renderedContentMode).width,
-                    height: presentation.size(for: renderedContentMode).height,
-                    alignment: .top
-                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .transition(
-                    .opacity
-                        .combined(with: .offset(y: -6))
-                        .combined(with: .scale(scale: 0.985, anchor: .top))
-                )
         }
-        .contentShape(
-            NotchIslandMorphShape(surfaceSize: presentation.visibleSize)
-        )
+        // The hosting window is already a safe opaque rectangle wholly inside
+        // the visual silhouette. Keep its complete body interactive; applying
+        // a second notch shape here would unnecessarily cut input away from
+        // native controls near the footer and rounded edges.
+        .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Notch Mixer 刘海混音面板")
-    }
-
-    private var chromeMotion: NotchIslandChromeMotion {
-        if reduceMotion {
-            return .none
-        }
-        switch presentation.mode {
-        case .compact:
-            return .close
-        case .peek, .expanded:
-            return .open
-        }
+        .accessibilityLabel("Voice Contro1 刘海混音面板")
     }
 
     @ViewBuilder
@@ -153,57 +111,30 @@ struct NotchIslandView: View {
             expandedContent
         } else {
             Button(action: presentation.expand) {
-                if renderedContentMode == .compact {
-                    compactContent
-                } else {
-                    peekContent
+                Group {
+                    if renderedContentMode == .compact {
+                        compactContent
+                    } else {
+                        peekContent
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
             .buttonStyle(.plain)
             .accessibilityLabel(
-                "展开 Notch Mixer，当前有 \(mixer.runningOutputCount) 个应用发声"
+                "展开 Voice Contro1，当前有 \(mixer.runningOutputCount) 个应用发声"
             )
         }
     }
 
     private func stageContent(for mode: NotchIslandPresentation.Mode) {
-        contentTransitionTask?.cancel()
-        contentTransitionTask = nil
-        settledRefreshTask?.cancel()
-        settledRefreshTask = nil
-
-        let delay: Duration
-        switch mode {
-        case .compact:
-            delay = .zero
-        case .peek:
-            delay = .milliseconds(180)
-        case .expanded:
-            delay = .milliseconds(300)
-        }
-
-        contentTransitionTask = Task { @MainActor in
-            if delay != .zero {
-                try? await Task.sleep(for: delay)
-            }
-            guard !Task.isCancelled, presentation.mode == mode else { return }
-            let animation = mode == .compact
-                ? NotchIslandAnimation.contentHide
-                : NotchIslandAnimation.contentReveal
-            withAnimation(reduceMotion ? nil : animation) {
-                renderedContentMode = mode
-            }
-            contentTransitionTask = nil
-        }
-
-        guard mode == .expanded else { return }
-        settledRefreshTask = Task { @MainActor in
-            // Core Audio discovery is synchronous and can take a full 120 Hz
-            // frame. Refresh only after the morph and content reveal settle.
-            try? await Task.sleep(for: .milliseconds(900))
-            guard !Task.isCancelled, presentation.mode == .expanded else { return }
-            mixer.refresh()
-            settledRefreshTask = nil
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            renderedContentMode = mode
         }
     }
 
@@ -212,10 +143,13 @@ struct NotchIslandView: View {
             leading: AnyView(
                 AudioReactiveWaveform(
                     mixer: mixer,
-                    accent: accent
+                    accent: accent,
+                    size: CGSize(width: 36, height: 22)
                 )
             ),
-            trailing: AnyView(compactStatus)
+            trailing: AnyView(compactStatus),
+            horizontalPadding: 0,
+            outward: true
         )
     }
 
@@ -227,6 +161,11 @@ struct NotchIslandView: View {
             Text("\(mixer.runningOutputCount) 路")
                 .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.82))
+                // The compact side slot is narrower than this label. Wrapping
+                // pushes "路" onto a second line that the notch bottom clips;
+                // keep one line at ideal width and pin it to the outer edge.
+                .lineLimit(1)
+                .fixedSize()
         }
     }
 
@@ -240,7 +179,7 @@ struct NotchIslandView: View {
                             accent: accent,
                             size: CGSize(width: 19, height: 16)
                         )
-                        Text("MIXER")
+                        Text("VOICE")
                             .font(.system(size: 9, weight: .bold, design: .rounded))
                             .tracking(0.8)
                     }
@@ -285,7 +224,7 @@ struct NotchIslandView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "waveform.circle.fill")
                             .font(.system(size: 15, weight: .semibold))
-                        Text("MIXER")
+                        Text("VOICE")
                             .font(.system(size: 9, weight: .bold, design: .rounded))
                             .tracking(0.9)
                     }
@@ -301,8 +240,10 @@ struct NotchIslandView: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(.white.opacity(0.7))
                     .help("收起")
-                    .accessibilityLabel("收起 Notch Mixer")
-                )
+                    .accessibilityLabel("收起 Voice Contro1")
+                ),
+                horizontalPadding: 2,
+                outward: true
             )
 
             HStack(spacing: 12) {
@@ -326,21 +267,21 @@ struct NotchIslandView: View {
                 .help("刷新音频应用")
                 .accessibilityLabel("刷新音频应用")
             }
-            .padding(.horizontal, 22)
+            .padding(.horizontal, 2)
             .padding(.top, 16)
             .padding(.bottom, 12)
 
             Rectangle()
                 .fill(Color.white.opacity(0.08))
                 .frame(height: 1)
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 2)
 
             channelList
 
             Rectangle()
                 .fill(Color.white.opacity(0.08))
                 .frame(height: 1)
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 2)
 
             footer
         }
@@ -374,7 +315,7 @@ struct NotchIslandView: View {
                             Rectangle()
                                 .fill(Color.white.opacity(0.06))
                                 .frame(height: 1)
-                                .padding(.leading, 58)
+                                .padding(.leading, 38)
                         }
                     }
                 }
@@ -405,74 +346,34 @@ struct NotchIslandView: View {
 
     private var footer: some View {
         HStack(spacing: 14) {
-            Menu {
-                ForEach(mixer.availableOutputDevices) { device in
-                    Button {
-                        mixer.selectOutputDevice(device.uid)
-                    } label: {
-                        if device.uid == mixer.outputDeviceUID {
-                            Label(device.name, systemImage: "checkmark")
-                        } else {
-                            Text(device.name)
-                        }
-                    }
-                }
-            } label: {
-                Label(mixer.outputDeviceName, systemImage: "hifispeaker")
-                    .lineLimit(1)
-            }
-            .menuStyle(.borderlessButton)
+            OutputDeviceMenu(
+                devices: mixer.availableOutputDevices,
+                currentUID: mixer.outputDeviceUID,
+                currentName: mixer.outputDeviceName,
+                currentKind: mixer.outputDeviceKind,
+                onSelect: mixer.selectOutputDevice
+            )
+            .equatable()
             .fixedSize()
-            .help("选择系统输出设备")
 
-            Menu {
-                Button("保存当前场景", action: mixer.saveCurrentScene)
-                if !mixer.scenes.isEmpty {
-                    Divider()
-                    ForEach(mixer.scenes) { scene in
-                        Menu(scene.name) {
-                            Button("应用") {
-                                mixer.applyScene(scene)
-                            }
-                            Button("删除", role: .destructive) {
-                                mixer.deleteScene(scene)
-                            }
+            if !mixer.ignoredChannels.isEmpty {
+                Menu {
+                    ForEach(mixer.ignoredChannels) { channel in
+                        Button("重新显示 \(channel.displayName)") {
+                            mixer.unignore(channel)
                         }
                     }
+                } label: {
+                    Label("已忽略", systemImage: "eye.slash")
                 }
-                if !mixer.ignoredChannels.isEmpty {
-                    Divider()
-                    Menu("忽略的应用") {
-                        ForEach(mixer.ignoredChannels) { channel in
-                            Button("重新显示 \(channel.displayName)") {
-                                mixer.unignore(channel)
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Label("场景", systemImage: "square.stack.3d.up")
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("恢复被忽略的应用")
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+
             Text("⇧⌘M")
                 .foregroundStyle(.white.opacity(0.34))
             Spacer()
-            Button {
-                copyDiagnostics()
-            } label: {
-                Label(
-                    diagnosticsCopied ? "已复制" : "复制诊断",
-                    systemImage: diagnosticsCopied ? "checkmark" : "doc.on.doc"
-                )
-                .labelStyle(.titleAndIcon)
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .background(Color.white.opacity(diagnosticsCopied ? 0.1 : 0.06), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(diagnosticsCopied ? accent : Color.white.opacity(0.64))
-            .accessibilityLabel(diagnosticsCopied ? "诊断已复制" : "复制诊断")
             if mixer.hasControlledChannels {
                 Button(action: mixer.restoreAllNative) {
                     Text("全部原声")
@@ -486,21 +387,29 @@ struct NotchIslandView: View {
         }
         .font(.system(size: 9, weight: .semibold, design: .rounded))
         .foregroundStyle(.white.opacity(0.58))
-        .padding(.horizontal, 22)
+        .padding(.horizontal, 2)
         .frame(height: 48)
     }
 
-    private func topBand(leading: AnyView, trailing: AnyView) -> some View {
+    private func topBand(
+        leading: AnyView,
+        trailing: AnyView,
+        horizontalPadding: CGFloat = 8,
+        outward: Bool = false
+    ) -> some View {
         HStack(spacing: 0) {
             leading
-                .frame(maxWidth: .infinity)
+                .frame(
+                    maxWidth: .infinity,
+                    alignment: outward ? .leading : .center
+                )
 
             if presentation.geometry.hasPhysicalNotch {
                 Color.clear
                     .frame(width: presentation.geometry.notchWidth)
                     .accessibilityHidden(true)
             } else {
-                Text("NOTCH MIXER")
+                Text("VOICE CONTRO1")
                     .font(.system(size: 9, weight: .bold, design: .rounded))
                     .tracking(0.8)
                     .foregroundStyle(.white.opacity(0.74))
@@ -508,9 +417,12 @@ struct NotchIslandView: View {
             }
 
             trailing
-                .frame(maxWidth: .infinity)
+                .frame(
+                    maxWidth: .infinity,
+                    alignment: outward ? .trailing : .center
+                )
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, horizontalPadding)
         .frame(height: max(presentation.geometry.notchHeight, 28))
     }
 
@@ -532,29 +444,6 @@ struct NotchIslandView: View {
         return "\(mixer.outputDeviceName) · 原声模式"
     }
 
-    private func copyDiagnostics() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(mixer.diagnosticsReport(), forType: .string)
-        diagnosticsCopied = true
-        diagnosticsResetTask?.cancel()
-        diagnosticsResetTask = Task {
-            try? await Task.sleep(for: .milliseconds(1_500))
-            guard !Task.isCancelled else { return }
-            diagnosticsCopied = false
-            diagnosticsResetTask = nil
-        }
-    }
-}
-
-private enum NotchIslandAnimation {
-    static let contentReveal = Animation.timingCurve(
-        0.23,
-        1,
-        0.32,
-        1,
-        duration: 0.22
-    )
-    static let contentHide = Animation.easeOut(duration: 0.08)
 }
 
 /// One compact mixer row: app identity on top, segmented volume bar below.
@@ -639,11 +528,18 @@ private struct ChannelRowView: View {
                         get: { mixer.control(for: channel).volume },
                         set: { mixer.setVolume($0, for: channel) }
                     ),
-                    waveformSamples: levelMonitor.state.history.samples,
-                    scrollProgress: levelMonitor.state.scrollProgress,
+                    levelMonitor: levelMonitor,
                     isMuted: control.isMuted,
                     accent: accent,
                     accessibilityLabel: "\(channel.displayName) 音量",
+                    onEditingChanged: { isEditing in
+                        if isEditing {
+                            mixer.beginVolumeInteraction(for: channel)
+                            levelMonitor.stop()
+                        } else {
+                            levelMonitor.start()
+                        }
+                    },
                     onEditingEnded: {
                         mixer.volumeInteractionEnded(for: channel)
                     }
@@ -668,7 +564,7 @@ private struct ChannelRowView: View {
                 .font(.system(size: 9, weight: .semibold, design: .rounded))
             }
         }
-        .padding(.horizontal, 22)
+        .padding(.horizontal, 2)
         .padding(.vertical, 7)
         .onAppear {
             levelMonitor.start()

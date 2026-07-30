@@ -2,6 +2,8 @@
 
 审阅日期：2026-07-29
 
+> 本文记录 0.3.3 当时的实现判断。真实多路 Slider 验证证明固定透明输入窗口不适合 Mixer，0.3.4 曾恢复精确动态单窗；0.4 最终把“永久忽略输入的装饰窗”和“不透明原生控件内容窗”彻底分离，见 [v0.4 双形态窗口与交互审阅](09-v0.4-dual-surface-review.md)。
+
 参考仓库：[tristan666666/agent-island](https://github.com/tristan666666/agent-island)
 参考提交：`e598b57076e2bfc5af2dd6ed590cfdf2620ef1e9`
 

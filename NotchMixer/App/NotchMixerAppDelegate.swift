@@ -7,6 +7,7 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
 
     let model: AppModel
     private var islandController: NotchIslandWindowController?
+    private var menuBarController: MenuBarPanelController?
     private var revealRequestObserver: NSObjectProtocol?
     private var globalHotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
@@ -43,6 +44,15 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.setActivationPolicy(.accessory)
         islandController = NotchIslandWindowController(mixer: model)
+        menuBarController = MenuBarPanelController(model: model)
+        if let islandController, let menuBarController {
+            islandController.onWillExpand = { [weak menuBarController] in
+                menuBarController?.hide()
+            }
+            menuBarController.onWillShow = { [weak islandController] in
+                islandController?.collapse()
+            }
+        }
         observeRevealRequests()
         registerGlobalHotKey()
         islandController?.show()
@@ -53,6 +63,8 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
             DistributedNotificationCenter.default().removeObserver(revealRequestObserver)
             self.revealRequestObserver = nil
         }
+        menuBarController?.invalidate()
+        menuBarController = nil
         islandController?.invalidate()
         islandController = nil
         unregisterGlobalHotKey()
@@ -86,7 +98,10 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func revealMixer() {
-        islandController?.revealForLaunch()
+        menuBarController?.hide()
+        if islandController?.revealForLaunch() != true {
+            menuBarController?.show()
+        }
     }
 
     /// Carbon hot keys provide a global shortcut without asking for

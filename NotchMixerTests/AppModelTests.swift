@@ -1,3 +1,4 @@
+import CoreAudio
 import XCTest
 @testable import NotchMixer
 
@@ -16,7 +17,7 @@ final class AppModelTests: XCTestCase {
 
         let report = model.diagnosticsReport()
 
-        XCTAssertTrue(report.contains("Notch Mixer diagnostics"))
+        XCTAssertTrue(report.contains("Voice Contro1 diagnostics"))
         XCTAssertTrue(report.contains("com.example.meeting"))
         XCTAssertTrue(report.contains("health=native"))
     }
@@ -127,6 +128,129 @@ final class AppModelTests: XCTestCase {
         )
     }
 
+    func testMultipleRunningChannelsKeepStableNameOrderInsteadOfRecentControlOrder() {
+        let now = Date()
+        let discovery = StaticAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 122,
+                processID: 1_022,
+                bundleID: "com.example.dia",
+                displayName: "Dia",
+                isRunningOutput: true
+            ),
+            AudioProcessSnapshot(
+                objectID: 123,
+                processID: 1_023,
+                bundleID: "com.example.qqmusic",
+                displayName: "QQ 音乐",
+                isRunningOutput: true
+            )
+        ])
+        let settings = StaticMixerSettingsStore(settings: [
+            "com.example.dia": StoredMixerSetting(
+                volume: 0.7,
+                isMuted: false,
+                isEnabled: true,
+                lastUsedAt: now.addingTimeInterval(-30)
+            ),
+            "com.example.qqmusic": StoredMixerSetting(
+                volume: 0.8,
+                isMuted: false,
+                isEnabled: true,
+                lastUsedAt: now.addingTimeInterval(-10)
+            )
+        ])
+        let model = AppModel(
+            discovery: discovery,
+            settingsStore: settings,
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+
+        XCTAssertEqual(model.visibleChannels.map(\.displayName), ["Dia", "QQ 音乐"])
+    }
+
+    func testOutputDeviceMenuIgnoresUnrelatedActionRefreshesButTracksDeviceState() {
+        let builtIn = HALAudioOutputDevice.Snapshot(
+            objectID: 101,
+            uid: "built-in",
+            name: "MacBook Pro扬声器",
+            isDefault: true,
+            kind: .laptop
+        )
+        let first = OutputDeviceMenu(
+            devices: [builtIn],
+            currentUID: builtIn.uid,
+            currentName: builtIn.name,
+            currentKind: builtIn.kind,
+            onSelect: { _ in }
+        )
+        let unrelatedRefresh = OutputDeviceMenu(
+            devices: [builtIn],
+            currentUID: builtIn.uid,
+            currentName: builtIn.name,
+            currentKind: builtIn.kind,
+            onSelect: { _ in XCTFail("Equality must not invoke menu actions") }
+        )
+        let changedSelection = OutputDeviceMenu(
+            devices: [builtIn],
+            currentUID: "display",
+            currentName: "U27U",
+            currentKind: .display,
+            onSelect: { _ in }
+        )
+
+        XCTAssertEqual(first, unrelatedRefresh)
+        XCTAssertNotEqual(first, changedSelection)
+    }
+
+    func testManualOutputSelectionRefreshesImmediatelyAndPreservesRouteOnFailure() {
+        let builtIn = HALAudioOutputDevice.Snapshot(
+            objectID: 101,
+            uid: "built-in",
+            name: "MacBook Pro扬声器",
+            isDefault: true,
+            kind: .laptop
+        )
+        let display = HALAudioOutputDevice.Snapshot(
+            objectID: 202,
+            uid: "display",
+            name: "U27U",
+            isDefault: false,
+            kind: .display
+        )
+        let outputDevices = RecordingAudioOutputDeviceManager(
+            devices: [builtIn, display],
+            currentUID: builtIn.uid
+        )
+        let model = AppModel(
+            discovery: StaticAudioProcessDiscovery(processes: []),
+            outputDevices: outputDevices,
+            settingsStore: StaticMixerSettingsStore(settings: [:]),
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+
+        model.selectOutputDevice(display.uid)
+
+        XCTAssertEqual(outputDevices.selectedUIDs, [display.uid])
+        XCTAssertEqual(model.outputDeviceUID, display.uid)
+        XCTAssertEqual(model.outputDeviceName, display.name)
+        XCTAssertEqual(model.outputDeviceKind, .display)
+        XCTAssertTrue(
+            model.availableOutputDevices.first(where: { $0.uid == display.uid })?.isDefault
+                == true
+        )
+        XCTAssertNil(model.errorMessage)
+
+        outputDevices.selectStatus = OSStatus(-1)
+        model.selectOutputDevice(builtIn.uid)
+
+        XCTAssertEqual(outputDevices.selectedUIDs, [display.uid, builtIn.uid])
+        XCTAssertEqual(model.outputDeviceUID, display.uid)
+        XCTAssertTrue(model.errorMessage?.contains("OSStatus -1") == true)
+    }
+
     func testSceneLifecycleUsesFirstFreeNameAndNormalizesVolume() throws {
         let channelID = "com.example.music"
         let discovery = StaticAudioProcessDiscovery(processes: [
@@ -210,6 +334,124 @@ final class AppModelTests: XCTestCase {
     }
 }
 
+final class MixerInteractionRefreshGateTests: XCTestCase {
+    func testRefreshRunsImmediatelyWithoutAnActiveSlider() {
+        var gate = MixerInteractionRefreshGate()
+
+        XCTAssertTrue(gate.shouldRunProcessRefreshNow())
+        XCTAssertTrue(gate.shouldRunTopologyRefreshNow())
+        XCTAssertEqual(gate.end(channelID: "missing"), .none)
+    }
+
+    func testProcessRefreshWaitsUntilTheFinalSliderEnds() {
+        var gate = MixerInteractionRefreshGate()
+        gate.begin(channelID: "music")
+        gate.begin(channelID: "browser")
+
+        XCTAssertFalse(gate.shouldRunProcessRefreshNow())
+        XCTAssertEqual(gate.end(channelID: "music"), .none)
+        XCTAssertTrue(gate.hasActiveInteractions)
+        XCTAssertEqual(gate.end(channelID: "browser"), .process)
+        XCTAssertFalse(gate.hasActiveInteractions)
+        XCTAssertFalse(gate.hasDeferredProcessRefresh)
+    }
+
+    func testDeferredTopologyRefreshSupersedesProcessRefresh() {
+        var gate = MixerInteractionRefreshGate()
+        gate.begin(channelID: "music")
+
+        XCTAssertFalse(gate.shouldRunProcessRefreshNow())
+        XCTAssertFalse(gate.shouldRunTopologyRefreshNow())
+        XCTAssertEqual(gate.end(channelID: "music"), .topology)
+        XCTAssertFalse(gate.hasDeferredProcessRefresh)
+        XCTAssertFalse(gate.hasDeferredTopologyRefresh)
+    }
+}
+
+final class HALAudioOutputDeviceTests: XCTestCase {
+    func testClassifiesMacBookBuiltInSpeakerAsLaptop() {
+        XCTAssertEqual(
+            HALAudioOutputDevice.kind(
+                name: "MacBook Pro扬声器",
+                transportType: kAudioDeviceTransportTypeBuiltIn,
+                terminalType: kAudioStreamTerminalTypeSpeaker
+            ),
+            .laptop
+        )
+    }
+
+    func testClassifiesDisplayByTransportBeforeSpeakerName() {
+        XCTAssertEqual(
+            HALAudioOutputDevice.kind(
+                name: "Studio Display 扬声器",
+                transportType: kAudioDeviceTransportTypeDisplayPort,
+                terminalType: kAudioStreamTerminalTypeSpeaker
+            ),
+            .display
+        )
+    }
+
+    func testClassifiesHeadphonesByTerminalOrBluetoothIdentity() {
+        XCTAssertEqual(
+            HALAudioOutputDevice.kind(
+                name: "USB Audio",
+                transportType: kAudioDeviceTransportTypeUSB,
+                terminalType: kAudioStreamTerminalTypeHeadphones
+            ),
+            .headphones
+        )
+        XCTAssertEqual(
+            HALAudioOutputDevice.kind(
+                name: "AirPods Pro",
+                transportType: kAudioDeviceTransportTypeBluetooth
+            ),
+            .headphones
+        )
+    }
+
+    func testClassifiesExternalAndAirPlaySpeakers() {
+        XCTAssertEqual(
+            HALAudioOutputDevice.kind(
+                name: "USB Speakers",
+                transportType: kAudioDeviceTransportTypeUSB,
+                terminalType: kAudioStreamTerminalTypeSpeaker
+            ),
+            .speaker
+        )
+        XCTAssertEqual(
+            HALAudioOutputDevice.kind(
+                name: "客厅 HomePod",
+                transportType: kAudioDeviceTransportTypeAirPlay
+            ),
+            .speaker
+        )
+    }
+
+    func testClassifiesVirtualAndGenericAirPlayDevices() {
+        XCTAssertEqual(
+            HALAudioOutputDevice.kind(
+                name: "BlackHole 2ch",
+                transportType: kAudioDeviceTransportTypeVirtual
+            ),
+            .virtual
+        )
+        XCTAssertEqual(
+            HALAudioOutputDevice.kind(
+                name: "客厅接收器",
+                transportType: kAudioDeviceTransportTypeAirPlay
+            ),
+            .airPlay
+        )
+    }
+
+    func testDeviceKindsUseExpectedSystemSymbols() {
+        XCTAssertEqual(HALAudioOutputDevice.Kind.laptop.systemImageName, "laptopcomputer")
+        XCTAssertEqual(HALAudioOutputDevice.Kind.display.systemImageName, "display")
+        XCTAssertEqual(HALAudioOutputDevice.Kind.headphones.systemImageName, "headphones")
+        XCTAssertEqual(HALAudioOutputDevice.Kind.speaker.systemImageName, "hifispeaker.2")
+    }
+}
+
 private struct StaticAudioProcessDiscovery: AudioProcessDiscovering {
     let processes: [AudioProcessSnapshot]
 
@@ -242,5 +484,46 @@ private final class RecordingMixerSceneStore: MixerSceneStoring {
 
     func save(_ scenes: [MixerScene]) {
         savedScenes = scenes
+    }
+}
+
+private final class RecordingAudioOutputDeviceManager: AudioOutputDeviceManaging {
+    private var devices: [HALAudioOutputDevice.Snapshot]
+    private var currentUID: String?
+    var selectStatus: OSStatus = noErr
+    private(set) var selectedUIDs: [String] = []
+
+    init(
+        devices: [HALAudioOutputDevice.Snapshot],
+        currentUID: String?
+    ) {
+        self.devices = devices
+        self.currentUID = currentUID
+    }
+
+    func current() -> HALAudioOutputDevice.Snapshot? {
+        available().first(where: \.isDefault)
+    }
+
+    func available() -> [HALAudioOutputDevice.Snapshot] {
+        devices.map { device in
+            HALAudioOutputDevice.Snapshot(
+                objectID: device.objectID,
+                uid: device.uid,
+                name: device.name,
+                isDefault: device.uid == currentUID,
+                kind: device.kind
+            )
+        }
+    }
+
+    func select(uid: String) -> OSStatus {
+        selectedUIDs.append(uid)
+        guard selectStatus == noErr else { return selectStatus }
+        guard devices.contains(where: { $0.uid == uid }) else {
+            return kAudioHardwareBadObjectError
+        }
+        currentUID = uid
+        return noErr
     }
 }

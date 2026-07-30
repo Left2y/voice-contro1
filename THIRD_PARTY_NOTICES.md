@@ -2,7 +2,7 @@
 
 ## Agent Island
 
-Notch Mixer 的顶部刘海浮窗架构参考了 Agent Island：
+Voice Contro1 的顶部刘海浮窗架构参考了 Agent Island：
 
 - Source: https://github.com/tristan666666/agent-island
 - License: MIT

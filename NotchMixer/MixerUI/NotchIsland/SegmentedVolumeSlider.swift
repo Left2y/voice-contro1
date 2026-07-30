@@ -1,23 +1,32 @@
-import AppKit
 import SwiftUI
 
-/// A native volume slider that draws a matrix of small gradient squares.
+/// A volume slider whose native SwiftUI control owns all pointer interaction.
 ///
-/// Every square left of the thumb stays present, while this channel's own
-/// recent Peak + RMS history changes each square's opacity. New samples enter
-/// from the left and create a full-height, scrolling luminance texture.
-///
-/// The root view is the `NSSlider` itself. There is no SwiftUI or AppKit
-/// overlay above its tracking cell, so every mouse-down and drag goes through
-/// the system's continuous slider implementation.
-struct SegmentedVolumeSlider: NSViewRepresentable {
+/// The system `Slider` remains the only interactive view, preserving the
+/// direct click, trackpad drag, keyboard, and accessibility behavior that was
+/// reliable in v0.1. The square waveform is drawn by a pure SwiftUI `Canvas`
+/// above it and is explicitly excluded from hit testing. No AppKit wrapper is
+/// allowed in this subtree because even an inert `NSViewRepresentable` can
+/// leave a hosting hit region that blocks later rows and the device menu.
+struct SegmentedVolumeSlider: View {
     @Binding var value: Float
-    let waveformSamples: [CGFloat]
-    let scrollProgress: CGFloat
     let isMuted: Bool
     let accent: Color
     let accessibilityLabel: String
+    let onEditingChanged: (Bool) -> Void
     let onEditingEnded: () -> Void
+
+    private let liveLevelMonitor: ChannelLevelMonitor?
+    private let staticWaveformSamples: [CGFloat]
+    private let staticScrollProgress: CGFloat
+
+    /// Keeps the native slider's tracking value local while a pointer sequence
+    /// is active. Core Audio and meter updates publish back through `AppModel`
+    /// during a drag; reading those refreshes directly from the external
+    /// binding can reconfigure the AppKit slider between mouse-down and
+    /// mouse-up. The local override follows the same pattern as other reliable
+    /// macOS mixer controls and is cleared only after native tracking ends.
+    @State private var dragOverrideValue: Double?
 
     init(
         value: Binding<Float>,
@@ -26,294 +35,289 @@ struct SegmentedVolumeSlider: NSViewRepresentable {
         isMuted: Bool,
         accent: Color,
         accessibilityLabel: String,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in },
         onEditingEnded: @escaping () -> Void = {}
     ) {
         _value = value
-        self.waveformSamples = waveformSamples
-        self.scrollProgress = scrollProgress
+        liveLevelMonitor = nil
+        staticWaveformSamples = waveformSamples
+        staticScrollProgress = scrollProgress
         self.isMuted = isMuted
         self.accent = accent
         self.accessibilityLabel = accessibilityLabel
+        self.onEditingChanged = onEditingChanged
         self.onEditingEnded = onEditingEnded
     }
 
-    func makeNSView(context: Context) -> SegmentedVolumeSliderNSView {
-        let slider = SegmentedVolumeSliderNSView()
-        slider.onValueChange = { newValue in
-            value = newValue
-        }
-        slider.onEditingEnded = onEditingEnded
-        updateNSView(slider, context: context)
-        return slider
+    /// Production initializer for a live per-channel waveform.
+    ///
+    /// The monitor is deliberately observed by the visual child only. Its
+    /// shared 30 Hz publications therefore redraw the Canvas without
+    /// invalidating the sibling native Slider while AppKit owns a trackpad
+    /// mouse sequence.
+    init(
+        value: Binding<Float>,
+        levelMonitor: ChannelLevelMonitor,
+        isMuted: Bool,
+        accent: Color,
+        accessibilityLabel: String,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in },
+        onEditingEnded: @escaping () -> Void = {}
+    ) {
+        _value = value
+        liveLevelMonitor = levelMonitor
+        staticWaveformSamples = []
+        staticScrollProgress = 1
+        self.isMuted = isMuted
+        self.accent = accent
+        self.accessibilityLabel = accessibilityLabel
+        self.onEditingChanged = onEditingChanged
+        self.onEditingEnded = onEditingEnded
     }
 
-    func updateNSView(_ slider: SegmentedVolumeSliderNSView, context: Context) {
-        slider.accent = NSColor(accent).usingColorSpace(.deviceRGB) ?? .systemGreen
-        slider.waveformSamples = waveformSamples
-        slider.scrollProgress = scrollProgress
-        slider.isMuted = isMuted
-        if !slider.isTrackingMouse {
-            slider.doubleValue = Double(min(max(value, 0), 1))
+    var body: some View {
+        ZStack {
+            waveformTrack
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
+            // Keep the native Slider as the only input view. A non-zero
+            // opacity preserves its AppKit hit-testing/tracking identity while
+            // making the stock track and thumb visually negligible.
+            Slider(
+                value: sliderBinding,
+                in: 0...1,
+                onEditingChanged: editingChanged
+            )
+            .tint(.clear)
+            .opacity(
+                SegmentedVolumeTrackDrawing.nativeControlOpacity
+            )
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityValue("\(Int(displayedValue * 100))%")
+
+            // Keep one inert visual thumb above the nearly transparent native
+            // control. On macOS 26 it uses Apple's real Liquid Glass material;
+            // older systems receive a matching material fallback. The native
+            // Slider still owns the complete pointer sequence.
+            SegmentedVolumeThumb(
+                value: Float(displayedValue)
+            )
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
-        slider.setAccessibilityLabel(accessibilityLabel)
-        slider.setAccessibilityValueDescription("\(Int(value * 100))%")
+        .frame(minHeight: SegmentedVolumeTrackDrawing.controlHeight)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var waveformTrack: some View {
+        if let liveLevelMonitor {
+            LiveSegmentedVolumeTrack(
+                levelMonitor: liveLevelMonitor,
+                value: Float(displayedValue),
+                isMuted: isMuted,
+                accent: accent
+            )
+        } else {
+            SegmentedVolumeTrack(
+                value: Float(displayedValue),
+                waveformSamples: staticWaveformSamples,
+                scrollProgress: staticScrollProgress,
+                isMuted: isMuted,
+                accent: accent
+            )
+        }
+    }
+
+    private var displayedValue: Double {
+        dragOverrideValue ?? Double(min(max(value, 0), 1))
+    }
+
+    private var sliderBinding: Binding<Double> {
+        Binding(
+            get: { displayedValue },
+            set: { newValue in
+                let clampedValue = min(max(newValue, 0), 1)
+                dragOverrideValue = clampedValue
+                value = Float(clampedValue)
+            }
+        )
+    }
+
+    private func editingChanged(_ isEditing: Bool) {
+        if isEditing {
+            if dragOverrideValue == nil {
+                dragOverrideValue = Double(min(max(value, 0), 1))
+            }
+            onEditingChanged(true)
+            return
+        }
+
+        dragOverrideValue = nil
+        onEditingChanged(false)
+        onEditingEnded()
     }
 }
 
-@MainActor
-final class SegmentedVolumeSliderNSView: NSSlider {
-    var waveformSamples: [CGFloat] = [] {
-        didSet {
-            if oldValue != waveformSamples {
-                needsDisplay = true
-            }
-        }
-    }
-    var scrollProgress: CGFloat = 1 {
-        didSet {
-            if abs(oldValue - scrollProgress) > 0.0001 {
-                needsDisplay = true
-            }
-        }
-    }
-    var isMuted = false {
-        didSet {
-            if oldValue != isMuted {
-                needsDisplay = true
-            }
-        }
-    }
-    var accent: NSColor = .systemGreen {
-        didSet {
-            if !oldValue.isEqual(accent) {
-                needsDisplay = true
-            }
-        }
-    }
-    var onValueChange: ((Float) -> Void)?
-    var onEditingEnded: (() -> Void)?
-    private(set) var isTrackingMouse = false
+/// The only view subscribed to high-frequency meter publications.
+///
+/// Keeping this subscription below `SegmentedVolumeSlider` is an input
+/// invariant: waveform animation may redraw the Canvas, but must never cause
+/// SwiftUI to update or replace the native Slider sibling during tracking.
+private struct LiveSegmentedVolumeTrack: View {
+    @ObservedObject var levelMonitor: ChannelLevelMonitor
+    let value: Float
+    let isMuted: Bool
+    let accent: Color
 
-    private let trackHeight: CGFloat = 20
-    private let squareSize: CGFloat = 2.6
-    private let rowGap: CGFloat = 1.2
-    private let columnGap: CGFloat = 1.4
-    private let rowCount = 5
-    private let thumbDiameter: CGFloat = 22
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        configure()
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        configure()
-    }
-
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: NSView.noIntrinsicMetric, height: 30)
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
-        isTrackingMouse = true
-        defer {
-            isTrackingMouse = false
-            onEditingEnded?()
-        }
-
-        // A trackpad tap should jump to the pointed volume immediately. Keep
-        // tracking the same mouse sequence ourselves so a press-and-move drag
-        // remains continuous even while SwiftUI publishes volume updates.
-        updateValue(from: event)
-
-        guard let window else { return }
-        let trackedEvents: NSEvent.EventTypeMask = [
-            .leftMouseDragged,
-            .leftMouseUp
-        ]
-        while let nextEvent = window.nextEvent(
-            matching: trackedEvents,
-            until: .distantFuture,
-            inMode: .eventTracking,
-            dequeue: true
-        ) {
-            updateValue(from: nextEvent)
-            if nextEvent.type == .leftMouseUp {
-                break
-            }
-        }
-    }
-
-    private func configure() {
-        minValue = 0
-        maxValue = 1
-        isContinuous = true
-        sliderType = .linear
-        focusRingType = .default
-        target = self
-        action = #selector(valueChanged(_:))
-    }
-
-    @objc
-    private func valueChanged(_ sender: NSSlider) {
-        needsDisplay = true
-        onValueChange?(Float(sender.doubleValue))
-    }
-
-    private func updateValue(from event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        setValueFromPointer(at: point.x)
-    }
-
-    @discardableResult
-    func setValueFromPointer(at x: CGFloat) -> Bool {
-        doubleValue = Self.normalizedValue(
-            at: x,
-            width: bounds.width,
-            thumbDiameter: thumbDiameter
+    var body: some View {
+        SegmentedVolumeTrack(
+            value: value,
+            waveformSamples: levelMonitor.state.history.samples,
+            scrollProgress: levelMonitor.state.scrollProgress,
+            isMuted: isMuted,
+            accent: accent
         )
-        needsDisplay = true
-        return sendAction(action, to: target)
+    }
+}
+
+private struct SegmentedVolumeTrack: View {
+    let value: Float
+    let waveformSamples: [CGFloat]
+    let scrollProgress: CGFloat
+    let isMuted: Bool
+    let accent: Color
+
+    var body: some View {
+        Canvas(
+            opaque: true,
+            colorMode: .nonLinear,
+            rendersAsynchronously: false
+        ) { context, size in
+            draw(in: &context, size: size)
+        }
     }
 
-    static func normalizedValue(
-        at x: CGFloat,
-        width: CGFloat,
-        thumbDiameter: CGFloat = 22
-    ) -> Double {
-        let inset = thumbDiameter / 2 * 0.6
-        let usable = max(width - inset * 2, 1)
-        return Double(min(max((x - inset) / usable, 0), 1))
-    }
+    private func draw(
+        in context: inout GraphicsContext,
+        size: CGSize
+    ) {
+        guard size.width > 0, size.height > 0 else { return }
 
-    /// One mapping for both directions so the thumb and the drag never drift
-    /// apart: thumb centre sits `inset` points from the track edge at zero
-    /// and `width - inset` at full volume.
-    private func thumbPosition(for value: CGFloat, in width: CGFloat) -> CGFloat {
-        let inset = thumbDiameter / 2 * 0.6
-        let usable = max(width - inset * 2, 1)
-        return inset + min(max(value, 0), 1) * usable
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        let width = bounds.width
-        let height = bounds.height
-
-        // Cover the native slider's visuals while leaving its hit-tested view
-        // directly underneath this click-through renderer.
-        context.setFillColor(gray: 0, alpha: 1)
-        context.fill(bounds)
+        let bounds = CGRect(origin: .zero, size: size)
+        context.fill(Path(bounds), with: .color(.black))
 
         let trackRect = CGRect(
             x: 0,
-            y: (height - trackHeight) / 2,
-            width: width,
-            height: trackHeight
+            y: (size.height - SegmentedVolumeTrackDrawing.trackHeight) / 2,
+            width: size.width,
+            height: SegmentedVolumeTrackDrawing.trackHeight
         )
-        context.setFillColor(gray: 1, alpha: 0.06)
-        context.addPath(CGPath(
+        let trackPath = Path(
             roundedRect: trackRect,
-            cornerWidth: trackHeight / 2,
-            cornerHeight: trackHeight / 2,
-            transform: nil
-        ))
-        context.fillPath()
+            cornerRadius: SegmentedVolumeTrackDrawing.trackHeight / 2
+        )
+        context.fill(trackPath, with: .color(.white.opacity(0.06)))
 
-        let thumbX = thumbPosition(for: CGFloat(doubleValue), in: width)
+        let thumbX = SegmentedVolumeTrackDrawing.thumbPosition(
+            for: CGFloat(value),
+            in: size.width
+        )
         drawFilledTrack(
-            in: context,
+            in: &context,
             trackRect: trackRect,
+            trackPath: trackPath,
             thumbX: thumbX
         )
 
-        let insetX = trackHeight * 0.3
-        let columnPitch = squareSize + columnGap
-        let rowPitch = squareSize + rowGap
-        let gridWidth = width - insetX * 2
-        let columnCount = max(1, Int((gridWidth + columnGap) / columnPitch))
-        let gridHeight = squareSize * CGFloat(rowCount)
-            + rowGap * CGFloat(rowCount - 1)
-        let originY = (height - gridHeight) / 2
-
-        let thumbRadius = thumbDiameter / 2
+        let insetX = SegmentedVolumeTrackDrawing.trackHeight * 0.3
+        let columnPitch = SegmentedVolumeTrackDrawing.squareSize
+            + SegmentedVolumeTrackDrawing.columnGap
+        let rowPitch = SegmentedVolumeTrackDrawing.squareSize
+            + SegmentedVolumeTrackDrawing.rowGap
+        let gridWidth = max(size.width - insetX * 2, 0)
+        let columnCount = max(
+            1,
+            Int(
+                (gridWidth + SegmentedVolumeTrackDrawing.columnGap)
+                    / columnPitch
+            )
+        )
+        let gridHeight = SegmentedVolumeTrackDrawing.squareSize
+            * CGFloat(SegmentedVolumeTrackDrawing.rowCount)
+            + SegmentedVolumeTrackDrawing.rowGap
+                * CGFloat(SegmentedVolumeTrackDrawing.rowCount - 1)
+        let originY = (size.height - gridHeight) / 2
 
         for column in 0..<columnCount {
             let squareX = insetX + CGFloat(column) * columnPitch
-            let centerX = squareX + squareSize / 2
+            let centerX = squareX
+                + SegmentedVolumeTrackDrawing.squareSize / 2
             let isBeforeThumb = centerX <= thumbX
-            for row in 0..<rowCount {
-                let rowY = Self.rowOriginY(
+
+            for row in 0..<SegmentedVolumeTrackDrawing.rowCount {
+                let rowY = SegmentedVolumeTrackDrawing.rowOriginY(
                     for: row,
                     originY: originY,
                     rowPitch: rowPitch,
-                    rowCount: rowCount,
-                    isFlipped: isFlipped
+                    rowCount: SegmentedVolumeTrackDrawing.rowCount,
+                    isFlipped: true
                 )
                 let rect = CGRect(
                     x: squareX,
                     y: rowY,
-                    width: squareSize,
-                    height: squareSize
+                    width: SegmentedVolumeTrackDrawing.squareSize,
+                    height: SegmentedVolumeTrackDrawing.squareSize
                 )
-
-                let intensity = Self.matrixCellIntensity(
+                let path = Path(
+                    roundedRect: rect,
+                    cornerRadius: SegmentedVolumeTrackDrawing.squareSize * 0.28
+                )
+                let intensity = SegmentedVolumeTrackDrawing.matrixCellIntensity(
                     column: column,
                     row: row,
                     samples: waveformSamples,
                     scrollProgress: scrollProgress,
-                    rowCount: rowCount
+                    rowCount: SegmentedVolumeTrackDrawing.rowCount
                 )
-                let cellTone = Self.blockTone(
+                let tone = SegmentedVolumeTrackDrawing.blockTone(
                     row: row,
-                    rowCount: rowCount
+                    rowCount: SegmentedVolumeTrackDrawing.rowCount
                 )
-                let alpha = Self.matrixCellOpacity(
+                let alpha = SegmentedVolumeTrackDrawing.matrixCellOpacity(
                     intensity: intensity,
                     isFilled: isBeforeThumb,
                     row: row,
-                    rowCount: rowCount,
+                    rowCount: SegmentedVolumeTrackDrawing.rowCount,
                     isMuted: isMuted
                 )
-                let components = blockColor(
-                    cellTone: cellTone,
-                    isMuted: isMuted
+                let baseColor = isMuted
+                    ? Color(red: 0.95, green: 0.62, blue: 0.25)
+                    : accent
+                let depth = 0.62 + tone * 0.38
+                context.fill(
+                    path,
+                    with: .color(baseColor.opacity(Double(alpha * depth)))
                 )
-                context.setFillColor(
-                    red: components.r,
-                    green: components.g,
-                    blue: components.b,
-                    alpha: alpha
-                )
-                fill(rect: rect, in: context)
+
+                if isBeforeThumb {
+                    context.fill(
+                        path,
+                        with: .color(
+                            .white.opacity(Double(alpha * tone * 0.045))
+                        )
+                    )
+                }
             }
         }
 
-        context.saveGState()
-        context.setShadow(
-            offset: CGSize(width: 0, height: -1),
-            blur: 2,
-            color: NSColor.black.withAlphaComponent(0.35).cgColor
-        )
-        context.setFillColor(gray: 1, alpha: 1)
-        context.fillEllipse(in: CGRect(
-            x: thumbX - thumbRadius,
-            y: (height - thumbDiameter) / 2,
-            width: thumbDiameter,
-            height: thumbDiameter
-        ))
-        context.restoreGState()
     }
 
     private func drawFilledTrack(
-        in context: CGContext,
+        in context: inout GraphicsContext,
         trackRect: CGRect,
+        trackPath: Path,
         thumbX: CGFloat
     ) {
         let fillWidth = min(
@@ -323,62 +327,166 @@ final class SegmentedVolumeSliderNSView: NSSlider {
         guard fillWidth > 0 else { return }
 
         let fillColor = isMuted
-            ? NSColor(
-                calibratedRed: 0.95,
-                green: 0.62,
-                blue: 0.25,
-                alpha: 1
-            )
+            ? Color(red: 0.95, green: 0.62, blue: 0.25)
             : accent
-        let startColor = NSColor(
-            calibratedWhite: 0.72,
-            alpha: 0.055
-        ).cgColor
-        let endColor = fillColor.withAlphaComponent(
-            isMuted ? 0.08 : 0.13
-        ).cgColor
-        guard let gradient = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: [startColor, endColor] as CFArray,
-            locations: [0, 1]
-        ) else { return }
+        let gradient = Gradient(colors: [
+            .white.opacity(0.055),
+            fillColor.opacity(isMuted ? 0.08 : 0.13)
+        ])
 
-        context.saveGState()
-        context.addPath(CGPath(
-            roundedRect: trackRect,
-            cornerWidth: trackHeight / 2,
-            cornerHeight: trackHeight / 2,
-            transform: nil
-        ))
-        context.clip()
-        context.clip(to: CGRect(
-            x: trackRect.minX,
-            y: trackRect.minY,
-            width: fillWidth,
-            height: trackRect.height
-        ))
-        context.drawLinearGradient(
-            gradient,
-            start: CGPoint(x: trackRect.minX, y: trackRect.midY),
-            end: CGPoint(x: thumbX, y: trackRect.midY),
-            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+        context.drawLayer { layer in
+            layer.clip(to: trackPath)
+            layer.clip(to: Path(CGRect(
+                x: trackRect.minX,
+                y: trackRect.minY,
+                width: fillWidth,
+                height: trackRect.height
+            )))
+            layer.fill(
+                trackPath,
+                with: .linearGradient(
+                    gradient,
+                    startPoint: CGPoint(
+                        x: trackRect.minX,
+                        y: trackRect.midY
+                    ),
+                    endPoint: CGPoint(x: thumbX, y: trackRect.midY)
+                )
+            )
+        }
+    }
+}
+
+/// Visual-only Liquid Glass thumb drawn above the native Slider.
+///
+/// This view never participates in hit testing. It only mirrors the Slider's
+/// current value, so every row retains the proven native click and trackpad
+/// tracking path while presenting one consistent glass handle.
+private struct SegmentedVolumeThumb: View {
+    let value: Float
+
+    var body: some View {
+        GeometryReader { proxy in
+            SegmentedVolumeThumbSurface()
+                .frame(
+                    width: SegmentedVolumeTrackDrawing.thumbDiameter,
+                    height: SegmentedVolumeTrackDrawing.thumbDiameter
+                )
+                .position(
+                    x: SegmentedVolumeTrackDrawing.thumbPosition(
+                        for: CGFloat(value),
+                        in: proxy.size.width
+                    ),
+                    y: proxy.size.height / 2
+                )
+        }
+    }
+}
+
+private struct SegmentedVolumeThumbSurface: View {
+    var body: some View {
+        Group {
+            if #available(macOS 26.0, *) {
+                liquidGlassThumb
+            } else {
+                materialFallbackThumb
+            }
+        }
+        .shadow(
+            color: .black.opacity(0.34),
+            radius: 2.5,
+            x: 0,
+            y: 1
         )
-        context.restoreGState()
     }
 
-    private func fill(rect: CGRect, in context: CGContext) {
-        context.addPath(CGPath(
-            roundedRect: rect,
-            cornerWidth: squareSize * 0.28,
-            cornerHeight: squareSize * 0.28,
-            transform: nil
-        ))
-        context.fillPath()
+    @available(macOS 26.0, *)
+    private var liquidGlassThumb: some View {
+        Circle()
+            .fill(
+                .white.opacity(
+                    SegmentedVolumeTrackDrawing.thumbWhiteContentOpacity
+                )
+            )
+            .glassEffect(
+                .regular
+                    .tint(
+                        .white.opacity(
+                            SegmentedVolumeTrackDrawing.thumbWhiteTintOpacity
+                        )
+                    )
+                    .interactive(false),
+                in: Circle()
+            )
+            .overlay {
+                Circle()
+                    .strokeBorder(
+                        .white.opacity(
+                            SegmentedVolumeTrackDrawing
+                                .thumbHighlightOpacity
+                        ),
+                        lineWidth: 0.65
+                    )
+            }
     }
 
-    /// Converts a semantic bottom-up row into the view's actual coordinate
-    /// system. SwiftUI can host the native slider in a flipped AppKit view,
-    /// where increasing Y travels downward on screen.
+    private var materialFallbackThumb: some View {
+        Circle()
+            .fill(.ultraThinMaterial)
+            .overlay {
+                Circle()
+                    .fill(
+                        .white.opacity(
+                            SegmentedVolumeTrackDrawing
+                                .thumbFallbackWhiteOpacity
+                        )
+                    )
+            }
+            .overlay {
+                Circle()
+                    .strokeBorder(
+                        .white.opacity(
+                            SegmentedVolumeTrackDrawing
+                                .thumbHighlightOpacity
+                        ),
+                        lineWidth: 0.65
+                    )
+            }
+    }
+}
+
+/// Pure waveform and geometry functions shared by drawing and regression
+/// tests. Keeping them independent from AppKit prevents the visual layer from
+/// accidentally becoming an input view again.
+enum SegmentedVolumeTrackDrawing {
+    static let controlHeight: CGFloat = 30
+    static let trackHeight: CGFloat = 20
+    static let squareSize: CGFloat = 2.6
+    static let rowGap: CGFloat = 1.2
+    static let columnGap: CGFloat = 1.4
+    static let rowCount = 5
+    static let thumbDiameter: CGFloat = 22
+    static let thumbWhiteContentOpacity = 0.06
+    static let thumbWhiteTintOpacity = 0.18
+    static let thumbFallbackWhiteOpacity = 0.16
+    static let thumbHighlightOpacity = 0.46
+    static let nativeControlOpacity = 0.001
+
+    static func thumbPosition(
+        for value: CGFloat,
+        in width: CGFloat
+    ) -> CGFloat {
+        // The visual layer clips to its own bounds, so the thumb's centre must
+        // stay at least one radius away from both ends; otherwise the 0% and
+        // 100% positions draw a flat, half-sliced thumb.
+        let inset = thumbDiameter / 2
+        let usable = max(width - inset * 2, 1)
+        return inset + min(max(value, 0), 1) * usable
+    }
+
+    /// Converts a semantic bottom-up row into the drawing coordinate system.
+    /// SwiftUI Canvas is flipped relative to the traditional AppKit system,
+    /// so increasing Y travels downward on screen.
     static func rowOriginY(
         for row: Int,
         originY: CGFloat,
@@ -406,8 +514,6 @@ final class SegmentedVolumeSliderNSView: NSSlider {
             ? CGFloat(clampedRow) / CGFloat(rowCount - 1)
             : 0
         // Every row in a column represents the exact same audio instant.
-        // The old row offset made the matrix visually attractive but shifted
-        // upper cells away from the beat heard at that moment.
         let samplePosition = CGFloat(max(column, 0))
         let energy = ChannelWaveformHistory.energy(
             in: samples,
@@ -450,7 +556,10 @@ final class SegmentedVolumeSliderNSView: NSSlider {
         rowCount: Int = 5,
         isMuted: Bool
     ) -> CGFloat {
-        guard isFilled else { return isMuted ? 0.025 : 0.035 }
+        if !isFilled {
+            return isMuted ? 0.018 : 0.032
+        }
+
         let tone = blockTone(row: row, rowCount: rowCount)
         let baseAlpha = 0.11 + tone * 0.04
         let peakAlpha = 0.84 + tone * 0.12
@@ -471,25 +580,4 @@ final class SegmentedVolumeSliderNSView: NSSlider {
         let clampedRow = min(max(row, 0), rowCount - 1)
         return 1 - CGFloat(clampedRow) / CGFloat(rowCount - 1)
     }
-
-    private func blockColor(
-        cellTone: CGFloat,
-        isMuted: Bool
-    ) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
-        let base: (r: CGFloat, g: CGFloat, b: CGFloat) = isMuted
-            ? (0.95, 0.62, 0.25)
-            : (accent.redComponent, accent.greenComponent, accent.blueComponent)
-
-        let tone = min(max(cellTone, 0), 1)
-        let depth = 0.52 + tone * 0.36
-        let lift = 0.01 + tone * 0.12
-        var red = base.r * depth
-        var green = base.g * depth
-        var blue = base.b * depth
-        red += (1 - red) * lift
-        green += (1 - green) * lift
-        blue += (1 - blue) * lift
-        return (red, green, blue)
-    }
-
 }

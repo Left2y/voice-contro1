@@ -64,6 +64,42 @@ final class NotchScreenGeometryTests: XCTestCase {
         XCTAssertFalse(NotchIslandVisibility.shouldShow(geometry: noNotch, isSessionLocked: false))
     }
 
+    func testDisplayAnchorUsesTheMeasuredPhysicalNotchCenter() {
+        let screen = CGRect(x: 0, y: 0, width: 1_512, height: 982)
+        let left = CGRect(x: 0, y: 950, width: 663, height: 32)
+        let right = CGRect(x: 848, y: 950, width: 664, height: 32)
+
+        XCTAssertEqual(
+            NotchDisplayAnchor.horizontalCenter(
+                screenFrame: screen,
+                leftAuxiliaryArea: left,
+                rightAuxiliaryArea: right
+            ),
+            755.5
+        )
+    }
+
+    func testDisplayAnchorFallsBackToScreenCenterWithoutValidAuxiliaryAreas() {
+        let screen = CGRect(x: -300, y: 0, width: 1_920, height: 1_080)
+
+        XCTAssertEqual(
+            NotchDisplayAnchor.horizontalCenter(
+                screenFrame: screen,
+                leftAuxiliaryArea: nil,
+                rightAuxiliaryArea: nil
+            ),
+            screen.midX
+        )
+        XCTAssertEqual(
+            NotchDisplayAnchor.horizontalCenter(
+                screenFrame: screen,
+                leftAuxiliaryArea: CGRect(x: 500, y: 1_050, width: 300, height: 30),
+                rightAuxiliaryArea: CGRect(x: 700, y: 1_050, width: 300, height: 30)
+            ),
+            screen.midX
+        )
+    }
+
     func testIslandHitRegionExcludesTransparentRoundedCorners() {
         let size = CGSize(width: 468, height: 252)
         let curl = NotchIslandShape.topCurl
@@ -126,7 +162,88 @@ final class NotchScreenGeometryTests: XCTestCase {
 
 @MainActor
 final class NotchIslandPresentationTests: XCTestCase {
-    func testHostingViewHitTestUsesVisibleTopSurface() {
+    func testModeCallbackObservesTheCommittedMode() {
+        let presentation = NotchIslandPresentation(
+            geometry: NotchScreenGeometry(
+                notchWidth: 200,
+                notchHeight: 32,
+                hasPhysicalNotch: true
+            )
+        )
+        var observedModes: [NotchIslandPresentation.Mode] = []
+
+        presentation.onModeChange = { mode in
+            XCTAssertEqual(presentation.mode, mode)
+            observedModes.append(mode)
+        }
+
+        presentation.hoverChanged(true)
+        presentation.expand()
+        presentation.collapse()
+
+        XCTAssertEqual(observedModes, [.peek, .expanded, .compact])
+    }
+
+    func testTransitionCoordinatorRejectsStaleCompletion() throws {
+        let coordinator = MixerSurfaceTransitionCoordinator()
+        let peek = try XCTUnwrap(coordinator.begin(to: .peek))
+        let expanded = try XCTUnwrap(
+            coordinator.begin(to: .expanded)
+        )
+
+        XCTAssertFalse(coordinator.complete(peek))
+        XCTAssertEqual(
+            coordinator.phase,
+            .transitioning(
+                from: .peek,
+                to: .expanded,
+                revision: expanded.revision
+            )
+        )
+        XCTAssertTrue(coordinator.complete(expanded))
+        XCTAssertEqual(coordinator.phase, .stable(.expanded))
+    }
+
+    func testTransitionCoordinatorCoalescesDuplicateTarget() throws {
+        let coordinator = MixerSurfaceTransitionCoordinator()
+        let transition = try XCTUnwrap(
+            coordinator.begin(to: .expanded)
+        )
+
+        XCTAssertNil(coordinator.begin(to: .expanded))
+        XCTAssertTrue(coordinator.complete(transition))
+        XCTAssertNil(coordinator.begin(to: .expanded))
+    }
+
+    func testMotionPolicyHonorsReduceMotionAndWindowVisibility() {
+        XCTAssertTrue(
+            NotchIslandMotionPolicy.shouldAnimate(
+                requested: true,
+                contentWindowVisible: true,
+                chromeWindowVisible: true,
+                reduceMotion: false
+            )
+        )
+        XCTAssertFalse(
+            NotchIslandMotionPolicy.shouldAnimate(
+                requested: true,
+                contentWindowVisible: true,
+                chromeWindowVisible: true,
+                reduceMotion: true
+            )
+        )
+        XCTAssertFalse(
+            NotchIslandMotionPolicy.shouldAnimate(
+                requested: true,
+                contentWindowVisible: false,
+                chromeWindowVisible: true,
+                reduceMotion: false
+            )
+        )
+        XCTAssertEqual(NotchIslandMotionPolicy.duration, 0.24)
+    }
+
+    func testHostingViewOwnsItsClippedSafeRectangle() {
         let presentation = NotchIslandPresentation(
             geometry: NotchScreenGeometry(
                 notchWidth: 200,
@@ -145,13 +262,62 @@ final class NotchIslandPresentationTests: XCTestCase {
             ),
             presentation: presentation
         )
-        host.frame = CGRect(x: 0, y: 0, width: 500, height: 700)
+        host.frame = CGRect(origin: .zero, size: presentation.visibleSize)
 
         XCTAssertTrue(host.isFlipped)
         XCTAssertTrue(host.acceptsFirstMouse(for: nil))
-        XCTAssertNotNil(host.hitTest(CGPoint(x: 250, y: 16)))
-        XCTAssertNil(host.hitTest(CGPoint(x: 250, y: 684)))
-        XCTAssertNil(host.hitTest(CGPoint(x: 91, y: 31)))
+        XCTAssertTrue(host.wantsLayer)
+        XCTAssertTrue(host.layer?.masksToBounds ?? false)
+        XCTAssertNotNil(
+            host.hitTest(
+                CGPoint(x: host.bounds.midX, y: host.bounds.midY)
+            )
+        )
+        XCTAssertNil(
+            host.hitTest(
+                CGPoint(x: host.bounds.midX, y: host.bounds.maxY + 1)
+            )
+        )
+        XCTAssertNotNil(
+            host.hitTest(
+                CGPoint(x: 1, y: host.bounds.maxY - 1)
+            )
+        )
+    }
+
+    func testPeekSurfaceAcceptsClicksAcrossTheWholeVisiblePanel() {
+        let presentation = NotchIslandPresentation(
+            geometry: NotchScreenGeometry(
+                notchWidth: 200,
+                notchHeight: 32,
+                hasPhysicalNotch: true
+            )
+        )
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let host = NotchIslandHostingView(
+            rootView: NotchIslandView(
+                mixer: model,
+                presentation: presentation
+            ),
+            presentation: presentation
+        )
+        presentation.hoverChanged(true)
+        host.frame = CGRect(origin: .zero, size: presentation.visibleSize)
+
+        XCTAssertNotNil(host.hitTest(CGPoint(x: 24, y: 50)))
+        XCTAssertNotNil(
+            host.hitTest(
+                CGPoint(x: host.bounds.midX, y: host.bounds.maxY - 14)
+            )
+        )
+        XCTAssertNotNil(
+            host.hitTest(
+                CGPoint(x: host.bounds.maxX - 24, y: 50)
+            )
+        )
     }
 
     func testThreeModesGrowFromNotchToMixerPanel() {
@@ -180,6 +346,44 @@ final class NotchIslandPresentationTests: XCTestCase {
         presentation.collapse()
         XCTAssertEqual(presentation.mode, .compact)
         XCTAssertEqual(presentation.visibleSize, compact)
+    }
+
+    func testExpandedSizeFreezesChannelCountUntilNextPresentation() {
+        let presentation = NotchIslandPresentation(
+            geometry: NotchScreenGeometry(
+                notchWidth: 200,
+                notchHeight: 32,
+                hasPhysicalNotch: true
+            )
+        )
+        presentation.updateChannelCount(2)
+        presentation.expand()
+        let initialExpandedSize = presentation.visibleSize
+
+        presentation.updateChannelCount(6)
+
+        XCTAssertEqual(presentation.channelCount, 6)
+        XCTAssertEqual(
+            presentation.visibleSize,
+            initialExpandedSize,
+            "Live discovery must not move a window under an active control"
+        )
+
+        presentation.expand()
+        XCTAssertEqual(
+            presentation.visibleSize,
+            initialExpandedSize,
+            "A repeated reveal must not recapture geometry mid-presentation"
+        )
+
+        presentation.collapse()
+        presentation.expand()
+
+        XCTAssertGreaterThan(
+            presentation.visibleSize.height,
+            initialExpandedSize.height,
+            "The next presentation may adopt the latest channel count"
+        )
     }
 
     func testGeometryUpdateKeepsCurrentMode() {
@@ -228,48 +432,365 @@ final class NotchIslandPresentationTests: XCTestCase {
     }
 }
 
-final class NotchIslandPointerRoutingTests: XCTestCase {
-    func testSurfaceIsTopCenteredInsideTheStableWindow() {
-        XCTAssertEqual(
-            NotchIslandPointerRouting.surfaceRect(
-                containerSize: CGSize(width: 500, height: 700),
-                surfaceSize: CGSize(width: 220, height: 32)
-            ),
-            CGRect(x: 140, y: 668, width: 220, height: 32)
+final class NotchIslandWindowPlacementTests: XCTestCase {
+    func testWindowServerAlignedFrameIsPinnedToTheMeasuredNotchCenter() {
+        let frame = NotchIslandWindowPlacement.frame(
+            notchCenterX: 755.5,
+            screenTop: 982,
+            windowSize: CGSize(width: 482, height: 692)
         )
+
+        XCTAssertEqual(frame, CGRect(x: 514, y: 290, width: 483, height: 692))
+        XCTAssertEqual(frame.midX, 755.5)
+        XCTAssertEqual(frame.maxY, 982)
+        XCTAssertEqual(frame.minX.rounded(), frame.minX)
+        XCTAssertEqual(frame.width.rounded(), frame.width)
     }
 
-    func testPointerInsideVisibleSurfaceEnablesTheRealWindow() {
+    @MainActor
+    func testEveryModeFrameKeepsTheSamePhysicalNotchCenter() {
+        let presentation = NotchIslandPresentation(
+            geometry: NotchScreenGeometry(
+                notchWidth: 185,
+                notchHeight: 32,
+                hasPhysicalNotch: true
+            )
+        )
+        let center: CGFloat = 755.5
+        let sizes = [
+            presentation.size(for: .compact),
+            presentation.size(for: .peek),
+            presentation.size(for: .expanded)
+        ]
+
+        for size in sizes {
+            let frame = NotchIslandWindowPlacement.frame(
+                notchCenterX: center,
+                screenTop: 982,
+                windowSize: size
+            )
+            XCTAssertEqual(frame.midX, center)
+        }
+    }
+
+    @MainActor
+    func testEveryModeHostingRectangleStaysInsideIslandShape() {
+        let presentation = NotchIslandPresentation(
+            geometry: NotchScreenGeometry(
+                notchWidth: 185,
+                notchHeight: 32,
+                hasPhysicalNotch: true
+            )
+        )
+
+        for mode in [
+            NotchIslandPresentation.Mode.compact,
+            .peek,
+            .expanded
+        ] {
+            let size = presentation.size(for: mode)
+            let inset = NotchIslandShape.hostingHorizontalInset(for: size)
+            let points = [
+                CGPoint(x: inset + 0.5, y: 0.5),
+                CGPoint(x: size.width - inset - 0.5, y: 0.5),
+                CGPoint(x: inset + 0.5, y: size.height - 0.5),
+                CGPoint(
+                    x: size.width - inset - 0.5,
+                    y: size.height - 0.5
+                )
+            ]
+
+            for point in points {
+                XCTAssertTrue(
+                    NotchIslandHitRegion.contains(point, size: size),
+                    "\(mode) host corner \(point) escaped \(size)"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testEveryIntermediateChromeFrameFillsItsCenteredWindowBounds() {
+        let chrome = NotchIslandChromeNSView()
+        let widths: [CGFloat] = [303, 336, 388, 421, 482]
+        let heights: [CGFloat] = [32, 58, 94, 176, 324]
+
+        for (width, height) in zip(widths, heights) {
+            chrome.frame = CGRect(
+                origin: .zero,
+                size: CGSize(width: width, height: height)
+            )
+            chrome.layout()
+
+            XCTAssertEqual(
+                chrome.renderedPathBounds.midX,
+                chrome.bounds.midX,
+                accuracy: 0.001
+            )
+            XCTAssertEqual(
+                chrome.renderedPathBounds.width,
+                chrome.bounds.width,
+                accuracy: 0.001
+            )
+            XCTAssertEqual(
+                chrome.renderedPathBounds.height,
+                chrome.bounds.height,
+                accuracy: 0.001
+            )
+        }
+    }
+
+    @MainActor
+    func testInteractiveContentFrameStaysInsideEveryChromeFrame() {
+        let presentation = NotchIslandPresentation(
+            geometry: NotchScreenGeometry(
+                notchWidth: 185,
+                notchHeight: 32,
+                hasPhysicalNotch: true
+            )
+        )
+        let sizes = [
+            presentation.size(for: .compact),
+            CGSize(width: 356, height: 64),
+            presentation.size(for: .peek),
+            CGSize(width: 438, height: 186),
+            presentation.size(for: .expanded)
+        ]
+
+        for size in sizes {
+            let chromeFrame = CGRect(origin: .zero, size: size)
+            let contentFrame = NotchIslandWindowPlacement.contentFrame(
+                inside: chromeFrame
+            )
+            let shape = NotchIslandShape().path(in: chromeFrame)
+            let points = [
+                CGPoint(
+                    x: contentFrame.minX + 0.5,
+                    y: contentFrame.minY + 0.5
+                ),
+                CGPoint(
+                    x: contentFrame.maxX - 0.5,
+                    y: contentFrame.minY + 0.5
+                ),
+                CGPoint(
+                    x: contentFrame.minX + 0.5,
+                    y: contentFrame.maxY - 0.5
+                ),
+                CGPoint(
+                    x: contentFrame.maxX - 0.5,
+                    y: contentFrame.maxY - 0.5
+                )
+            ]
+
+            XCTAssertEqual(
+                contentFrame.midX,
+                chromeFrame.midX,
+                accuracy: 0.001
+            )
+            for point in points {
+                XCTAssertTrue(shape.contains(point))
+            }
+        }
+    }
+
+    func testPrimaryMouseDownExpandsCompactAndPeekButNotExpanded() {
         XCTAssertTrue(
-            NotchIslandPointerRouting.contains(
-                CGPoint(x: 250, y: 684),
-                containerSize: CGSize(width: 500, height: 700),
-                surfaceSize: CGSize(width: 220, height: 32)
-            )
+            NotchIslandPrimaryClickPolicy.shouldExpand(mode: .compact)
+        )
+        XCTAssertTrue(
+            NotchIslandPrimaryClickPolicy.shouldExpand(mode: .peek)
         )
         XCTAssertFalse(
-            NotchIslandPointerRouting.contains(
-                CGPoint(x: 250, y: 600),
-                containerSize: CGSize(width: 500, height: 700),
-                surfaceSize: CGSize(width: 220, height: 32)
-            )
+            NotchIslandPrimaryClickPolicy.shouldExpand(mode: .expanded)
+        )
+    }
+}
+
+final class MixerSurfaceRouteTests: XCTestCase {
+    func testPhysicalNotchUsesIslandWhenSessionIsUnlocked() {
+        let geometry = NotchScreenGeometry(
+            notchWidth: 200,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+
+        XCTAssertEqual(
+            MixerSurfaceRoute.preferred(
+                geometry: geometry,
+                isSessionLocked: false
+            ),
+            .notch
         )
     }
 
-    func testInvalidGeometryAlwaysRemainsClickThrough() {
-        XCTAssertFalse(
-            NotchIslandPointerRouting.contains(
-                CGPoint(x: 10, y: 10),
-                containerSize: .zero,
-                surfaceSize: CGSize(width: 220, height: 32)
-            )
+    func testNoNotchAndLockedSessionRouteToStatusBarPanel() {
+        let noNotch = NotchScreenGeometry(
+            notchWidth: 148,
+            notchHeight: 25,
+            hasPhysicalNotch: false
         )
+        let notch = NotchScreenGeometry(
+            notchWidth: 200,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+
+        XCTAssertEqual(
+            MixerSurfaceRoute.preferred(
+                geometry: noNotch,
+                isSessionLocked: false
+            ),
+            .statusBar
+        )
+        XCTAssertEqual(
+            MixerSurfaceRoute.preferred(
+                geometry: notch,
+                isSessionLocked: true
+            ),
+            .statusBar
+        )
+        XCTAssertEqual(
+            MixerSurfaceRoute.preferred(
+                geometry: nil,
+                isSessionLocked: false
+            ),
+            .statusBar
+        )
+    }
+}
+
+final class MenuBarPanelPlacementTests: XCTestCase {
+    @MainActor
+    func testContentHeightAdaptsBeforePresentationAndCapsAtMaximum() {
+        XCTAssertEqual(
+            MenuBarPanelController.contentSize(forChannelCount: 0),
+            CGSize(width: 438, height: 360)
+        )
+        XCTAssertEqual(
+            MenuBarPanelController.contentSize(forChannelCount: 1),
+            CGSize(width: 438, height: 360)
+        )
+        XCTAssertEqual(
+            MenuBarPanelController.contentSize(forChannelCount: 2),
+            CGSize(width: 438, height: 370)
+        )
+        XCTAssertEqual(
+            MenuBarPanelController.contentSize(forChannelCount: 3),
+            CGSize(width: 438, height: 468)
+        )
+        XCTAssertEqual(
+            MenuBarPanelController.contentSize(forChannelCount: 4),
+            MenuBarPanelController.preferredContentSize
+        )
+        XCTAssertEqual(
+            MenuBarPanelController.contentSize(forChannelCount: 40),
+            MenuBarPanelController.preferredContentSize
+        )
+    }
+
+    @MainActor
+    func testPanelSizeAddsOnlyNonInteractiveChromeMargins() {
+        let contentSize = MenuBarPanelController.contentSize(
+            forChannelCount: 2
+        )
+        let panelSize = MenuBarPanelController.panelSize(
+            forContentSize: contentSize
+        )
+
+        XCTAssertEqual(panelSize.height, contentSize.height)
+        XCTAssertEqual(
+            panelSize.width - contentSize.width,
+            MenuBarPanelShape.hostingInset * 2
+        )
+    }
+
+    func testPanelIsCenteredBelowStatusItem() {
+        let anchor = CGRect(x: 1_000, y: 874, width: 24, height: 24)
+        let visible = CGRect(x: 0, y: 0, width: 1_512, height: 874)
+        let frame = MenuBarPanelPlacement.frame(
+            anchorFrame: anchor,
+            panelSize: CGSize(width: 438, height: 560),
+            visibleFrame: visible
+        )
+
+        XCTAssertEqual(frame.midX, anchor.midX)
+        XCTAssertEqual(
+            frame.maxY,
+            anchor.minY - MenuBarPanelPlacement.gap
+        )
+    }
+
+    func testPanelClampsToBothScreenEdges() {
+        let visible = CGRect(x: -1_920, y: 0, width: 1_920, height: 1_055)
+        let size = CGSize(width: 438, height: 560)
+
+        let left = MenuBarPanelPlacement.frame(
+            anchorFrame: CGRect(x: -1_915, y: 1_055, width: 24, height: 24),
+            panelSize: size,
+            visibleFrame: visible
+        )
+        let right = MenuBarPanelPlacement.frame(
+            anchorFrame: CGRect(x: -25, y: 1_055, width: 24, height: 24),
+            panelSize: size,
+            visibleFrame: visible
+        )
+
+        XCTAssertEqual(
+            left.minX,
+            visible.minX + MenuBarPanelPlacement.edgeInset
+        )
+        XCTAssertEqual(
+            right.maxX,
+            visible.maxX - MenuBarPanelPlacement.edgeInset
+        )
+    }
+
+    func testPanelShrinksInsideAConstrainedVisibleFrame() {
+        let visible = CGRect(x: 0, y: 0, width: 360, height: 430)
+        let frame = MenuBarPanelPlacement.frame(
+            anchorFrame: CGRect(x: 160, y: 430, width: 24, height: 24),
+            panelSize: CGSize(width: 438, height: 560),
+            visibleFrame: visible
+        )
+
+        XCTAssertTrue(visible.contains(frame))
+        XCTAssertGreaterThanOrEqual(
+            frame.minX,
+            visible.minX + MenuBarPanelPlacement.edgeInset
+        )
+        XCTAssertGreaterThanOrEqual(
+            frame.minY,
+            visible.minY + MenuBarPanelPlacement.edgeInset
+        )
+    }
+
+    @MainActor
+    func testInteractiveContentRectangleStaysInsideRoundedChrome() {
+        let outer = CGRect(
+            origin: .zero,
+            size: MenuBarPanelController.preferredPanelSize
+        )
+        let inner = outer.insetBy(
+            dx: MenuBarPanelShape.hostingInset,
+            dy: 0
+        )
+        let shape = MenuBarPanelShape.path(in: outer)
+        let points = [
+            CGPoint(x: inner.minX + 0.5, y: inner.minY + 0.5),
+            CGPoint(x: inner.maxX - 0.5, y: inner.minY + 0.5),
+            CGPoint(x: inner.minX + 0.5, y: inner.maxY - 0.5),
+            CGPoint(x: inner.maxX - 0.5, y: inner.maxY - 0.5)
+        ]
+
+        for point in points {
+            XCTAssertTrue(shape.contains(point))
+        }
     }
 }
 
 @MainActor
 final class NotchIslandWindowTests: XCTestCase {
-    func testSingleRealContentWindowCanBecomeKeyWithoutBecomingMain() {
+    func testInteractiveNotchContentWindowCanBecomeKeyWithoutBecomingMain() {
         let window = NotchIslandWindow(
             contentRect: CGRect(x: 0, y: 0, width: 500, height: 700),
             styleMask: [.borderless, .fullSizeContentView],
@@ -280,6 +801,670 @@ final class NotchIslandWindowTests: XCTestCase {
         XCTAssertTrue(window.canBecomeKey)
         XCTAssertFalse(window.canBecomeMain)
         XCTAssertFalse(window.styleMask.contains(.nonactivatingPanel))
+    }
+
+    func testNotchChromeWindowCannotBecomeKeyAndAlwaysIgnoresInput() {
+        let window = NotchIslandChromeWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 500, height: 700),
+            styleMask: [.borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.ignoresMouseEvents = true
+
+        XCTAssertFalse(window.canBecomeKey)
+        XCTAssertFalse(window.canBecomeMain)
+        XCTAssertTrue(window.ignoresMouseEvents)
+    }
+
+    func testStatusBarPanelAndHostingViewAcceptFirstMouse() {
+        let panel = MenuBarPanel(
+            contentRect: CGRect(x: 0, y: 0, width: 438, height: 560),
+            styleMask: [.borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        let host = MenuBarPanelHostingView(rootView: Color.clear)
+
+        XCTAssertTrue(panel.canBecomeKey)
+        XCTAssertFalse(panel.canBecomeMain)
+        XCTAssertFalse(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(host.acceptsFirstMouse(for: nil))
+    }
+
+    func testNoNotchControllerNeverOrdersIslandWindowFront() throws {
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let noNotch = NotchScreenGeometry(
+            notchWidth: 148,
+            notchHeight: 25,
+            hasPhysicalNotch: false
+        )
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let controller = NotchIslandWindowController(
+            mixer: model,
+            targetScreenProvider: { screen },
+            geometryResolver: { _ in noNotch },
+            notchCenterResolver: { $0.frame.midX }
+        )
+        defer { controller.invalidate() }
+
+        controller.show()
+
+        XCTAssertFalse(controller.window.isVisible)
+        XCTAssertFalse(controller.chromeWindow.isVisible)
+        XCTAssertFalse(controller.window.ignoresMouseEvents)
+        XCTAssertTrue(controller.chromeWindow.ignoresMouseEvents)
+        XCTAssertFalse(controller.revealForLaunch())
+        XCTAssertFalse(controller.window.isVisible)
+        XCTAssertFalse(controller.chromeWindow.isVisible)
+        XCTAssertFalse(controller.window.ignoresMouseEvents)
+    }
+
+    func testIslandWindowServerHitRegionMatchesVisibleShape() throws {
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let geometry = NotchScreenGeometry(
+            notchWidth: 185,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let controller = NotchIslandWindowController(
+            mixer: model,
+            targetScreenProvider: { screen },
+            geometryResolver: { _ in geometry },
+            notchCenterResolver: { $0.frame.midX }
+        )
+        defer { controller.invalidate() }
+
+        controller.presentation.updateChannelCount(2)
+        controller.presentation.expand()
+        controller.show()
+        controller.window.contentView?.layoutSubtreeIfNeeded()
+        controller.chromeWindow.contentView?.layoutSubtreeIfNeeded()
+        controller.window.display()
+        controller.chromeWindow.display()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+
+        let frame = controller.chromeWindow.frame
+        let opaqueBodyPoint = CGPoint(x: frame.midX, y: frame.midY)
+        let transparentCornerPoint = CGPoint(
+            x: frame.minX + 1,
+            y: frame.minY + 1
+        )
+        let decorativeMarginPoint = CGPoint(
+            x: frame.minX + 5,
+            y: frame.midY
+        )
+        XCTAssertEqual(
+            controller.window.frame,
+            NotchIslandWindowPlacement.contentFrame(inside: frame)
+        )
+        XCTAssertEqual(
+            frontmostWindowNumber(at: opaqueBodyPoint),
+            controller.window.windowNumber
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: transparentCornerPoint),
+            controller.window.windowNumber
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: transparentCornerPoint),
+            controller.chromeWindow.windowNumber
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: decorativeMarginPoint),
+            controller.window.windowNumber
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: decorativeMarginPoint),
+            controller.chromeWindow.windowNumber
+        )
+    }
+
+    func testRepeatedExpandCollapseKeepsCenterAndMouseRegionStable() throws {
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let geometry = NotchScreenGeometry(
+            notchWidth: 200,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+        let expectedCenter = screen.frame.midX
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let controller = NotchIslandWindowController(
+            mixer: model,
+            targetScreenProvider: { screen },
+            geometryResolver: { _ in geometry },
+            notchCenterResolver: { _ in expectedCenter }
+        )
+        defer { controller.invalidate() }
+
+        controller.show()
+        controller.window.contentView?.layoutSubtreeIfNeeded()
+        controller.chromeWindow.contentView?.layoutSubtreeIfNeeded()
+        controller.window.display()
+        controller.chromeWindow.display()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        assertStableIslandWindow(
+            controller,
+            expectedCenter: expectedCenter
+        )
+
+        for _ in 0..<3 {
+            controller.presentation.expand()
+            assertStableIslandWindow(
+                controller,
+                expectedCenter: expectedCenter
+            )
+
+            controller.collapse()
+            assertStableIslandWindow(
+                controller,
+                expectedCenter: expectedCenter
+            )
+        }
+    }
+
+    func testPeekAndClickInSameTurnStartOnlyFinalGeometryTransition()
+        throws {
+        let screen = try XCTUnwrap(
+            NSScreen.main ?? NSScreen.screens.first
+        )
+        let geometry = NotchScreenGeometry(
+            notchWidth: 200,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+        let expectedCenter = screen.frame.midX
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let controller = NotchIslandWindowController(
+            mixer: model,
+            targetScreenProvider: { screen },
+            geometryResolver: { _ in geometry },
+            notchCenterResolver: { _ in expectedCenter },
+            reduceMotionProvider: { true }
+        )
+        defer { controller.invalidate() }
+        controller.show()
+
+        controller.presentation.hoverChanged(true)
+        controller.presentation.expand()
+        RunLoop.main.run(
+            until: Date().addingTimeInterval(0.05)
+        )
+
+        XCTAssertEqual(
+            controller.transitionCoordinator.startedTransitionCount,
+            1,
+            "Peek and click must coalesce instead of animating through two frames"
+        )
+        XCTAssertEqual(
+            controller.transitionCoordinator.phase,
+            .stable(.expanded)
+        )
+        XCTAssertEqual(
+            controller.chromeWindow.frame,
+            NotchIslandWindowPlacement.frame(
+                notchCenterX: expectedCenter,
+                screenTop: screen.frame.maxY,
+                windowSize: controller.presentation.size(
+                    for: .expanded
+                )
+            )
+        )
+        XCTAssertEqual(
+            model.visualRefreshCoordinator.suspensionCount(
+                for: .surfaceTransition
+            ),
+            0
+        )
+    }
+
+    func testStatusBarControllerShowHideLifecycleKeepsPanelInteractive() {
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let controller = MenuBarPanelController(model: model)
+        defer { controller.invalidate() }
+
+        XCTAssertFalse(controller.isPresented)
+        XCTAssertFalse(controller.panel.isVisible)
+        XCTAssertFalse(controller.chromeWindow.isVisible)
+        XCTAssertFalse(controller.panel.ignoresMouseEvents)
+        XCTAssertTrue(controller.chromeWindow.ignoresMouseEvents)
+
+        controller.show()
+
+        XCTAssertTrue(controller.isPresented)
+        XCTAssertTrue(controller.panel.isVisible)
+        XCTAssertTrue(controller.chromeWindow.isVisible)
+        XCTAssertFalse(controller.panel.ignoresMouseEvents)
+
+        controller.hide()
+
+        XCTAssertFalse(controller.isPresented)
+        XCTAssertFalse(controller.panel.isVisible)
+        XCTAssertFalse(controller.chromeWindow.isVisible)
+
+        controller.toggle()
+
+        XCTAssertTrue(controller.isPresented)
+        XCTAssertTrue(controller.panel.isVisible)
+        XCTAssertTrue(controller.chromeWindow.isVisible)
+        XCTAssertFalse(controller.panel.ignoresMouseEvents)
+    }
+
+    func testRealStatusItemButtonClickTogglesPanel() throws {
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let controller = MenuBarPanelController(model: model)
+        defer { controller.invalidate() }
+        let button = try XCTUnwrap(controller.statusItem.button)
+        var willShowCount = 0
+        controller.onWillShow = {
+            willShowCount += 1
+        }
+
+        button.performClick(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertTrue(controller.isPresented)
+        XCTAssertTrue(controller.panel.isVisible)
+        XCTAssertTrue(controller.chromeWindow.isVisible)
+        XCTAssertTrue(controller.panel.canBecomeKey)
+        XCTAssertFalse(controller.panel.ignoresMouseEvents)
+        XCTAssertEqual(willShowCount, 1)
+
+        button.performClick(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertFalse(controller.isPresented)
+        XCTAssertFalse(controller.panel.isVisible)
+        XCTAssertFalse(controller.chromeWindow.isVisible)
+        XCTAssertEqual(willShowCount, 1)
+    }
+
+    func testStatusItemKeepsFirstMouseDownActionMask() throws {
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let controller = MenuBarPanelController(model: model)
+        defer { controller.invalidate() }
+        let button = try XCTUnwrap(controller.statusItem.button)
+
+        let configuredRawMask = button.sendAction(on: [.leftMouseDown])
+        let configuredMask = NSEvent.EventTypeMask(
+            rawValue: UInt64(configuredRawMask)
+        )
+        defer { button.sendAction(on: configuredMask) }
+
+        XCTAssertTrue(
+            configuredMask.contains(.leftMouseDown),
+            "The panel must open on the first status-item mouse-down"
+        )
+        XCTAssertFalse(
+            configuredMask.contains(.leftMouseUp),
+            "Waiting for mouse-up makes the first panel interaction unreliable"
+        )
+    }
+
+    func testStatusPanelWindowServerHitRegionSkipsRoundedCorner() {
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let controller = MenuBarPanelController(model: model)
+        defer { controller.invalidate() }
+
+        controller.show()
+        controller.panel.contentView?.layoutSubtreeIfNeeded()
+        controller.panel.display()
+        controller.chromeWindow.display()
+        controller.chromeWindow.invalidateShadow()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+        controller.panel.contentView?.layoutSubtreeIfNeeded()
+        controller.panel.display()
+
+        let frame = controller.chromeWindow.frame
+        XCTAssertEqual(
+            controller.panel.frame,
+            frame.insetBy(
+                dx: MenuBarPanelShape.hostingInset,
+                dy: 0
+            )
+        )
+        XCTAssertEqual(
+            controller.panel.contentView?.bounds.size,
+            MenuBarPanelController.contentSize(
+                forChannelCount: model.visibleChannels.count
+            )
+        )
+        let opaqueBodyPoint = CGPoint(x: frame.midX, y: frame.midY)
+        let transparentCornerPoint = CGPoint(
+            x: frame.minX + 1,
+            y: frame.minY + 1
+        )
+        let decorativeMarginPoint = CGPoint(
+            x: frame.minX + 5,
+            y: frame.midY
+        )
+
+        XCTAssertEqual(
+            frontmostWindowNumber(at: opaqueBodyPoint),
+            controller.panel.windowNumber
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: transparentCornerPoint),
+            controller.panel.windowNumber
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: transparentCornerPoint),
+            controller.chromeWindow.windowNumber
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: decorativeMarginPoint),
+            controller.panel.windowNumber
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: decorativeMarginPoint),
+            controller.chromeWindow.windowNumber
+        )
+    }
+
+    private func assertStableIslandWindow(
+        _ controller: NotchIslandWindowController,
+        expectedCenter: CGFloat,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.30))
+        controller.window.contentView?.layoutSubtreeIfNeeded()
+        controller.chromeWindow.contentView?.layoutSubtreeIfNeeded()
+        controller.window.display()
+        controller.chromeWindow.display()
+        // `display()` redraws the visual backing store synchronously, while
+        // WindowServer commits the paired window frames and ordering on the
+        // next compositor turn.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        let frame = controller.chromeWindow.frame
+        XCTAssertEqual(
+            frame.midX,
+            expectedCenter,
+            accuracy: 0.001,
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            controller.window.frame,
+            NotchIslandWindowPlacement.contentFrame(inside: frame),
+            file: file,
+            line: line
+        )
+        XCTAssertFalse(
+            controller.window.ignoresMouseEvents,
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(
+            controller.chromeWindow.ignoresMouseEvents,
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            frontmostWindowNumber(
+                at: CGPoint(x: frame.midX, y: frame.midY)
+            ),
+            controller.window.windowNumber,
+            file: file,
+            line: line
+        )
+        let transparentCornerPoint = CGPoint(
+            x: frame.minX + 1,
+            y: frame.minY + 1
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: transparentCornerPoint),
+            controller.window.windowNumber,
+            file: file,
+            line: line
+        )
+        XCTAssertNotEqual(
+            frontmostWindowNumber(at: transparentCornerPoint),
+            controller.chromeWindow.windowNumber,
+            file: file,
+            line: line
+        )
+
+        guard let hostingView = controller.window.contentView
+            as? NotchIslandHostingView else {
+            XCTFail(
+                "The interactive window must keep its native hosting view",
+                file: file,
+                line: line
+            )
+            return
+        }
+        XCTAssertEqual(
+            hostingView.frame,
+            CGRect(origin: .zero, size: controller.window.frame.size),
+            file: file,
+            line: line
+        )
+    }
+
+    private func frontmostWindowNumber(at point: CGPoint) -> Int {
+        NSWindow.windowNumber(
+            at: point,
+            belowWindowWithWindowNumber: 0
+        )
+    }
+}
+
+final class MenuBarPanelDismissalPolicyTests: XCTestCase {
+    func testOpeningMouseDownCannotImmediatelyDismissPanel() {
+        XCTAssertFalse(
+            MenuBarPanelDismissalPolicy.shouldDismissAfterResign(
+                isMenuTracking: false,
+                timeSinceShown: 0.01,
+                timeSinceMenuEnded: nil
+            )
+        )
+    }
+
+    func testNativeMenuTrackingCannotDismissPanel() {
+        XCTAssertFalse(
+            MenuBarPanelDismissalPolicy.shouldDismissAfterResign(
+                isMenuTracking: true,
+                timeSinceShown: 2,
+                timeSinceMenuEnded: nil
+            )
+        )
+        XCTAssertFalse(
+            MenuBarPanelDismissalPolicy.shouldDismissAfterResign(
+                isMenuTracking: false,
+                timeSinceShown: 2,
+                timeSinceMenuEnded: 0.01
+            )
+        )
+    }
+
+    func testNormalLaterKeyLossDismissesPanel() {
+        XCTAssertTrue(
+            MenuBarPanelDismissalPolicy.shouldDismissAfterResign(
+                isMenuTracking: false,
+                timeSinceShown: 2,
+                timeSinceMenuEnded:
+                    MenuBarPanelDismissalPolicy.menuDismissalGrace + 0.01
+            )
+        )
+        XCTAssertTrue(
+            MenuBarPanelDismissalPolicy.shouldDismissAfterResign(
+                isMenuTracking: false,
+                timeSinceShown: 2,
+                timeSinceMenuEnded: nil
+            )
+        )
+    }
+
+    func testOpeningGraceReportsADeferredRecheck() {
+        XCTAssertEqual(
+            MenuBarPanelDismissalPolicy.remainingProtectionDuration(
+                isMenuTracking: false,
+                timeSinceShown: 0.05,
+                timeSinceMenuEnded: nil
+            ) ?? -1,
+            MenuBarPanelDismissalPolicy.openingGrace - 0.05,
+            accuracy: 0.000_1
+        )
+    }
+
+    func testMenuTrackingWaitsForEndNotification() {
+        XCTAssertNil(
+            MenuBarPanelDismissalPolicy.remainingProtectionDuration(
+                isMenuTracking: true,
+                timeSinceShown: 3,
+                timeSinceMenuEnded: nil
+            )
+        )
+    }
+
+    func testPostMenuGraceReportsADeferredRecheck() {
+        XCTAssertEqual(
+            MenuBarPanelDismissalPolicy.remainingProtectionDuration(
+                isMenuTracking: false,
+                timeSinceShown: 3,
+                timeSinceMenuEnded: 0.04
+            ) ?? -1,
+            MenuBarPanelDismissalPolicy.menuDismissalGrace - 0.04,
+            accuracy: 0.000_1
+        )
+    }
+}
+
+final class NotchIslandFocusDismissalPolicyTests: XCTestCase {
+    func testRealExternalFocusCollapsesExpandedIsland() {
+        XCTAssertTrue(
+            NotchIslandFocusDismissalPolicy.shouldCollapse(
+                isExpanded: true,
+                isMenuTracking: false,
+                isApplicationActive: false
+            )
+        )
+    }
+
+    func testNativeMenuTrackingProtectsExpandedIsland() {
+        XCTAssertFalse(
+            NotchIslandFocusDismissalPolicy.shouldCollapse(
+                isExpanded: true,
+                isMenuTracking: true,
+                isApplicationActive: false
+            )
+        )
+    }
+
+    func testActiveApplicationAndCompactIslandNeverCollapseAgain() {
+        XCTAssertFalse(
+            NotchIslandFocusDismissalPolicy.shouldCollapse(
+                isExpanded: true,
+                isMenuTracking: false,
+                isApplicationActive: true
+            )
+        )
+        XCTAssertFalse(
+            NotchIslandFocusDismissalPolicy.shouldCollapse(
+                isExpanded: false,
+                isMenuTracking: false,
+                isApplicationActive: false
+            )
+        )
+    }
+}
+
+final class NativeMenuRecoveryPolicyTests: XCTestCase {
+    func testVisibleActiveSurfaceRekeysAfterMenu() {
+        XCTAssertEqual(
+            NativeMenuRecoveryPolicy.action(
+                isSurfaceVisible: true,
+                acceptsInteraction: true,
+                isApplicationActive: true
+            ),
+            .rekey
+        )
+    }
+
+    func testExternalApplicationSwitchDismissesAfterMenu() {
+        XCTAssertEqual(
+            NativeMenuRecoveryPolicy.action(
+                isSurfaceVisible: true,
+                acceptsInteraction: true,
+                isApplicationActive: false
+            ),
+            .dismiss
+        )
+    }
+
+    func testHiddenOrCollapsedSurfaceIsIgnored() {
+        XCTAssertEqual(
+            NativeMenuRecoveryPolicy.action(
+                isSurfaceVisible: false,
+                acceptsInteraction: true,
+                isApplicationActive: true
+            ),
+            .ignore
+        )
+        XCTAssertEqual(
+            NativeMenuRecoveryPolicy.action(
+                isSurfaceVisible: true,
+                acceptsInteraction: false,
+                isApplicationActive: true
+            ),
+            .ignore
+        )
+    }
+}
+
+final class MixerSurfaceFocusRecoveryPolicyTests: XCTestCase {
+    func testActiveKeySurfaceDoesNotRekeyEveryMouseDown() {
+        XCTAssertFalse(
+            MixerSurfaceFocusRecoveryPolicy.requiresRecovery(
+                isApplicationActive: true,
+                isWindowKey: true
+            )
+        )
+    }
+
+    func testInactiveApplicationRecoversBeforeControlMouseDown() {
+        XCTAssertTrue(
+            MixerSurfaceFocusRecoveryPolicy.requiresRecovery(
+                isApplicationActive: false,
+                isWindowKey: false
+            )
+        )
+    }
+
+    func testVisibleNonKeySurfaceRecoversBeforeControlMouseDown() {
+        XCTAssertTrue(
+            MixerSurfaceFocusRecoveryPolicy.requiresRecovery(
+                isApplicationActive: true,
+                isWindowKey: false
+            )
+        )
     }
 }
 

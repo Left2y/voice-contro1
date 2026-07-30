@@ -1,155 +1,68 @@
 import AppKit
-import QuartzCore
 import SwiftUI
 
-enum NotchIslandChromeMotion: Equatable {
-    case none
-    case open
-    case close
-    case resize
-
-    fileprivate var response: CFTimeInterval {
-        switch self {
-        case .none:
-            0
-        case .open:
-            0.42
-        case .close:
-            0.30
-        case .resize:
-            0.34
-        }
-    }
-
-    fileprivate var dampingFraction: CGFloat {
-        switch self {
-        case .none:
-            1
-        case .open:
-            0.82
-        case .close:
-            0.88
-        case .resize:
-            0.90
-        }
-    }
-}
-
-/// A compositor-owned island silhouette.
+/// A purely visual island silhouette that always fills its chrome window.
 ///
-/// SwiftUI remains responsible for state and content, but Core Animation
-/// interpolates the CGPath on its render server. The main thread therefore
-/// performs one path update per state change instead of rebuilding a SwiftUI
-/// shape for every ProMotion display tick.
-struct NotchIslandChromeView: NSViewRepresentable {
-    let surfaceSize: CGSize
-    let motion: NotchIslandChromeMotion
-
-    func makeNSView(context: Context) -> NotchIslandChromeNSView {
-        let view = NotchIslandChromeNSView()
-        view.setSurfaceSize(surfaceSize, motion: .none)
-        return view
-    }
-
-    func updateNSView(_ nsView: NotchIslandChromeNSView, context: Context) {
-        nsView.setSurfaceSize(surfaceSize, motion: motion)
-    }
-}
-
+/// The chrome window permanently ignores mouse events. Native controls live in
+/// a separate opaque window placed wholly inside this shape, so this view never
+/// participates in slider or menu hit testing. The AppKit window frames are
+/// the only geometry animation; redrawing from the current bounds keeps every
+/// rendered frame centred on the physical notch.
 @MainActor
-final class NotchIslandChromeNSView: NSView {
-    private let shapeLayer = CAShapeLayer()
-    private var targetSurfaceSize = CGSize.zero
+class NotchIslandChromeNSView: NSView {
     private var previousBounds = CGRect.null
+    private var renderedPath = CGPath(rect: .zero, transform: nil)
 
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer = CALayer()
-        layer?.backgroundColor = NSColor.clear.cgColor
-
-        shapeLayer.fillColor = NSColor(
-            calibratedWhite: 0,
-            alpha: 0.985
-        ).cgColor
-        shapeLayer.actions = [
-            "path": NSNull(),
-            "bounds": NSNull(),
-            "position": NSNull()
-        ]
-        layer?.addSublayer(shapeLayer)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        shapeLayer.contentsScale = window?.backingScaleFactor
-            ?? NSScreen.main?.backingScaleFactor
-            ?? 2
-    }
-
     override func layout() {
         super.layout()
         guard bounds != previousBounds else { return }
         previousBounds = bounds
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        shapeLayer.frame = bounds
-        shapeLayer.path = path(for: targetSurfaceSize)
-        CATransaction.commit()
+        let localBounds = CGRect(origin: .zero, size: bounds.size)
+        renderedPath = NotchIslandShape()
+            .path(in: localBounds)
+            .cgPath
+        needsDisplay = true
     }
 
-    func setSurfaceSize(
-        _ surfaceSize: CGSize,
-        motion: NotchIslandChromeMotion
-    ) {
-        guard surfaceSize != targetSurfaceSize else { return }
-        targetSurfaceSize = surfaceSize
-        guard !bounds.isEmpty else { return }
-
-        let destination = path(for: surfaceSize)
-        let current = shapeLayer.presentation()?.path ?? shapeLayer.path
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        shapeLayer.path = destination
-        CATransaction.commit()
-
-        guard motion != .none, let current else {
-            shapeLayer.removeAnimation(forKey: "islandMorph")
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else {
             return
         }
+        let localBounds = CGRect(origin: .zero, size: bounds.size)
+        renderedPath = NotchIslandShape()
+            .path(in: localBounds)
+            .cgPath
 
-        let angularFrequency = (2 * Double.pi) / motion.response
-        let animation = CASpringAnimation(keyPath: "path")
-        animation.fromValue = current
-        animation.toValue = destination
-        animation.mass = 1
-        animation.stiffness = angularFrequency * angularFrequency
-        animation.damping = 2
-            * Double(motion.dampingFraction)
-            * angularFrequency
-        animation.initialVelocity = 0
-        animation.duration = animation.settlingDuration
-        animation.isRemovedOnCompletion = true
-        shapeLayer.add(animation, forKey: "islandMorph")
+        // Clear the complete backing store before drawing the silhouette. The
+        // window itself ignores input, but real transparency is still required
+        // so its outer rectangle never obscures the application underneath.
+        context.saveGState()
+        context.setBlendMode(.copy)
+        context.setFillColor(NSColor.clear.cgColor)
+        context.fill(localBounds)
+        context.restoreGState()
+
+        context.addPath(renderedPath)
+        context.setFillColor(NSColor.black.cgColor)
+        context.fillPath()
     }
 
-    private func path(for surfaceSize: CGSize) -> CGPath {
-        let width = min(max(surfaceSize.width, 0), bounds.width)
-        let height = min(max(surfaceSize.height, 0), bounds.height)
-        let rect = CGRect(
-            x: bounds.midX - width / 2,
-            y: bounds.minY,
-            width: width,
-            height: height
-        )
-        return NotchIslandShape().path(in: rect).cgPath
+    var renderedPathBounds: CGRect {
+        renderedPath.boundingBoxOfPath
     }
 }

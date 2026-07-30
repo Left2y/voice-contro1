@@ -2,14 +2,18 @@ import AppKit
 import SwiftUI
 
 final class NotchIslandHostingView: NSHostingView<NotchIslandView> {
-    private let presentation: NotchIslandPresentation
-
     @MainActor init(
         rootView: NotchIslandView,
-        presentation: NotchIslandPresentation
+        presentation _: NotchIslandPresentation
     ) {
-        self.presentation = presentation
         super.init(rootView: rootView)
+        // This hosting view fills a separate opaque content window whose frame
+        // is positioned wholly inside the AppKit-drawn island silhouette. The
+        // native Slider/Menu subtree therefore never depends on transparent
+        // per-pixel WindowServer routing.
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.isOpaque = false
     }
 
     @MainActor required dynamic init(rootView: NotchIslandView) {
@@ -21,25 +25,7 @@ final class NotchIslandHostingView: NSHostingView<NotchIslandView> {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        let size = presentation.visibleSize
-        let surfaceMinY = isFlipped ? bounds.minY : bounds.maxY - size.height
-        let interactiveRect = NSRect(
-            x: bounds.midX - size.width / 2,
-            y: surfaceMinY,
-            width: size.width,
-            height: size.height
-        )
-        guard interactiveRect.contains(point) else { return nil }
-
-        let topLeftPoint = CGPoint(
-            x: point.x - interactiveRect.minX,
-            y: isFlipped
-                ? point.y - interactiveRect.minY
-                : interactiveRect.maxY - point.y
-        )
-        guard NotchIslandHitRegion.contains(topLeftPoint, size: size) else {
-            return nil
-        }
+        guard bounds.contains(point) else { return nil }
         return super.hitTest(point)
     }
 

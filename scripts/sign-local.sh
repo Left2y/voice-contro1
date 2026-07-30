@@ -2,7 +2,7 @@
 
 set -eu
 
-app_path=${1:?"Usage: scripts/sign-local.sh /path/to/NotchMixer.app"}
+app_path=${1:?"Usage: scripts/sign-local.sh '/path/to/Voice Contro1.app'"}
 bundle_id=${2:-com.cyleft.NotchMixer}
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 requirements_path="$script_dir/../NotchMixer/Resources/NotchMixer.requirements"

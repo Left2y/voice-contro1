@@ -4,7 +4,8 @@ INTEGRATION_SCHEME := NotchMixerAudioIntegration
 REAL_APP_INTEGRATION_SCHEME := NotchMixerRealAppIntegration
 DESTINATION := platform=macOS
 RELEASE_DERIVED_DATA := .build/ReleaseDerivedData
-LOCAL_APP := $(abspath ../NotchMixer.app)
+APP_NAME := Voice Contro1
+LOCAL_APP := $(abspath ../$(APP_NAME).app)
 
 .PHONY: project build release install-local test integration-test real-app-test clean
 
@@ -26,7 +27,7 @@ release: project
 		GCC_INSTRUMENT_PROGRAM_FLOW_ARCS=NO build
 
 install-local: release
-	ditto '$(RELEASE_DERIVED_DATA)/Build/Products/Release/NotchMixer.app' '$(LOCAL_APP)'
+	ditto '$(RELEASE_DERIVED_DATA)/Build/Products/Release/$(APP_NAME).app' '$(LOCAL_APP)'
 	./scripts/sign-local.sh '$(LOCAL_APP)'
 
 test: project

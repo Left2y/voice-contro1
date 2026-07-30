@@ -270,6 +270,12 @@ final class AudioLevelEnvelopeTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testChannelMeterPausesDuringNativeControlTracking() {
+        XCTAssertEqual(ChannelLevelMonitor.timerRunLoopMode, .default)
+        XCTAssertNotEqual(ChannelLevelMonitor.timerRunLoopMode, .common)
+    }
+
     func testChannelWaveformReactsStronglyToABeatAfterSteadyAudio() {
         var envelope = ChannelWaveformEnvelope()
         var steady: CGFloat = 0

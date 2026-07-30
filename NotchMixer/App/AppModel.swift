@@ -1,6 +1,72 @@
 import AppKit
 import Foundation
 
+enum MixerDeferredRefreshAction: Equatable {
+    case none
+    case process
+    case topology
+}
+
+/// Prevents discovery and topology publications from replacing SwiftUI rows
+/// while AppKit owns a native Slider tracking sequence.
+///
+/// A topology rebuild already includes a process refresh, so it supersedes a
+/// pending process-only refresh when the final interaction ends.
+struct MixerInteractionRefreshGate {
+    private(set) var activeChannelIDs: Set<String> = []
+    private(set) var hasDeferredProcessRefresh = false
+    private(set) var hasDeferredTopologyRefresh = false
+
+    var hasActiveInteractions: Bool {
+        !activeChannelIDs.isEmpty
+    }
+
+    mutating func begin(channelID: String) {
+        activeChannelIDs.insert(channelID)
+    }
+
+    mutating func deferProcessRefresh() {
+        hasDeferredProcessRefresh = true
+    }
+
+    mutating func deferTopologyRefresh() {
+        hasDeferredTopologyRefresh = true
+    }
+
+    mutating func shouldRunProcessRefreshNow() -> Bool {
+        guard !hasActiveInteractions else {
+            deferProcessRefresh()
+            return false
+        }
+        return true
+    }
+
+    mutating func shouldRunTopologyRefreshNow() -> Bool {
+        guard !hasActiveInteractions else {
+            deferTopologyRefresh()
+            return false
+        }
+        return true
+    }
+
+    mutating func end(channelID: String) -> MixerDeferredRefreshAction {
+        activeChannelIDs.remove(channelID)
+        guard !hasActiveInteractions else { return .none }
+
+        let action: MixerDeferredRefreshAction
+        if hasDeferredTopologyRefresh {
+            action = .topology
+        } else if hasDeferredProcessRefresh {
+            action = .process
+        } else {
+            action = .none
+        }
+        hasDeferredProcessRefresh = false
+        hasDeferredTopologyRefresh = false
+        return action
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var channels: [AppChannelSnapshot] = []
@@ -9,6 +75,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var outputDeviceName: String = "系统默认输出"
     @Published private(set) var outputDeviceUID: String?
+    @Published private(set) var outputDeviceKind: HALAudioOutputDevice.Kind = .speaker
     @Published private(set) var availableOutputDevices: [HALAudioOutputDevice.Snapshot] = []
     @Published private(set) var scenes: [MixerScene] = []
 
@@ -17,6 +84,7 @@ final class AppModel: ObservableObject {
     private let discovery: any AudioProcessDiscovering
     private let processMonitor: HALAudioProcessMonitor
     private let topologyMonitor: HALAudioTopologyMonitor
+    private let outputDevices: any AudioOutputDeviceManaging
     private let settingsStore: any MixerSettingsStoring
     private let sceneStore: any MixerSceneStoring
     private let audioGraph = SharedAudioGraph()
@@ -34,11 +102,15 @@ final class AppModel: ObservableObject {
     private var controlRevisions: [String: UInt64] = [:]
     private var stoppingChannels: [String: PendingChannelStop] = [:]
     private var queuedActivations: [String: QueuedChannelActivation] = [:]
+    private var interactionRefreshGate = MixerInteractionRefreshGate()
+    lazy var visualRefreshCoordinator =
+        MixerVisualRefreshCoordinator(mixer: self)
 
     init(
         discovery: any AudioProcessDiscovering = HALAudioProcessDiscovery(),
         processMonitor: HALAudioProcessMonitor = HALAudioProcessMonitor(),
         topologyMonitor: HALAudioTopologyMonitor = HALAudioTopologyMonitor(),
+        outputDevices: any AudioOutputDeviceManaging = HALAudioOutputDeviceManager(),
         settingsStore: any MixerSettingsStoring = UserDefaultsMixerSettingsStore(),
         sceneStore: any MixerSceneStoring = UserDefaultsMixerSceneStore(),
         startsMonitoring: Bool = true,
@@ -47,6 +119,7 @@ final class AppModel: ObservableObject {
         self.discovery = discovery
         self.processMonitor = processMonitor
         self.topologyMonitor = topologyMonitor
+        self.outputDevices = outputDevices
         self.settingsStore = settingsStore
         self.sceneStore = sceneStore
         self.restoresStoredChannels = restoresStoredChannels
@@ -99,12 +172,13 @@ final class AppModel: ObservableObject {
             if lhs.isRunningOutput != rhs.isRunningOutput {
                 return lhs.isRunningOutput
             }
-            let lhsRecent = lhsSetting?.lastUsedAt ?? .distantPast
-            let rhsRecent = rhsSetting?.lastUsedAt ?? .distantPast
-            if lhsRecent != rhsRecent {
-                return lhsRecent > rhsRecent
+            let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(
+                rhs.displayName
+            )
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
             }
-            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+            return lhs.id < rhs.id
         }
     }
 
@@ -170,12 +244,30 @@ final class AppModel: ObservableObject {
     }
 
     func selectOutputDevice(_ uid: String) {
-        let status = HALAudioOutputDevice.select(uid: uid)
-        guard status == noErr else {
-            errorMessage = "无法切换输出设备（OSStatus \(status)）。"
+        guard uid != outputDeviceUID else {
+            errorMessage = nil
             return
         }
+
+        let status = outputDevices.select(uid: uid)
+        guard status == noErr else {
+            errorMessage = "无法切换输出设备（OSStatus \(status)）。"
+            Diagnostics.recovery.error(
+                "Failed to select output device \(uid, privacy: .public): \(status, privacy: .public)"
+            )
+            return
+        }
+
+        // Reflect the synchronous HAL change immediately. The topology
+        // listener normally schedules the rebuild too, but explicitly
+        // enqueueing it here keeps manual selection reliable if the device
+        // notification is coalesced while the shared graph is active.
+        updateOutputDevices()
+        scheduleTopologyRebuild()
         errorMessage = nil
+        Diagnostics.recovery.notice(
+            "Selected output device \(uid, privacy: .public)"
+        )
     }
 
     func openAudioCaptureSettings() {
@@ -260,11 +352,26 @@ final class AppModel: ObservableObject {
         return await active.worker.metrics()
     }
 
+    func metricsSnapshots(
+        forChannelIDs channelIDs: Set<String>
+    ) async -> [String: AudioChannelMetricsSnapshot] {
+        let activeIDs = channelIDs.filter {
+            activeChannels[$0] != nil
+        }
+        guard !activeIDs.isEmpty else { return [:] }
+        return await audioGraph.metrics(
+            channelIDs: activeIDs.sorted()
+        )
+    }
+
     func combinedOutputLevel() async -> Float {
-        let workers = activeChannels.values.map(\.worker)
-        var level: Float = 0
-        for worker in workers {
-            level = max(level, await worker.metrics().outputRMS)
+        let channelIDs = activeChannels.keys.sorted()
+        guard !channelIDs.isEmpty else { return 0 }
+        let snapshots = await audioGraph.metrics(
+            channelIDs: channelIDs
+        )
+        let level = snapshots.values.reduce(Float.zero) {
+            max($0, $1.meterOutputRMS)
         }
         return min(max(level, 0), 1)
     }
@@ -308,6 +415,32 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func beginVolumeInteraction(for channel: AppChannelSnapshot) {
+        let hadActiveInteraction =
+            interactionRefreshGate.hasActiveInteractions
+        interactionRefreshGate.begin(channelID: channel.id)
+        if !hadActiveInteraction {
+            visualRefreshCoordinator.suspend(
+                .nativeControlTracking
+            )
+        }
+        MixerPerformanceTrace.nativeControlTracking(
+            channelID: channel.id,
+            isTracking: true
+        )
+
+        if processRefreshTask != nil {
+            processRefreshTask?.cancel()
+            processRefreshTask = nil
+            interactionRefreshGate.deferProcessRefresh()
+        }
+        if topologyRebuildTask != nil {
+            topologyRebuildTask?.cancel()
+            topologyRebuildTask = nil
+            interactionRefreshGate.deferTopologyRefresh()
+        }
+    }
+
     func toggleMute(for channel: AppChannelSnapshot) {
         var control = control(for: channel)
         control.isMuted.toggle()
@@ -322,8 +455,31 @@ final class AppModel: ObservableObject {
     }
 
     func volumeInteractionEnded(for channel: AppChannelSnapshot) {
-        guard storedSettings[channel.id] != nil else { return }
-        saveSettingsImmediately()
+        if storedSettings[channel.id] != nil {
+            saveSettingsImmediately()
+        }
+
+        let deferredAction = interactionRefreshGate.end(
+            channelID: channel.id
+        )
+        if !interactionRefreshGate.hasActiveInteractions {
+            visualRefreshCoordinator.resume(
+                .nativeControlTracking
+            )
+        }
+        MixerPerformanceTrace.nativeControlTracking(
+            channelID: channel.id,
+            isTracking: false
+        )
+
+        switch deferredAction {
+        case .none:
+            break
+        case .process:
+            scheduleProcessRefresh()
+        case .topology:
+            scheduleTopologyRebuild()
+        }
     }
 
     func retry(_ channel: AppChannelSnapshot) {
@@ -424,7 +580,7 @@ final class AppModel: ObservableObject {
             ].joined(separator: " | ")
         }
         return ([
-            "Notch Mixer diagnostics",
+            "Voice Contro1 diagnostics",
             "generated=\(Date().ISO8601Format())",
             "outputDevice=\(outputDeviceName)",
             "activeChannels=\(activeChannels.count)",
@@ -727,10 +883,11 @@ final class AppModel: ObservableObject {
 
     private func updateOutputDevices() {
         let previousUID = outputDeviceUID
-        let current = HALAudioOutputDevice.current()
+        let current = outputDevices.current()
         outputDeviceName = current?.name ?? "系统默认输出"
         outputDeviceUID = current?.uid
-        availableOutputDevices = HALAudioOutputDevice.available()
+        outputDeviceKind = current?.kind ?? .speaker
+        availableOutputDevices = outputDevices.available()
 
         guard previousUID != nil, previousUID != outputDeviceUID else { return }
         for channel in channels {
@@ -841,20 +998,35 @@ final class AppModel: ObservableObject {
     }
 
     private func scheduleProcessRefresh() {
+        guard interactionRefreshGate.shouldRunProcessRefreshNow() else {
+            return
+        }
         processRefreshTask?.cancel()
         processRefreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled, let self else { return }
             self.processRefreshTask = nil
+            guard self.interactionRefreshGate
+                .shouldRunProcessRefreshNow() else {
+                return
+            }
             self.refresh()
         }
     }
 
     private func scheduleTopologyRebuild() {
+        guard interactionRefreshGate.shouldRunTopologyRefreshNow() else {
+            return
+        }
         topologyRebuildTask?.cancel()
         topologyRebuildTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self else { return }
+            self.topologyRebuildTask = nil
+            guard self.interactionRefreshGate
+                .shouldRunTopologyRefreshNow() else {
+                return
+            }
             refresh()
             rebuildAll(reason: "output topology changed")
         }
@@ -876,8 +1048,10 @@ final class AppModel: ObservableObject {
             guard activeChannels[channelID] === active else { continue }
 
             var control = controls[channelID] ?? .native
-            control.peak = min(max(metrics.outputPeak, 0), 1)
-            controls[channelID] = control
+            // Per-channel waveform views read the worker meter directly.
+            // Publishing the legacy `peak` field here rebuilt the entire
+            // mixer model once per second even though no current UI consumes
+            // it, including while the user was moving between controls.
 
             guard channelsByID[channelID]?.isRunningOutput == true else {
                 active.stalledPollCount = 0
@@ -972,6 +1146,22 @@ private actor SharedAudioGraph {
     }
 
     func metrics(channelID: String) -> AudioChannelMetricsSnapshot {
+        snapshot(channelID: channelID)
+    }
+
+    func metrics(
+        channelIDs: [String]
+    ) -> [String: AudioChannelMetricsSnapshot] {
+        Dictionary(
+            uniqueKeysWithValues: channelIDs.map { channelID in
+                (channelID, snapshot(channelID: channelID))
+            }
+        )
+    }
+
+    private func snapshot(
+        channelID: String
+    ) -> AudioChannelMetricsSnapshot {
         let metrics = engine.metrics(channelID: channelID)
         return AudioChannelMetricsSnapshot(
             callbackCount: metrics.callbackCount,

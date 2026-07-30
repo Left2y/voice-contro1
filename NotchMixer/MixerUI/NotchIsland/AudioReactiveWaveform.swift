@@ -69,7 +69,7 @@ struct AudioLevelEnvelope {
 }
 
 struct AudioWaveformFrame: Equatable {
-    static let transitionDuration: TimeInterval = 1.0 / 10.0
+    static let transitionDuration: TimeInterval = 1.0 / 15.0
 
     let previousSamples: [CGFloat]
     let samples: [CGFloat]
@@ -132,56 +132,41 @@ struct AudioWaveformFrame: Equatable {
 }
 
 @MainActor
-private final class AudioLevelMonitor: ObservableObject {
-    @Published private(set) var frame = AudioWaveformFrame.silence()
+final class AudioLevelMonitor: ObservableObject {
+    static let sampleInterval: TimeInterval = 1.0 / 15.0
 
-    private weak var mixer: AppModel?
+    @Published private(set) var frame = AudioWaveformFrame.silence()
+    @Published private(set) var isRefreshPaused = true
+
+    private weak var refreshCoordinator:
+        MixerVisualRefreshCoordinator?
     private var envelope = AudioLevelEnvelope()
-    private var timer: Timer?
-    private var pollTask: Task<Void, Never>?
+    private(set) var isRunning = false
 
     init(mixer: AppModel) {
-        self.mixer = mixer
+        refreshCoordinator = mixer.visualRefreshCoordinator
     }
 
     func start() {
-        guard timer == nil else { return }
-        sample()
-
-        let timer = Timer(
-            timeInterval: AudioWaveformFrame.transitionDuration,
-            repeats: true
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.sample()
-            }
-        }
-        timer.tolerance = 0.002
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        guard !isRunning else { return }
+        isRunning = true
+        refreshCoordinator?.attach(self)
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
-        pollTask?.cancel()
-        pollTask = nil
+        guard isRunning else { return }
+        isRunning = false
+        refreshCoordinator?.detach(self)
     }
 
-    private func sample() {
-        guard pollTask == nil, let mixer else { return }
-        guard mixer.hasControlledChannels else {
-            publish(envelope.push(peak: 0))
-            return
-        }
+    func setRefreshPaused(_ isPaused: Bool) {
+        guard isRefreshPaused != isPaused else { return }
+        isRefreshPaused = isPaused
+    }
 
-        pollTask = Task { @MainActor [weak self, weak mixer] in
-            guard let self, let mixer else { return }
-            let peak = await mixer.combinedOutputLevel()
-            guard !Task.isCancelled else { return }
-            self.publish(self.envelope.push(peak: peak))
-            self.pollTask = nil
-        }
+    func ingest(peak: Float) {
+        guard isRunning, !isRefreshPaused else { return }
+        publish(envelope.push(peak: peak))
     }
 
     private func publish(_ samples: [CGFloat]) {
@@ -350,62 +335,42 @@ final class ChannelLevelMonitor: ObservableObject {
     /// Thirty meter samples per second retain drum and speech attacks without
     /// forcing the UI to redraw at audio-callback frequency.
     static let sampleInterval: TimeInterval = 1.0 / 30.0
-    static let meterPollInterval: TimeInterval = 1.0 / 60.0
+    static let meterPollInterval: TimeInterval = 1.0 / 30.0
+    /// Native Slider and NSMenu use AppKit's event-tracking run-loop mode.
+    /// Meter redraws are cosmetic, so they must pause while a pointer sequence
+    /// is active instead of rebuilding SwiftUI rows underneath that sequence.
+    static let timerRunLoopMode: RunLoop.Mode = .default
 
     @Published private(set) var state = LevelState()
 
-    private weak var mixer: AppModel?
+    private weak var refreshCoordinator:
+        MixerVisualRefreshCoordinator?
     /// Immutable route identity. A refreshed process snapshot may change its
     /// process IDs, but this monitor must never move to another app's worker.
     let channelID: String
     private var envelope = ChannelWaveformEnvelope()
-    private var timer: Timer?
-    private var pollTask: Task<Void, Never>?
-    private var lastTickUptime: TimeInterval?
-    private var lastLevelPollUptime: TimeInterval = 0
     private var lastMeterUpdateCount: UInt64 = 0
+    private(set) var isRunning = false
 
     init(mixer: AppModel, channel: AppChannelSnapshot) {
-        self.mixer = mixer
+        refreshCoordinator = mixer.visualRefreshCoordinator
         channelID = channel.id
     }
 
     func start() {
-        guard timer == nil else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        lastTickUptime = now
-        lastLevelPollUptime = now
-        sampleLevel()
-
-        let timer = Timer(
-            timeInterval: 1.0 / 60.0,
-            repeats: true
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.tick()
-            }
-        }
-        timer.tolerance = 0.001
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        guard !isRunning else { return }
+        isRunning = true
+        refreshCoordinator?.attach(self)
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
-        pollTask?.cancel()
-        pollTask = nil
-        lastTickUptime = nil
+        guard isRunning else { return }
+        isRunning = false
+        refreshCoordinator?.detach(self)
     }
 
-    private func tick() {
-        let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = min(
-            max(now - (lastTickUptime ?? now), 0),
-            0.1
-        )
-        lastTickUptime = now
-
+    func advanceScroll(elapsed: TimeInterval) {
+        guard isRunning else { return }
         let nextProgress = min(
             state.scrollProgress
                 + CGFloat(elapsed / Self.sampleInterval),
@@ -417,40 +382,29 @@ final class ChannelLevelMonitor: ObservableObject {
                 scrollProgress: nextProgress
             )
         }
-
-        if now - lastLevelPollUptime >= Self.meterPollInterval {
-            lastLevelPollUptime = now
-            sampleLevel()
-        }
     }
 
-    private func sampleLevel() {
-        guard pollTask == nil, let mixer else { return }
-        pollTask = Task { @MainActor [weak self, weak mixer] in
-            guard let self, let mixer else { return }
-            let metrics = await mixer.metricsSnapshot(
-                forChannelID: self.channelID
-            )
-            guard !Task.isCancelled else { return }
-            self.pollTask = nil
-            guard let metrics else { return }
-            guard metrics.meterUpdateCount != self.lastMeterUpdateCount else {
-                return
-            }
-            self.lastMeterUpdateCount = metrics.meterUpdateCount
-            let level = self.envelope.push(
-                // Visualise the app's source signal, not the post-fader output.
-                // Moving the volume thumb must not change the apparent rhythm.
-                peak: metrics.meterInputPeak,
-                rms: metrics.meterInputRMS
-            )
-            var history = self.state.history
-            history.push(level)
-            self.state = LevelState(
-                history: history,
-                scrollProgress: 0
-            )
+    func ingest(
+        _ metrics: AudioChannelMetricsSnapshot,
+        at _: TimeInterval
+    ) {
+        guard isRunning,
+              metrics.meterUpdateCount != lastMeterUpdateCount else {
+            return
         }
+        lastMeterUpdateCount = metrics.meterUpdateCount
+        let level = envelope.push(
+            // Visualise the app's source signal, not the post-fader output.
+            // Moving the volume thumb must not change the apparent rhythm.
+            peak: metrics.meterInputPeak,
+            rms: metrics.meterInputRMS
+        )
+        var history = state.history
+        history.push(level)
+        state = LevelState(
+            history: history,
+            scrollProgress: 0
+        )
     }
 }
 
@@ -478,7 +432,8 @@ struct AudioReactiveWaveform: View {
         TimelineView(
             .animation(
                 minimumInterval: 1.0 / 30.0,
-                paused: !monitor.frame.hasVisibleEnergy
+                paused: monitor.isRefreshPaused
+                    || !monitor.frame.hasVisibleEnergy
             )
         ) { timeline in
             waveformCanvas(at: timeline.date)

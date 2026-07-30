@@ -376,7 +376,7 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
         andDeviceUID:outputDeviceUID
         withStream:outputStreamIndex];
     tapDescription.UUID = NSUUID.UUID;
-    tapDescription.name = [NSString stringWithFormat:@"Notch Mixer · %@", channelID];
+    tapDescription.name = [NSString stringWithFormat:@"Voice Contro1 · %@", channelID];
     tapDescription.privateTap = YES;
     tapDescription.muteBehavior = CATapMutedWhenTapped;
 
@@ -790,7 +790,7 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
         NSUUID.UUID.UUIDString
     ];
     NSDictionary* aggregateDescription = @{
-        @kAudioAggregateDeviceNameKey: @"Notch Mixer · Shared Audio Graph",
+        @kAudioAggregateDeviceNameKey: @"Voice Contro1 · Shared Audio Graph",
         @kAudioAggregateDeviceUIDKey: aggregateUID,
         @kAudioAggregateDeviceIsPrivateKey: @YES,
         @kAudioAggregateDeviceIsStackedKey: @NO,
@@ -1206,7 +1206,7 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
         andDeviceUID:outputDeviceUID
         withStream:outputStreamIndex];
     tapDescription.UUID = NSUUID.UUID;
-    tapDescription.name = [NSString stringWithFormat:@"Notch Mixer · %@", channelID];
+    tapDescription.name = [NSString stringWithFormat:@"Voice Contro1 · %@", channelID];
     tapDescription.privateTap = YES;
     tapDescription.muteBehavior = CATapMutedWhenTapped;
 
@@ -1246,7 +1246,7 @@ std::unique_ptr<GraphChannelContext> createGraphChannel(
 
     NSString* aggregateUID = [NSString stringWithFormat:@"com.cyleft.NotchMixer.aggregate.%@", NSUUID.UUID.UUIDString];
     NSDictionary* aggregateDescription = @{
-        @kAudioAggregateDeviceNameKey: [NSString stringWithFormat:@"Notch Mixer · %@", channelID],
+        @kAudioAggregateDeviceNameKey: [NSString stringWithFormat:@"Voice Contro1 · %@", channelID],
         @kAudioAggregateDeviceUIDKey: aggregateUID,
         @kAudioAggregateDeviceIsPrivateKey: @YES,
         @kAudioAggregateDeviceIsStackedKey: @NO,

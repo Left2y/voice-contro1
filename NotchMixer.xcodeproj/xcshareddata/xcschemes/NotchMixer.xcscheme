@@ -16,7 +16,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "46EF8D72C11B480467223319"
-               BuildableName = "NotchMixer.app"
+               BuildableName = "Voice Contro1.app"
                BlueprintName = "NotchMixer"
                ReferencedContainer = "container:NotchMixer.xcodeproj">
             </BuildableReference>
@@ -48,7 +48,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "46EF8D72C11B480467223319"
-            BuildableName = "NotchMixer.app"
+            BuildableName = "Voice Contro1.app"
             BlueprintName = "NotchMixer"
             ReferencedContainer = "container:NotchMixer.xcodeproj">
          </BuildableReference>
@@ -84,7 +84,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "46EF8D72C11B480467223319"
-            BuildableName = "NotchMixer.app"
+            BuildableName = "Voice Contro1.app"
             BlueprintName = "NotchMixer"
             ReferencedContainer = "container:NotchMixer.xcodeproj">
          </BuildableReference>
@@ -103,7 +103,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "46EF8D72C11B480467223319"
-            BuildableName = "NotchMixer.app"
+            BuildableName = "Voice Contro1.app"
             BlueprintName = "NotchMixer"
             ReferencedContainer = "container:NotchMixer.xcodeproj">
          </BuildableReference>

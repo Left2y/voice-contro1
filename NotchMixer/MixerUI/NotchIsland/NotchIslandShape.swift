@@ -18,11 +18,7 @@ struct NotchIslandShape: InsettableShape {
         let topCurl = min(Self.topCurl, bounds.width / 4, bounds.height / 2)
         let leftBodyEdge = bounds.minX + topCurl
         let rightBodyEdge = bounds.maxX - topCurl
-        let bottomCornerRadius = min(
-            26,
-            bounds.height / 3,
-            (rightBodyEdge - leftBodyEdge) / 2
-        )
+        let bottomCornerRadius = Self.bottomCornerRadius(in: bounds)
         let bodyRect = CGRect(
             x: leftBodyEdge,
             y: bounds.minY,
@@ -68,38 +64,21 @@ struct NotchIslandShape: InsettableShape {
         shape.inset += amount
         return shape
     }
-}
 
-/// Animates only the island's vector path inside a stable canvas.
-///
-/// Animating a `.frame(width:height:)` asks SwiftUI to remeasure the complete
-/// mixer hierarchy on every display tick. This shape keeps layout fixed and
-/// interpolates just two scalar path dimensions, leaving Core Animation to
-/// composite the result.
-struct NotchIslandMorphShape: Shape {
-    var surfaceSize: CGSize
-
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get {
-            AnimatablePair(surfaceSize.width, surfaceSize.height)
-        }
-        set {
-            surfaceSize = CGSize(width: newValue.first, height: newValue.second)
-        }
+    static func hostingHorizontalInset(for size: CGSize) -> CGFloat {
+        let bounds = CGRect(origin: .zero, size: size)
+        let desired = topCurl + bottomCornerRadius(in: bounds) + 1
+        return min(desired, max((size.width - 1) / 2, 0))
     }
 
-    func path(in rect: CGRect) -> Path {
-        let width = min(max(surfaceSize.width, 0), rect.width)
-        let height = min(max(surfaceSize.height, 0), rect.height)
-        guard width > 0, height > 0 else { return Path() }
-
-        let surfaceRect = CGRect(
-            x: rect.midX - width / 2,
-            y: rect.minY,
-            width: width,
-            height: height
-        )
-        return NotchIslandShape().path(in: surfaceRect)
+    private static func bottomCornerRadius(in bounds: CGRect) -> CGFloat {
+        let bodyWidth = max(bounds.width - topCurl * 2, 0)
+        // The collapsed bar mimics the hardware notch's own ~8 pt bottom
+        // corners (measured via NSScreen on real hardware). The tall expanded
+        // panel reads as a surface, not a notch replica, so it gets a larger
+        // panel-style radius in line with other notch panels.
+        let cap: CGFloat = bounds.height > 60 ? 20 : 8
+        return min(cap, bounds.height / 3, bodyWidth / 2)
     }
 }
 

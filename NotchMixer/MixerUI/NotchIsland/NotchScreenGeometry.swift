@@ -86,3 +86,30 @@ enum NotchDisplaySelector {
         return CGDisplayIsBuiltin(CGDirectDisplayID(number.uint32Value)) != 0
     }
 }
+
+enum NotchDisplayAnchor {
+    static func horizontalCenter(
+        screenFrame: CGRect,
+        leftAuxiliaryArea: CGRect?,
+        rightAuxiliaryArea: CGRect?
+    ) -> CGFloat {
+        guard let leftAuxiliaryArea,
+              let rightAuxiliaryArea,
+              leftAuxiliaryArea.maxX < rightAuxiliaryArea.minX,
+              leftAuxiliaryArea.maxX >= screenFrame.minX,
+              rightAuxiliaryArea.minX <= screenFrame.maxX else {
+            return screenFrame.midX
+        }
+
+        return (leftAuxiliaryArea.maxX + rightAuxiliaryArea.minX) / 2
+    }
+
+    @MainActor
+    static func horizontalCenter(on screen: NSScreen) -> CGFloat {
+        horizontalCenter(
+            screenFrame: screen.frame,
+            leftAuxiliaryArea: screen.auxiliaryTopLeftArea,
+            rightAuxiliaryArea: screen.auxiliaryTopRightArea
+        )
+    }
+}

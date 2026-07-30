@@ -12,15 +12,19 @@ final class NotchIslandPresentation: ObservableObject {
     @Published private(set) var geometry: NotchScreenGeometry
     @Published private(set) var channelCount = 0
 
+    var onModeChange: ((Mode) -> Void)?
+
     private var delayedCollapse: Task<Void, Never>?
+    private var expandedLayoutChannelCount: Int?
 
     init(geometry: NotchScreenGeometry) {
         self.geometry = geometry
     }
 
-    /// Stable canvas shared by every state, following Agent Island's window
-    /// architecture. The controller makes this window click-through outside
-    /// `visibleSize`, while the hosting view performs the precise shape test.
+    /// Maximum layout envelope used by geometry regression tests.
+    ///
+    /// The real window follows `visibleSize`; this envelope is never installed
+    /// as a transparent click-through canvas.
     var windowSize: CGSize {
         let topFlareWidth = NotchIslandShape.topCurl * 2
         let maximumWidth = max(
@@ -59,11 +63,21 @@ final class NotchIslandPresentation: ObservableObject {
                 height: geometry.notchHeight + 62
             )
         case .expanded:
+            // Freeze the expanded window envelope for the complete
+            // presentation. Audio discovery can add or remove processes while
+            // a native Slider or NSMenu is tracking; resizing the AppKit
+            // windows underneath that pointer sequence can cancel the drag or
+            // move the device picker away from its mouse-down.
+            let layoutChannelCount =
+                expandedLayoutChannelCount ?? channelCount
             let bodyHeight: CGFloat
-            if channelCount == 0 {
+            if layoutChannelCount == 0 {
                 bodyHeight = 292
             } else {
-                bodyHeight = min(660, 132 + CGFloat(channelCount) * 75)
+                bodyHeight = min(
+                    660,
+                    132 + CGFloat(layoutChannelCount) * 75
+                )
             }
             return CGSize(
                 width: 468 + topFlareWidth,
@@ -78,7 +92,9 @@ final class NotchIslandPresentation: ObservableObject {
     }
 
     func updateChannelCount(_ count: Int) {
-        channelCount = max(0, count)
+        let normalizedCount = max(0, count)
+        guard normalizedCount != channelCount else { return }
+        channelCount = normalizedCount
     }
 
     func hoverChanged(_ isInside: Bool) {
@@ -87,7 +103,7 @@ final class NotchIslandPresentation: ObservableObject {
 
         if isInside {
             guard mode == .compact else { return }
-            mode = .peek
+            setMode(.peek)
             return
         }
 
@@ -95,19 +111,29 @@ final class NotchIslandPresentation: ObservableObject {
         delayedCollapse = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(280))
             guard !Task.isCancelled, let self, self.mode == .peek else { return }
-            self.mode = .compact
+            self.setMode(.compact)
         }
     }
 
     func expand() {
         delayedCollapse?.cancel()
         delayedCollapse = nil
-        mode = .expanded
+        guard mode != .expanded else { return }
+        expandedLayoutChannelCount = channelCount
+        setMode(.expanded)
     }
 
     func collapse() {
         delayedCollapse?.cancel()
         delayedCollapse = nil
-        mode = .compact
+        guard mode != .compact else { return }
+        setMode(.compact)
+        expandedLayoutChannelCount = nil
+    }
+
+    private func setMode(_ newMode: Mode) {
+        guard mode != newMode else { return }
+        mode = newMode
+        onModeChange?(newMode)
     }
 }
