@@ -105,6 +105,14 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             0.2
         )
         XCTAssertGreaterThan(
+            SegmentedVolumeTrackDrawing.thumbContentOpacity(isPressed: true),
+            SegmentedVolumeTrackDrawing.thumbContentOpacity(isPressed: false)
+        )
+        XCTAssertLessThanOrEqual(
+            SegmentedVolumeTrackDrawing.thumbContentOpacity(isPressed: true),
+            0.25
+        )
+        XCTAssertGreaterThan(
             SegmentedVolumeTrackDrawing.thumbHighlightOpacity,
             SegmentedVolumeTrackDrawing.thumbWhiteTintOpacity
         )
@@ -119,6 +127,29 @@ final class SegmentedVolumeSliderTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             SegmentedVolumeTrackDrawing.nativeControlOpacity,
             0.001
+        )
+    }
+
+    func testMatrixColumnsFillBothTrackEdgesWithoutInset() {
+        let width: CGFloat = 320
+        let layout = SegmentedVolumeTrackDrawing.matrixColumnLayout(
+            in: width
+        )
+
+        XCTAssertEqual(
+            SegmentedVolumeTrackDrawing.matrixHorizontalInset,
+            0,
+            accuracy: 0.001
+        )
+        XCTAssertGreaterThan(layout.count, 1)
+        let lastCellMaxX = CGFloat(layout.count - 1) * layout.pitch
+            + SegmentedVolumeTrackDrawing.squareSize
+        XCTAssertEqual(lastCellMaxX, width, accuracy: 0.001)
+        XCTAssertEqual(
+            layout.pitch,
+            SegmentedVolumeTrackDrawing.squareSize
+                + SegmentedVolumeTrackDrawing.columnGap,
+            accuracy: 0.03
         )
     }
 
@@ -235,6 +266,7 @@ final class SegmentedVolumeSliderTests: XCTestCase {
                     currentUID: device.uid,
                     currentName: device.name,
                     currentKind: device.kind,
+                    currentSupport: device.independentControlSupport,
                     onSelect: { _ in }
                 )
                 .equatable()
@@ -496,6 +528,7 @@ final class SegmentedVolumeSliderTests: XCTestCase {
                     currentUID: device.uid,
                     currentName: device.name,
                     currentKind: device.kind,
+                    currentSupport: device.independentControlSupport,
                     onSelect: { selectedDeviceUID = $0 }
                 )
                 .equatable()

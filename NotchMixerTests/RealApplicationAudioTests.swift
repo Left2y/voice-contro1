@@ -19,12 +19,17 @@ final class RealApplicationAudioTests: XCTestCase {
             liveChannels.first(where: isQQMusic),
             "QQ Music must be playing a track."
         )
-        let appDelegate = try XCTUnwrap(
-            NotchMixerAppDelegate.current,
-            "The integration test must run inside the NotchMixer app host."
+        // Keep acceptance testing completely isolated from the user's saved
+        // volume, mute, favorite, and auto-restore preferences. The test host
+        // owns a separate graph and in-memory stores, then restores only that
+        // temporary graph to native audio at the end.
+        let model = AppModel(
+            discovery: discovery,
+            settingsStore: RealAppTestSettingsStore(),
+            sceneStore: RealAppTestSceneStore(),
+            startsMonitoring: false,
+            restoresStoredChannels: false
         )
-        let model = appDelegate.model
-        model.restoreAllNative()
         model.refresh()
         defer { model.restoreAllNative() }
 
@@ -140,8 +145,8 @@ final class RealApplicationAudioTests: XCTestCase {
     }
 
     private func failureMessage(_ health: MixerChannelHealth) -> String? {
-        guard case let .failed(message) = health else { return nil }
-        return message
+        guard case let .failed(failure) = health else { return nil }
+        return failure.message
     }
 }
 
@@ -150,4 +155,14 @@ private enum RealApplicationTestError: Error {
     case timedOutWaitingForChannels
     case channelFailed(String)
     case timedOutWaitingForMetrics(AudioChannelMetricsSnapshot?)
+}
+
+private struct RealAppTestSettingsStore: MixerSettingsStoring {
+    func load() -> [String: StoredMixerSetting] { [:] }
+    func save(_ settings: [String: StoredMixerSetting]) {}
+}
+
+private struct RealAppTestSceneStore: MixerSceneStoring {
+    func load() -> [MixerScene] { [] }
+    func save(_ scenes: [MixerScene]) {}
 }

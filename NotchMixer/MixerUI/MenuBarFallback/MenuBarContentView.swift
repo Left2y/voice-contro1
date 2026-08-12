@@ -13,6 +13,15 @@ struct MenuBarContentView: View {
         VStack(spacing: 0) {
             header
             statusStrip
+            if let issue = model.surfaceIssue,
+               !issue.replacesChannelContent {
+                MixerIssueBanner(
+                    issue: issue,
+                    onDismiss: model.dismissSurfaceIssue
+                )
+                .padding(.horizontal, 18)
+                .padding(.bottom, 10)
+            }
             separator
             channelList
             separator
@@ -123,11 +132,12 @@ struct MenuBarContentView: View {
 
     @ViewBuilder
     private var channelList: some View {
-        if let message = model.errorMessage {
+        if let issue = model.surfaceIssue,
+           issue.replacesChannelContent {
             emptyState(
-                symbol: "exclamationmark.triangle.fill",
-                title: "读取音频应用失败",
-                detail: message
+                symbol: issue.systemImageName,
+                title: issue.title,
+                detail: issue.message
             )
         } else if model.visibleChannels.isEmpty {
             emptyState(
@@ -185,6 +195,7 @@ struct MenuBarContentView: View {
                 currentUID: model.outputDeviceUID,
                 currentName: model.outputDeviceName,
                 currentKind: model.outputDeviceKind,
+                currentSupport: model.outputDeviceControlSupport,
                 onSelect: model.selectOutputDevice
             )
             .equatable()
@@ -390,16 +401,18 @@ private struct MenuBarChannelRow: View {
                 .frame(height: 30)
             }
 
-            if case let .failed(message) = control.health {
+            if case let .failed(failure) = control.health {
                 HStack(spacing: 10) {
-                    Text(message)
+                    Text(failure.message)
                         .font(.system(size: 8.5, weight: .medium, design: .rounded))
                         .foregroundStyle(.orange.opacity(0.88))
                         .lineLimit(1)
                     Spacer()
                     Button("重试") { model.retry(channel) }
                         .disabled(!model.canRetry(channel))
-                    Button("权限设置") { model.openAudioCaptureSettings() }
+                    if failure.offersPermissionSettings {
+                        Button("权限设置") { model.openAudioCaptureSettings() }
+                    }
                     Button("保持原声") { model.restoreNative(channel) }
                 }
                 .buttonStyle(.plain)
@@ -460,7 +473,7 @@ private struct MenuBarChannelRow: View {
         case .starting: "正在接管"
         case .active: "独立控制"
         case .recovering: "正在恢复"
-        case let .failed(message): message
+        case let .failed(failure): failure.message
         }
     }
 

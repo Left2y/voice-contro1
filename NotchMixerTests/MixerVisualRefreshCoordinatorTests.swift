@@ -166,6 +166,38 @@ final class MixerVisualRefreshCoordinatorTests: XCTestCase {
         )
     }
 
+    func testSystemSleepSuspensionIsIdempotentAndRecoversVisualClock() {
+        let model = makeModel()
+        let coordinator = model.visualRefreshCoordinator
+        let monitor = ChannelLevelMonitor(
+            mixer: model,
+            channel: makeChannel(0)
+        )
+        monitor.start()
+
+        model.prepareForSystemSleep()
+        model.prepareForSystemSleep()
+
+        XCTAssertTrue(model.isSystemSuspended)
+        XCTAssertEqual(
+            coordinator.suspensionCount(for: .systemSleep),
+            1
+        )
+        XCTAssertFalse(coordinator.isTimerRunning)
+
+        model.resumeAfterSystemWake()
+        model.resumeAfterSystemWake()
+
+        XCTAssertFalse(model.isSystemSuspended)
+        XCTAssertEqual(
+            coordinator.suspensionCount(for: .systemSleep),
+            0
+        )
+        XCTAssertTrue(coordinator.isTimerRunning)
+
+        monitor.stop()
+    }
+
     private func makeModel() -> AppModel {
         AppModel(
             discovery: RefreshCoordinatorTestDiscovery(),

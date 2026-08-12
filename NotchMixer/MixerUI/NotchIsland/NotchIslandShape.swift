@@ -4,9 +4,13 @@ import SwiftUI
 ///
 /// The hardware notch does not meet its vertical sides with ordinary convex
 /// card corners. Its top edge extends slightly beyond the body, then eases
-/// inward through a tangent-continuous shoulder. The view's width includes
-/// `topCurl` on each side so this flare never reduces the usable body width.
+/// inward through a broad tangent-continuous shoulder. The view's width
+/// includes `topCurl` on each side so this flare never reduces the usable body
+/// width.
 struct NotchIslandShape: InsettableShape {
+    /// The compact reference uses a restrained hardware-style shoulder: wide
+    /// enough to read as a notch transition, but shallow enough that it never
+    /// competes with the broader lower corners.
     static let topCurl: CGFloat = 7
 
     var inset: CGFloat = 0
@@ -40,19 +44,37 @@ struct NotchIslandShape: InsettableShape {
         )
         .path(in: bodyRect)
 
-        // Add the hardware-style top flare as an overlapping cap. Keeping it
-        // separate preserves the native continuous-corner path at the bottom.
+        // Add the hardware-style top flare as an overlapping cap. A cubic
+        // quarter-turn keeps the shoulder broad and tangent-continuous instead
+        // of looking like a small circular bite cut from a compressed pill.
+        // Keeping it separate preserves SwiftUI's native continuous-corner
+        // path at the bottom.
+        let curveControl: CGFloat = 0.552_284_75
         var topFlare = Path()
         topFlare.move(to: CGPoint(x: bounds.minX, y: bounds.minY))
         topFlare.addLine(to: CGPoint(x: bounds.maxX, y: bounds.minY))
-        topFlare.addQuadCurve(
+        topFlare.addCurve(
             to: CGPoint(x: rightBodyEdge, y: bounds.minY + topCurl),
-            control: CGPoint(x: rightBodyEdge, y: bounds.minY)
+            control1: CGPoint(
+                x: bounds.maxX - topCurl * curveControl,
+                y: bounds.minY
+            ),
+            control2: CGPoint(
+                x: rightBodyEdge,
+                y: bounds.minY + topCurl * (1 - curveControl)
+            )
         )
         topFlare.addLine(to: CGPoint(x: leftBodyEdge, y: bounds.minY + topCurl))
-        topFlare.addQuadCurve(
+        topFlare.addCurve(
             to: CGPoint(x: bounds.minX, y: bounds.minY),
-            control: CGPoint(x: leftBodyEdge, y: bounds.minY)
+            control1: CGPoint(
+                x: leftBodyEdge,
+                y: bounds.minY + topCurl * (1 - curveControl)
+            ),
+            control2: CGPoint(
+                x: bounds.minX + topCurl * curveControl,
+                y: bounds.minY
+            )
         )
         topFlare.closeSubpath()
         path.addPath(topFlare)
@@ -71,14 +93,24 @@ struct NotchIslandShape: InsettableShape {
         return min(desired, max((size.width - 1) / 2, 0))
     }
 
-    private static func bottomCornerRadius(in bounds: CGRect) -> CGFloat {
+    static func bottomCornerRadius(in bounds: CGRect) -> CGFloat {
         let bodyWidth = max(bounds.width - topCurl * 2, 0)
-        // The collapsed bar mimics the hardware notch's own ~8 pt bottom
-        // corners (measured via NSScreen on real hardware). The tall expanded
-        // panel reads as a surface, not a notch replica, so it gets a larger
-        // panel-style radius in line with other notch panels.
-        let cap: CGFloat = bounds.height > 60 ? 20 : 8
-        return min(cap, bounds.height / 3, bodyWidth / 2)
+        // The compact bar keeps the reference's broader 12 pt lower corners,
+        // while the expanded panel eases toward a 22 pt Apple-style surface.
+        // Continuous interpolation prevents a visible radius snap during
+        // AppKit's frame animation.
+        let compactHeight: CGFloat = 32
+        let expandedHeight: CGFloat = 112
+        let compactRadius: CGFloat = 12
+        let expandedRadius: CGFloat = 22
+        let rawProgress = (
+            bounds.height - compactHeight
+        ) / (expandedHeight - compactHeight)
+        let progress = min(max(rawProgress, 0), 1)
+        let easedProgress = progress * progress * (3 - 2 * progress)
+        let desiredRadius = compactRadius
+            + (expandedRadius - compactRadius) * easedProgress
+        return min(desiredRadius, bounds.height / 2, bodyWidth / 2)
     }
 }
 

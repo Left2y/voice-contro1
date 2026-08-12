@@ -2,6 +2,21 @@ import CoreAudio
 import Foundation
 
 enum HALAudioOutputDevice {
+    enum IndependentControlSupport: Equatable, Sendable {
+        case supported
+        case unavailable(reason: String)
+
+        var isSupported: Bool {
+            if case .supported = self { return true }
+            return false
+        }
+
+        var reason: String? {
+            guard case let .unavailable(reason) = self else { return nil }
+            return reason
+        }
+    }
+
     enum Kind: String, Equatable, Sendable {
         case laptop
         case display
@@ -34,6 +49,23 @@ enum HALAudioOutputDevice {
         let name: String
         let isDefault: Bool
         let kind: Kind
+        let independentControlSupport: IndependentControlSupport
+
+        init(
+            objectID: AudioObjectID,
+            uid: String,
+            name: String,
+            isDefault: Bool,
+            kind: Kind,
+            independentControlSupport: IndependentControlSupport = .supported
+        ) {
+            self.objectID = objectID
+            self.uid = uid
+            self.name = name
+            self.isDefault = isDefault
+            self.kind = kind
+            self.independentControlSupport = independentControlSupport
+        }
 
         var id: String { uid }
     }
@@ -156,8 +188,153 @@ enum HALAudioOutputDevice {
                 modelUID: modelUID,
                 transportType: transportType,
                 terminalType: terminalType
+            ),
+            independentControlSupport: independentControlSupport(
+                deviceID: deviceID,
+                transportType: transportType
             )
         )
+    }
+
+    static func independentControlSupport(
+        isAggregate: Bool,
+        inputChannelCount: UInt32,
+        outputStreamCount: Int,
+        outputFormat: AudioStreamBasicDescription?
+    ) -> IndependentControlSupport {
+        if isAggregate {
+            return .unavailable(
+                reason: "聚合输出设备暂不支持分应用音量控制。"
+            )
+        }
+        if inputChannelCount > 0 {
+            return .unavailable(
+                reason: "该设备同时包含输入通道，当前仅提供系统原声。"
+            )
+        }
+        guard outputStreamCount == 1 else {
+            return .unavailable(
+                reason: "该设备包含多个输出音频流，当前仅提供系统原声。"
+            )
+        }
+        guard let outputFormat else {
+            return .unavailable(
+                reason: "无法读取该设备的输出格式，当前仅提供系统原声。"
+            )
+        }
+        guard isSupportedMixerFormat(outputFormat) else {
+            return .unavailable(
+                reason: "该设备不是可安全处理的交错 32-bit Float 格式。"
+            )
+        }
+        return .supported
+    }
+
+    private static func independentControlSupport(
+        deviceID: AudioObjectID,
+        transportType: UInt32
+    ) -> IndependentControlSupport {
+        let streams = outputStreamIDs(deviceID)
+        let format = streams.count == 1
+            ? outputFormat(streamID: streams[0])
+            : nil
+        return independentControlSupport(
+            isAggregate: transportType == kAudioDeviceTransportTypeAggregate,
+            inputChannelCount: channelCount(
+                deviceID,
+                scope: kAudioDevicePropertyScopeInput
+            ),
+            outputStreamCount: streams.count,
+            outputFormat: format
+        )
+    }
+
+    private static func isSupportedMixerFormat(
+        _ format: AudioStreamBasicDescription
+    ) -> Bool {
+        guard format.mFormatID == kAudioFormatLinearPCM,
+              format.mChannelsPerFrame > 0 else {
+            return false
+        }
+        let requiredFlags = kAudioFormatFlagIsFloat
+            | kAudioFormatFlagIsPacked
+        guard format.mFormatFlags & requiredFlags == requiredFlags,
+              format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0,
+              format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 else {
+            return false
+        }
+        let expectedBytesPerFrame = format.mChannelsPerFrame
+            * UInt32(MemoryLayout<Float>.size)
+        return format.mBitsPerChannel == 32
+            && format.mFramesPerPacket == 1
+            && format.mBytesPerFrame == expectedBytesPerFrame
+            && format.mBytesPerPacket == expectedBytesPerFrame
+    }
+
+    private static func outputFormat(
+        streamID: AudioStreamID
+    ) -> AudioStreamBasicDescription? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioStreamPropertyVirtualFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioObjectGetPropertyData(
+            streamID,
+            &address,
+            0,
+            nil,
+            &size,
+            &format
+        ) == noErr else {
+            return nil
+        }
+        return format
+    }
+
+    private static func channelCount(
+        _ deviceID: AudioObjectID,
+        scope: AudioObjectPropertyScope
+    ) -> UInt32 {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            deviceID,
+            &address,
+            0,
+            nil,
+            &size
+        ) == noErr,
+        size >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return 0
+        }
+
+        var storage = [UInt8](repeating: 0, count: Int(size))
+        return storage.withUnsafeMutableBytes { bytes in
+            guard let baseAddress = bytes.baseAddress else { return 0 }
+            let list = baseAddress.assumingMemoryBound(
+                to: AudioBufferList.self
+            )
+            guard AudioObjectGetPropertyData(
+                deviceID,
+                &address,
+                0,
+                nil,
+                &size,
+                list
+            ) == noErr else {
+                return 0
+            }
+            return UnsafeMutableAudioBufferListPointer(list).reduce(0) {
+                $0 + $1.mNumberChannels
+            }
+        }
     }
 
     private static func hasOutputStreams(_ deviceID: AudioObjectID) -> Bool {

@@ -32,6 +32,10 @@
   <a href="docs/11-post-v0.4-product-roadmap.md">后续路线图</a>
 </p>
 
+> 开发中的公开 Beta 候选为 `0.6.0 (35)`；设备保护、睡眠恢复和真实触控板
+> 门禁已经完成，Developer ID 签名与公证仍待补齐。当前可下载的稳定内测包仍是 `0.5.0 (26)`。进度见
+> [公开 Beta 就绪清单](docs/12-public-beta-readiness.md)。
+
 ---
 
 ## Voice Contro1 是什么

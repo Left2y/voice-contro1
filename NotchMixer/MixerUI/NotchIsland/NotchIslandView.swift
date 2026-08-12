@@ -1,5 +1,40 @@
 import SwiftUI
 
+enum NotchIslandCollapsedHeaderLayout {
+    static func headerWidth(
+        compactChromeSize: CGSize,
+        centerWidth: CGFloat
+    ) -> CGFloat {
+        let inset = NotchIslandShape.hostingHorizontalInset(
+            for: compactChromeSize
+        )
+        return max(
+            compactChromeSize.width - inset * 2,
+            centerWidth
+        )
+    }
+
+    static func sideSlotWidth(
+        headerWidth: CGFloat,
+        centerWidth: CGFloat
+    ) -> CGFloat {
+        max((headerWidth - centerWidth) / 2, 0)
+    }
+
+    static func frame(
+        inside containerFrame: CGRect,
+        headerWidth: CGFloat,
+        height: CGFloat
+    ) -> CGRect {
+        CGRect(
+            x: containerFrame.midX - headerWidth / 2,
+            y: containerFrame.maxY - height,
+            width: headerWidth,
+            height: height
+        )
+    }
+}
+
 enum AppAccentPalette {
     static let colors: [Color] = [
         Color(red: 0.35, green: 0.86, blue: 0.72),
@@ -111,19 +146,30 @@ struct NotchIslandView: View {
             expandedContent
         } else {
             Button(action: presentation.expand) {
-                Group {
-                    if renderedContentMode == .compact {
-                        compactContent
-                    } else {
-                        peekContent
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
+                Color.clear
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: .top
+                    )
+                    .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
             .buttonStyle(.plain)
+            .frame(
+                maxWidth: .infinity,
+                maxHeight: .infinity,
+                alignment: .top
+            )
+            .contentShape(Rectangle())
+            .overlay(alignment: .top) {
+                collapsedContent
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: .top
+                    )
+                    .allowsHitTesting(false)
+            }
             .accessibilityLabel(
                 "展开 Voice Contro1，当前有 \(mixer.runningOutputCount) 个应用发声"
             )
@@ -133,24 +179,33 @@ struct NotchIslandView: View {
     private func stageContent(for mode: NotchIslandPresentation.Mode) {
         var transaction = Transaction()
         transaction.animation = nil
+        transaction.disablesAnimations = true
         withTransaction(transaction) {
             renderedContentMode = mode
         }
     }
 
-    private var compactContent: some View {
-        topBand(
-            leading: AnyView(
-                AudioReactiveWaveform(
-                    mixer: mixer,
-                    accent: accent,
-                    size: CGSize(width: 36, height: 22)
-                )
-            ),
-            trailing: AnyView(compactStatus),
-            horizontalPadding: 0,
-            outward: true
-        )
+    private var collapsedContent: some View {
+        Color.clear
+            .overlay(alignment: .top) {
+                if renderedContentMode == .peek {
+                    peekDetails
+                        .offset(y: collapsedHeaderHeight)
+                }
+            }
+            .overlay(alignment: .top) {
+                // Keep this exact view identity in compact and peek. Replacing
+                // it used to restart the audio monitor, shrink the pixel
+                // matrix, and move both status items while the shell opened.
+                // The visual tree is outside the Button label too: adding the
+                // 62-point preview must never change the label's ideal height
+                // and make AppKit centre/crop this top band.
+                collapsedTopBand
+                    .transaction { transaction in
+                        transaction.animation = nil
+                        transaction.disablesAnimations = true
+                    }
+            }
     }
 
     private var compactStatus: some View {
@@ -169,52 +224,106 @@ struct NotchIslandView: View {
         }
     }
 
-    private var peekContent: some View {
-        VStack(spacing: 0) {
-            topBand(
-                leading: AnyView(
-                    HStack(spacing: 6) {
-                        AudioReactiveWaveform(
-                            mixer: mixer,
-                            accent: accent,
-                            size: CGSize(width: 19, height: 16)
-                        )
-                        Text("VOICE")
-                            .font(.system(size: 9, weight: .bold, design: .rounded))
-                            .tracking(0.8)
-                    }
-                    .foregroundStyle(accent)
-                ),
-                trailing: AnyView(compactStatus)
+    private var collapsedTopBand: some View {
+        let centerWidth = collapsedHeaderCenterWidth
+        let headerWidth = NotchIslandCollapsedHeaderLayout.headerWidth(
+            compactChromeSize: presentation.size(for: .compact),
+            centerWidth: centerWidth
+        )
+        let sideWidth = NotchIslandCollapsedHeaderLayout.sideSlotWidth(
+            headerWidth: headerWidth,
+            centerWidth: centerWidth
+        )
+
+        return HStack(spacing: 0) {
+            AudioReactiveWaveform(
+                mixer: mixer,
+                accent: accent,
+                size: CGSize(width: 36, height: 22)
             )
+            .frame(width: sideWidth, alignment: .leading)
 
-            HStack(spacing: 10) {
-                HStack(spacing: -5) {
-                    ForEach(Array(mixer.visibleChannels.prefix(4))) { channel in
-                        AppIconView(channel: channel, size: 24)
-                            .background(Circle().fill(Color.black))
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(peekTitle)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text(mixer.outputDeviceName)
-                        .font(.system(size: 9, weight: .medium, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.45))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.4))
+            if presentation.geometry.hasPhysicalNotch {
+                Color.clear
+                    .frame(width: centerWidth)
+                    .accessibilityHidden(true)
+            } else {
+                Text("VOICE CONTRO1")
+                    .font(
+                        .system(
+                            size: 9,
+                            weight: .bold,
+                            design: .rounded
+                        )
+                    )
+                    .tracking(0.8)
+                    .foregroundStyle(.white.opacity(0.74))
+                    .frame(width: centerWidth)
             }
-            .padding(.horizontal, 18)
-            .frame(height: 62)
+
+            compactStatus
+                .frame(width: sideWidth, alignment: .trailing)
         }
+        .frame(width: headerWidth)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .frame(height: collapsedHeaderHeight)
+    }
+
+    private var peekDetails: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: -5) {
+                ForEach(Array(mixer.visibleChannels.prefix(4))) { channel in
+                    AppIconView(channel: channel, size: 24)
+                        .background(Circle().fill(Color.black))
+                        .clipShape(
+                            RoundedRectangle(
+                                cornerRadius: 6,
+                                style: .continuous
+                            )
+                        )
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(peekTitle)
+                    .font(
+                        .system(
+                            size: 12,
+                            weight: .semibold,
+                            design: .rounded
+                        )
+                    )
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(mixer.outputDeviceName)
+                    .font(
+                        .system(
+                            size: 9,
+                            weight: .medium,
+                            design: .rounded
+                        )
+                    )
+                    .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.white.opacity(0.4))
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 62)
+    }
+
+    private var collapsedHeaderCenterWidth: CGFloat {
+        if presentation.geometry.hasPhysicalNotch {
+            return presentation.geometry.notchWidth
+        }
+        return 104
+    }
+
+    private var collapsedHeaderHeight: CGFloat {
+        max(presentation.geometry.notchHeight, 28)
     }
 
     private var expandedContent: some View {
@@ -276,6 +385,16 @@ struct NotchIslandView: View {
                 .frame(height: 1)
                 .padding(.horizontal, 2)
 
+            if let issue = mixer.surfaceIssue,
+               !issue.replacesChannelContent {
+                MixerIssueBanner(
+                    issue: issue,
+                    onDismiss: mixer.dismissSurfaceIssue
+                )
+                .padding(.horizontal, 2)
+                .padding(.top, 9)
+            }
+
             channelList
 
             Rectangle()
@@ -289,11 +408,12 @@ struct NotchIslandView: View {
 
     @ViewBuilder
     private var channelList: some View {
-        if let message = mixer.errorMessage {
+        if let issue = mixer.surfaceIssue,
+           issue.replacesChannelContent {
             islandEmptyState(
-                symbol: "exclamationmark.triangle.fill",
-                title: "读取音频应用失败",
-                detail: message
+                symbol: issue.systemImageName,
+                title: issue.title,
+                detail: issue.message
             )
         } else if mixer.visibleChannels.isEmpty {
             islandEmptyState(
@@ -351,6 +471,7 @@ struct NotchIslandView: View {
                 currentUID: mixer.outputDeviceUID,
                 currentName: mixer.outputDeviceName,
                 currentKind: mixer.outputDeviceKind,
+                currentSupport: mixer.outputDeviceControlSupport,
                 onSelect: mixer.selectOutputDevice
             )
             .equatable()
@@ -547,16 +668,18 @@ private struct ChannelRowView: View {
                 .frame(height: 30)
             }
 
-            if case .failed = control.health {
+            if case let .failed(failure) = control.health {
                 HStack(spacing: 12) {
                     Spacer()
                     Button("重试") { mixer.retry(channel) }
                         .buttonStyle(.plain)
                         .foregroundStyle(accent)
                         .disabled(!mixer.canRetry(channel))
-                    Button("权限设置") { mixer.openAudioCaptureSettings() }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.white.opacity(0.58))
+                    if failure.offersPermissionSettings {
+                        Button("权限设置") { mixer.openAudioCaptureSettings() }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.white.opacity(0.58))
+                    }
                     Button("保持原声") { mixer.restoreNative(channel) }
                         .buttonStyle(.plain)
                         .foregroundStyle(.white.opacity(0.58))
@@ -597,7 +720,7 @@ private struct ChannelRowView: View {
         case .starting: "正在接管"
         case .active: "独立控制"
         case .recovering: "正在恢复"
-        case let .failed(message): message
+        case let .failed(failure): failure.message
         }
     }
 

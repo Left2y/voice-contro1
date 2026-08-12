@@ -5,9 +5,11 @@ REAL_APP_INTEGRATION_SCHEME := NotchMixerRealAppIntegration
 DESTINATION := platform=macOS
 RELEASE_DERIVED_DATA := .build/ReleaseDerivedData
 APP_NAME := Voice Contro1
-LOCAL_APP := $(abspath ../$(APP_NAME).app)
+LOCAL_APP := $(realpath ..)/$(APP_NAME).app
+APP_VERSION := $(shell sed -n 's/^    MARKETING_VERSION: //p' project.yml)
+APP_BUILD := $(shell sed -n 's/^    CURRENT_PROJECT_VERSION: //p' project.yml)
 
-.PHONY: project build release install-local test integration-test real-app-test clean
+.PHONY: project build release install-local verify-local verify-public-beta test integration-test real-app-test clean
 
 project:
 	xcodegen generate
@@ -29,6 +31,14 @@ release: project
 install-local: release
 	ditto '$(RELEASE_DERIVED_DATA)/Build/Products/Release/$(APP_NAME).app' '$(LOCAL_APP)'
 	./scripts/sign-local.sh '$(LOCAL_APP)'
+
+verify-local:
+	./scripts/verify-release-app.sh '$(LOCAL_APP)' --allow-local \
+		--version '$(APP_VERSION)' --build '$(APP_BUILD)'
+
+verify-public-beta:
+	./scripts/verify-release-app.sh '$(LOCAL_APP)' \
+		--version '$(APP_VERSION)' --build '$(APP_BUILD)'
 
 test: project
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination '$(DESTINATION)' test

@@ -14,6 +14,7 @@ struct OutputDeviceMenu: View, @MainActor Equatable {
     let currentUID: String?
     let currentName: String
     let currentKind: HALAudioOutputDevice.Kind
+    let currentSupport: HALAudioOutputDevice.IndependentControlSupport
     let onSelect: (String) -> Void
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -21,6 +22,7 @@ struct OutputDeviceMenu: View, @MainActor Equatable {
             && lhs.currentUID == rhs.currentUID
             && lhs.currentName == rhs.currentName
             && lhs.currentKind == rhs.currentKind
+            && lhs.currentSupport == rhs.currentSupport
     }
 
     var body: some View {
@@ -29,6 +31,7 @@ struct OutputDeviceMenu: View, @MainActor Equatable {
             currentUID: currentUID,
             currentName: currentName,
             currentKind: currentKind,
+            currentSupport: currentSupport,
             onSelect: onSelect
         )
         // The NSViewRepresentable is the NSPopUpButton itself. Its complete
@@ -48,6 +51,7 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
     let currentUID: String?
     let currentName: String
     let currentKind: HALAudioOutputDevice.Kind
+    let currentSupport: HALAudioOutputDevice.IndependentControlSupport
     let onSelect: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -80,6 +84,7 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
             currentUID: currentUID,
             currentName: currentName,
             currentKind: currentKind,
+            currentSupport: currentSupport,
             to: button
         )
         return button
@@ -92,6 +97,7 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
             currentUID: currentUID,
             currentName: currentName,
             currentKind: currentKind,
+            currentSupport: currentSupport,
             to: button
         )
     }
@@ -103,6 +109,7 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
             let currentUID: String?
             let currentName: String
             let currentKind: HALAudioOutputDevice.Kind
+            let currentSupport: HALAudioOutputDevice.IndependentControlSupport
         }
 
         var onSelect: (String) -> Void
@@ -117,13 +124,15 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
             currentUID: String?,
             currentName: String,
             currentKind: HALAudioOutputDevice.Kind,
+            currentSupport: HALAudioOutputDevice.IndependentControlSupport,
             to button: NSPopUpButton
         ) {
             let next = Configuration(
                 devices: devices,
                 currentUID: currentUID,
                 currentName: currentName,
-                currentKind: currentKind
+                currentKind: currentKind,
+                currentSupport: currentSupport
             )
             guard next != configuration else { return }
             configuration = next
@@ -137,6 +146,7 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
                     name: currentName,
                     uid: currentUID,
                     kind: currentKind,
+                    support: currentSupport,
                     to: button
                 )
             }
@@ -145,6 +155,7 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
                     name: device.name,
                     uid: device.uid,
                     kind: device.kind,
+                    support: device.independentControlSupport,
                     to: button
                 )
             }
@@ -160,6 +171,11 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
             button.setAccessibilityLabel(
                 "选择播放设备，当前为 \(currentName)"
             )
+            if let reason = currentSupport.reason {
+                button.setAccessibilityValue("仅系统原声。\(reason)")
+            } else {
+                button.setAccessibilityValue("支持分应用音量")
+            }
             button.toolTip = "选择系统输出设备"
         }
 
@@ -176,16 +192,78 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
             name: String,
             uid: String?,
             kind: HALAudioOutputDevice.Kind,
+            support: HALAudioOutputDevice.IndependentControlSupport = .supported,
             to button: NSPopUpButton
         ) {
-            button.addItem(withTitle: name)
+            let title = support.isSupported ? name : "\(name) · 仅原声"
+            button.addItem(withTitle: title)
             guard let item = button.lastItem else { return }
             item.representedObject = uid
+            item.toolTip = support.reason
             item.image = NSImage(
                 systemSymbolName: kind.systemImageName,
                 accessibilityDescription: nil
             )
             item.image?.isTemplate = true
+        }
+    }
+}
+
+/// Non-blocking recovery feedback shared by the notch and status-bar
+/// surfaces. Device warnings must stay inside the visible opaque content and
+/// must never replace or overlay native sliders and menus.
+struct MixerIssueBanner: View {
+    let issue: MixerSurfaceIssue
+    let onDismiss: (() -> Void)?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: issue.systemImageName)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 18, height: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(issue.title)
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.88))
+                Text(issue.message)
+                    .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.52))
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 6)
+
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white.opacity(0.42))
+                .accessibilityLabel("关闭提示")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(tint.opacity(0.18), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var tint: Color {
+        switch issue.kind {
+        case .discovery, .outputDeviceSwitch:
+            .orange
+        case .outputCompatibility:
+            Color(red: 0.35, green: 0.86, blue: 0.72)
         }
     }
 }

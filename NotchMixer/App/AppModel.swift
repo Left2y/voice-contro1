@@ -72,12 +72,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var channels: [AppChannelSnapshot] = []
     @Published private(set) var controls: [String: MixerChannelControl] = [:]
     @Published private(set) var lastUpdatedAt: Date?
-    @Published private(set) var errorMessage: String?
+    @Published private(set) var surfaceIssue: MixerSurfaceIssue?
+    @Published private(set) var audioCaptureAccessState: AudioCaptureAccessState = .unknown
     @Published private(set) var outputDeviceName: String = "系统默认输出"
     @Published private(set) var outputDeviceUID: String?
     @Published private(set) var outputDeviceKind: HALAudioOutputDevice.Kind = .speaker
+    @Published private(set) var outputDeviceControlSupport:
+        HALAudioOutputDevice.IndependentControlSupport = .supported
     @Published private(set) var availableOutputDevices: [HALAudioOutputDevice.Snapshot] = []
     @Published private(set) var scenes: [MixerScene] = []
+    @Published private(set) var isSystemSuspended = false
 
     private static let channelStartTimeout: Duration = .seconds(30)
 
@@ -134,6 +138,13 @@ final class AppModel: ObservableObject {
 
     var hasRunningOutput: Bool {
         channels.contains(where: \.isRunningOutput)
+    }
+
+    /// Compatibility shim for diagnostics and older tests. New UI must use
+    /// `surfaceIssue` so an output-device warning never replaces the app list
+    /// with an unrelated discovery error state.
+    var errorMessage: String? {
+        surfaceIssue?.message
     }
 
     var runningOutputCount: Int {
@@ -245,13 +256,20 @@ final class AppModel: ObservableObject {
 
     func selectOutputDevice(_ uid: String) {
         guard uid != outputDeviceUID else {
-            errorMessage = nil
+            if surfaceIssue?.kind == .outputDeviceSwitch {
+                surfaceIssue = nil
+            }
+            reconcileOutputCompatibilityIssue()
             return
         }
 
         let status = outputDevices.select(uid: uid)
         guard status == noErr else {
-            errorMessage = "无法切换输出设备（OSStatus \(status)）。"
+            surfaceIssue = MixerSurfaceIssue(
+                kind: .outputDeviceSwitch,
+                title: "播放设备切换失败",
+                message: "系统保留在上一个输出设备（OSStatus \(status)）。"
+            )
             Diagnostics.recovery.error(
                 "Failed to select output device \(uid, privacy: .public): \(status, privacy: .public)"
             )
@@ -264,10 +282,14 @@ final class AppModel: ObservableObject {
         // notification is coalesced while the shared graph is active.
         updateOutputDevices()
         scheduleTopologyRebuild()
-        errorMessage = nil
         Diagnostics.recovery.notice(
             "Selected output device \(uid, privacy: .public)"
         )
+    }
+
+    func dismissSurfaceIssue() {
+        guard surfaceIssue?.kind != .discovery else { return }
+        surfaceIssue = nil
     }
 
     func openAudioCaptureSettings() {
@@ -381,6 +403,9 @@ final class AppModel: ObservableObject {
             let processes = try discovery.discoverProcesses()
             let projectedChannels = AppChannelProjector.project(processes)
             channels = projectedChannels
+            if surfaceIssue?.kind == .discovery {
+                surfaceIssue = nil
+            }
             updateOutputDevices()
             updateRecentUsage(for: projectedChannels)
             initializeControls(for: projectedChannels)
@@ -388,12 +413,15 @@ final class AppModel: ObservableObject {
                 reconcileActiveChannels(with: projectedChannels)
             }
             lastUpdatedAt = Date()
-            errorMessage = nil
             Diagnostics.discovery.info(
                 "Refreshed process list: \(processes.count, privacy: .public) processes, \(self.channels.count, privacy: .public) logical apps"
             )
         } catch {
-            errorMessage = error.localizedDescription
+            surfaceIssue = MixerSurfaceIssue(
+                kind: .discovery,
+                title: "读取音频应用失败",
+                message: error.localizedDescription
+            )
             Diagnostics.discovery.error("Process discovery failed: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -567,6 +595,31 @@ final class AppModel: ObservableObject {
         )
     }
 
+    func prepareForSystemSleep() {
+        guard !isSystemSuspended else { return }
+        isSystemSuspended = true
+        processRefreshTask?.cancel()
+        processRefreshTask = nil
+        topologyRebuildTask?.cancel()
+        topologyRebuildTask = nil
+        visualRefreshCoordinator.suspend(.systemSleep)
+        stopAllAudioPreservingPreferences()
+        Diagnostics.recovery.notice(
+            "Prepared audio graph for system sleep"
+        )
+    }
+
+    func resumeAfterSystemWake() {
+        guard isSystemSuspended else { return }
+        isSystemSuspended = false
+        visualRefreshCoordinator.resume(.systemSleep)
+        refresh()
+        scheduleTopologyRebuild()
+        Diagnostics.recovery.notice(
+            "Scheduled audio graph recovery after system wake"
+        )
+    }
+
     func diagnosticsReport() -> String {
         let channelLines = channels.map { channel in
             let control = control(for: channel)
@@ -583,6 +636,10 @@ final class AppModel: ObservableObject {
             "Voice Contro1 diagnostics",
             "generated=\(Date().ISO8601Format())",
             "outputDevice=\(outputDeviceName)",
+            "outputDeviceIndependentControl=\(outputDeviceControlSupport.isSupported)",
+            "audioCaptureAccess=\(audioCaptureAccessState)",
+            "systemSuspended=\(isSystemSuspended)",
+            "surfaceIssue=\(surfaceIssue.map { String(describing: $0.kind) } ?? "none")",
             "activeChannels=\(activeChannels.count)",
             "pendingStarts=\(pendingStarts.count)",
             "visibleProcesses=\(channels.count)",
@@ -626,6 +683,25 @@ final class AppModel: ObservableObject {
 
     private func activate(_ channel: AppChannelSnapshot, recoveryAttempts: Int = 0) {
         guard !channel.processObjectIDs.isEmpty else { return }
+        guard !isSystemSuspended else { return }
+        guard outputDeviceControlSupport.isSupported else {
+            let reason = outputDeviceControlSupport.reason
+                ?? "当前输出设备暂不支持分应用音量控制。"
+            var control = control(for: channel)
+            control.peak = 0
+            control.health = .failed(
+                MixerChannelFailure(
+                    kind: .unsupportedOutput,
+                    message: "\(reason) 已保持系统原声。"
+                )
+            )
+            controls[channel.id] = control
+            disableAutoRestore(for: channel.id)
+            Diagnostics.engine.notice(
+                "Skipped unsupported output device for channel \(channel.id, privacy: .public)"
+            )
+            return
+        }
         if stoppingChannels[channel.id] != nil {
             queuedActivations[channel.id] = QueuedChannelActivation(
                 channel: channel,
@@ -645,6 +721,9 @@ final class AppModel: ObservableObject {
         let worker = AudioChannelWorker(graph: audioGraph, channelID: channel.id)
         let pending = PendingChannelStart(worker: worker)
         pendingStarts[channel.id] = pending
+        if audioCaptureAccessState != .available {
+            audioCaptureAccessState = .requesting
+        }
 
         pending.startTask = Task { [weak self, pending] in
             do {
@@ -672,7 +751,7 @@ final class AppModel: ObservableObject {
                 self?.finishFailedStart(
                     channelID: channel.id,
                     token: pending.token,
-                    message: error.localizedDescription
+                    failure: MixerChannelFailure.from(error)
                 )
             }
         }
@@ -731,12 +810,17 @@ final class AppModel: ObservableObject {
         var control = latestControl
         control.health = .active
         controls[channel.id] = control
+        audioCaptureAccessState = .available
         suspendedAutoRestoreIDs.remove(channel.id)
         persist(control, enabled: true, for: channel.id)
         Diagnostics.engine.notice("Started audio channel: \(channel.id, privacy: .public)")
     }
 
-    private func finishFailedStart(channelID: String, token: UUID, message: String) {
+    private func finishFailedStart(
+        channelID: String,
+        token: UUID,
+        failure: MixerChannelFailure
+    ) {
         guard let pending = pendingStarts[channelID], pending.token == token else { return }
         pending.timeoutTask?.cancel()
         pendingStarts.removeValue(forKey: channelID)
@@ -745,14 +829,21 @@ final class AppModel: ObservableObject {
         var control = controls[channelID] ?? .native
         control.peak = 0
         if pending.timedOut {
-            control.health = .failed("启动超时，已恢复原声，可重试。")
+            control.health = .failed(.timeout(
+                message: "启动超时，已恢复原声，可重试。"
+            ))
         } else {
-            control.health = .failed(message)
+            control.health = .failed(failure)
+        }
+        if failure.kind == .permission {
+            audioCaptureAccessState = .needsReview
+        } else if audioCaptureAccessState == .requesting {
+            audioCaptureAccessState = .unknown
         }
         controls[channelID] = control
         disableAutoRestore(for: channelID)
         Diagnostics.engine.error(
-            "Failed to start audio channel \(channelID, privacy: .public): \(message, privacy: .public)"
+            "Failed to start audio channel \(channelID, privacy: .public): \(failure.message, privacy: .public)"
         )
     }
 
@@ -763,7 +854,9 @@ final class AppModel: ObservableObject {
 
         guard pending.timedOut, !pending.cancelled else { return }
         var control = controls[channelID] ?? .native
-        control.health = .failed("启动超时，已恢复原声，可重试。")
+        control.health = .failed(.timeout(
+            message: "启动超时，已恢复原声，可重试。"
+        ))
         control.peak = 0
         controls[channelID] = control
         Diagnostics.recovery.notice(
@@ -777,7 +870,12 @@ final class AppModel: ObservableObject {
         pending.startTask?.cancel()
 
         var control = controls[channelID] ?? .native
-        control.health = .failed("启动超时，正在后台安全清理；原声保持不变。")
+        control.health = .failed(.timeout(
+            message: "启动超时，正在后台安全清理；原声保持不变。"
+        ))
+        if audioCaptureAccessState == .requesting {
+            audioCaptureAccessState = .unknown
+        }
         control.peak = 0
         controls[channelID] = control
         disableAutoRestore(for: channelID)
@@ -791,6 +889,10 @@ final class AppModel: ObservableObject {
         pending.cancelled = true
         pending.startTask?.cancel()
         pending.timeoutTask?.cancel()
+        if audioCaptureAccessState == .requesting,
+           !pendingStarts.values.contains(where: { !$0.cancelled }) {
+            audioCaptureAccessState = .unknown
+        }
         if restoreNative {
             controls[channelID] = .native
         }
@@ -887,7 +989,10 @@ final class AppModel: ObservableObject {
         outputDeviceName = current?.name ?? "系统默认输出"
         outputDeviceUID = current?.uid
         outputDeviceKind = current?.kind ?? .speaker
+        outputDeviceControlSupport = current?.independentControlSupport
+            ?? .unavailable(reason: "无法读取当前输出设备能力。")
         availableOutputDevices = outputDevices.available()
+        reconcileOutputCompatibilityIssue()
 
         guard previousUID != nil, previousUID != outputDeviceUID else { return }
         for channel in channels {
@@ -897,6 +1002,25 @@ final class AppModel: ObservableObject {
             control.volume = deviceControl.volume
             control.isMuted = deviceControl.isMuted
             controls[channel.id] = control
+        }
+    }
+
+    private func reconcileOutputCompatibilityIssue() {
+        switch outputDeviceControlSupport {
+        case .supported:
+            if surfaceIssue?.kind == .outputCompatibility {
+                surfaceIssue = nil
+            }
+        case let .unavailable(reason):
+            guard surfaceIssue?.kind != .discovery,
+                  surfaceIssue?.kind != .outputDeviceSwitch else {
+                return
+            }
+            surfaceIssue = MixerSurfaceIssue(
+                kind: .outputCompatibility,
+                title: "当前设备仅支持系统原声",
+                message: reason
+            )
         }
     }
 
@@ -1086,7 +1210,9 @@ final class AppModel: ObservableObject {
             guard active.stalledPollCount >= 3, let channel = channelsByID[channelID] else { continue }
             if active.recoveryAttempts >= 2 {
                 stopChannel(channelID, gracefully: false, updateControl: false)
-                control.health = .failed("音频回调持续停滞，已恢复原声。")
+                control.health = .failed(.stalled(
+                    message: "音频回调持续停滞，已恢复原声。"
+                ))
                 control.peak = 0
                 controls[channelID] = control
                 disableAutoRestore(for: channelID)
@@ -1287,7 +1413,7 @@ private extension MixerChannelHealth {
         case .starting: "starting"
         case .active: "active"
         case .recovering: "recovering"
-        case let .failed(message): "failed(\(message))"
+        case let .failed(failure): "failed(\(failure.kind): \(failure.message))"
         }
     }
 }

@@ -126,6 +126,94 @@ final class AudioTapIntegrationTests: XCTestCase {
         XCTAssertTrue(secondPlayer.isRunning)
     }
 
+    func testDistinctSourceAmplitudesStayBoundToTheirOwnRoutes() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["NOTCHMIXER_RUN_AUDIO_INTEGRATION"] == "1",
+            "Set NOTCHMIXER_RUN_AUDIO_INTEGRATION=1 to run the permission-gated hardware test."
+        )
+
+        let quietToneURL = FileManager.default.temporaryDirectory
+            .appending(path: "NotchMixer-Quiet-\(UUID().uuidString).caf")
+        let loudToneURL = FileManager.default.temporaryDirectory
+            .appending(path: "NotchMixer-Loud-\(UUID().uuidString).caf")
+        defer {
+            try? FileManager.default.removeItem(at: quietToneURL)
+            try? FileManager.default.removeItem(at: loudToneURL)
+        }
+        try writeTone(
+            to: quietToneURL,
+            duration: 30,
+            frequency: 697,
+            amplitude: 0.18
+        )
+        try writeTone(
+            to: loudToneURL,
+            duration: 30,
+            frequency: 1_337,
+            amplitude: 0.72
+        )
+
+        let quietPlayer = try startPlayer(url: quietToneURL)
+        let loudPlayer = try startPlayer(url: loudToneURL)
+        defer {
+            if quietPlayer.isRunning { quietPlayer.terminate() }
+            if loudPlayer.isRunning { loudPlayer.terminate() }
+        }
+
+        let quietProcessID = try waitForAudioProcessObjectID(
+            pid: quietPlayer.processIdentifier
+        )
+        let loudProcessID = try waitForAudioProcessObjectID(
+            pid: loudPlayer.processIdentifier
+        )
+        let graph = NMAudioGraphEngine()
+        defer { graph.stopImmediately() }
+
+        try graph.addChannel(
+            channelID: "integration.quiet",
+            processObjectIDs: [NSNumber(value: quietProcessID)],
+            volume: 1,
+            muted: false
+        )
+        try graph.addChannel(
+            channelID: "integration.loud",
+            processObjectIDs: [NSNumber(value: loudProcessID)],
+            volume: 1,
+            muted: false
+        )
+
+        let quietMetrics = try waitForAudioCallbacks(
+            graph: graph,
+            channelID: "integration.quiet"
+        )
+        let loudMetrics = try waitForAudioCallbacks(
+            graph: graph,
+            channelID: "integration.loud"
+        )
+        XCTAssertGreaterThan(
+            loudMetrics.inputPeak,
+            quietMetrics.inputPeak * 3,
+            "Each waveform meter must remain attached to its source route."
+        )
+        XCTAssertEqual(quietMetrics.invalidSampleCount, 0)
+        XCTAssertEqual(loudMetrics.invalidSampleCount, 0)
+
+        graph.removeChannel(
+            channelID: "integration.quiet",
+            gracefully: true
+        )
+        let loudAfterRemoval = try waitForAudioMetrics(
+            graph: graph,
+            channelID: "integration.loud"
+        ) { candidate in
+            candidate.callbackCount > loudMetrics.callbackCount + 4
+                && candidate.inputPeak > 0.5
+        }
+        XCTAssertGreaterThan(loudAfterRemoval.inputPeak, 0.5)
+        XCTAssertEqual(loudAfterRemoval.invalidSampleCount, 0)
+        XCTAssertTrue(loudPlayer.isRunning)
+    }
+
     func testSixtySecondSoakMaintainsHeartbeatAndValidSamples() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["NOTCHMIXER_RUN_AUDIO_INTEGRATION"] == "1",
@@ -264,7 +352,12 @@ final class AudioTapIntegrationTests: XCTestCase {
         return player
     }
 
-    private func writeTone(to url: URL, duration: Double) throws {
+    private func writeTone(
+        to url: URL,
+        duration: Double,
+        frequency: Double = 440,
+        amplitude: Double = 0.5
+    ) throws {
         let sampleRate = 48_000.0
         let channelCount: AVAudioChannelCount = 2
         let format = try XCTUnwrap(AVAudioFormat(
@@ -282,7 +375,7 @@ final class AudioTapIntegrationTests: XCTestCase {
         let framesPerChunk: AVAudioFrameCount = 4_800
         let totalFrames = Int(sampleRate * duration)
         var writtenFrames = 0
-        let phaseStep = 2 * Double.pi * 440 / sampleRate
+        let phaseStep = 2 * Double.pi * frequency / sampleRate
         let phaseStepSine = sin(phaseStep)
         let phaseStepCosine = cos(phaseStep)
         var oscillatorSine = 0.0
@@ -297,7 +390,7 @@ final class AudioTapIntegrationTests: XCTestCase {
             buffer.frameLength = AVAudioFrameCount(frameCount)
             let channelData = try XCTUnwrap(buffer.floatChannelData)
             for frame in 0..<frameCount {
-                let sample = Float(oscillatorSine * 0.5)
+                let sample = Float(oscillatorSine * amplitude)
                 for channel in 0..<Int(channelCount) {
                     channelData[channel][frame] = sample
                 }

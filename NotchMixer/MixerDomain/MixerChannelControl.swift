@@ -1,11 +1,76 @@
 import Foundation
 
+enum AudioCaptureAccessState: Equatable, Sendable {
+    case unknown
+    case requesting
+    case available
+    case needsReview
+}
+
+struct MixerChannelFailure: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case permission
+        case unsupportedOutput
+        case timeout
+        case stalled
+        case engine
+    }
+
+    static let audioEngineErrorDomain = "com.cyleft.NotchMixer.AudioChannel"
+
+    let kind: Kind
+    let message: String
+
+    var offersPermissionSettings: Bool {
+        kind == .permission
+    }
+
+    static func from(_ error: any Error) -> MixerChannelFailure {
+        let error = error as NSError
+        guard error.domain == audioEngineErrorDomain else {
+            return MixerChannelFailure(
+                kind: .engine,
+                message: error.localizedDescription
+            )
+        }
+
+        // These values mirror EngineError in NMAudioChannelEngine.mm. Keep the
+        // public presentation typed even though Core Audio reaches Swift as
+        // NSError through the Objective-C bridge.
+        switch error.code {
+        case 4, 5, 6, 10:
+            return MixerChannelFailure(
+                kind: .unsupportedOutput,
+                message: error.localizedDescription
+            )
+        case 7:
+            return MixerChannelFailure(
+                kind: .permission,
+                message: "Voice Contro1 无法读取该应用的系统音频。请检查“录屏与系统录音”权限后重试。"
+            )
+        default:
+            return MixerChannelFailure(
+                kind: .engine,
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    static func timeout(message: String) -> MixerChannelFailure {
+        MixerChannelFailure(kind: .timeout, message: message)
+    }
+
+    static func stalled(message: String) -> MixerChannelFailure {
+        MixerChannelFailure(kind: .stalled, message: message)
+    }
+}
+
 enum MixerChannelHealth: Equatable, Sendable {
     case native
     case starting
     case active
     case recovering
-    case failed(String)
+    case failed(MixerChannelFailure)
 
     var isControlled: Bool {
         switch self {
@@ -13,6 +78,35 @@ enum MixerChannelHealth: Equatable, Sendable {
             true
         case .native, .failed:
             false
+        }
+    }
+}
+
+struct MixerSurfaceIssue: Equatable, Identifiable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case discovery
+        case outputDeviceSwitch
+        case outputCompatibility
+    }
+
+    let kind: Kind
+    let title: String
+    let message: String
+
+    var id: Kind { kind }
+
+    var replacesChannelContent: Bool {
+        kind == .discovery
+    }
+
+    var systemImageName: String {
+        switch kind {
+        case .discovery:
+            "exclamationmark.triangle.fill"
+        case .outputDeviceSwitch:
+            "speaker.slash.fill"
+        case .outputCompatibility:
+            "waveform.badge.exclamationmark"
         }
     }
 }

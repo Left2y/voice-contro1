@@ -132,6 +132,45 @@ final class NotchScreenGeometryTests: XCTestCase {
         XCTAssertFalse(NotchIslandHitRegion.contains(CGPoint(x: -1, y: 20), size: size))
     }
 
+    func testIslandShapeTracksReferenceCornerProportions() {
+        XCTAssertEqual(NotchIslandShape.topCurl, 7)
+
+        let compactBounds = CGRect(
+            origin: .zero,
+            size: CGSize(width: 317, height: 32)
+        )
+        let transitionBounds = CGRect(
+            origin: .zero,
+            size: CGSize(width: 400, height: 72)
+        )
+        let expandedBounds = CGRect(
+            origin: .zero,
+            size: CGSize(width: 496, height: 320)
+        )
+
+        let compactRadius = NotchIslandShape.bottomCornerRadius(
+            in: compactBounds
+        )
+        let transitionRadius = NotchIslandShape.bottomCornerRadius(
+            in: transitionBounds
+        )
+        let expandedRadius = NotchIslandShape.bottomCornerRadius(
+            in: expandedBounds
+        )
+
+        XCTAssertEqual(compactRadius, 12, accuracy: 0.001)
+        XCTAssertGreaterThan(transitionRadius, compactRadius)
+        XCTAssertLessThan(transitionRadius, expandedRadius)
+        XCTAssertEqual(expandedRadius, 22, accuracy: 0.001)
+        XCTAssertEqual(
+            NotchIslandShape.hostingHorizontalInset(
+                for: compactBounds.size
+            ),
+            20,
+            accuracy: 0.001
+        )
+    }
+
     func testIslandHitRegionCentersSurfaceInsideFixedWindow() {
         let container = CGSize(width: 500, height: 480)
         let surface = CGSize(width: 300, height: 32)
@@ -241,6 +280,33 @@ final class NotchIslandPresentationTests: XCTestCase {
             )
         )
         XCTAssertEqual(NotchIslandMotionPolicy.duration, 0.24)
+    }
+
+    func testMotionCurveIsMonotonicAndDoesNotOvershoot() {
+        XCTAssertEqual(
+            NotchIslandMotionPolicy.easedProgress(0),
+            0,
+            accuracy: 0.000_1
+        )
+        XCTAssertEqual(
+            NotchIslandMotionPolicy.easedProgress(1),
+            1,
+            accuracy: 0.000_1
+        )
+        XCTAssertGreaterThan(
+            NotchIslandMotionPolicy.easedProgress(0.25),
+            0.25,
+            "The configured curve should ease out quickly"
+        )
+
+        var previous: CGFloat = 0
+        for sample in 0...100 {
+            let progress = CGFloat(sample) / 100
+            let eased = NotchIslandMotionPolicy.easedProgress(progress)
+            XCTAssertGreaterThanOrEqual(eased, previous)
+            XCTAssertLessThanOrEqual(eased, 1)
+            previous = eased
+        }
     }
 
     func testHostingViewOwnsItsClippedSafeRectangle() {
@@ -430,6 +496,7 @@ final class NotchIslandPresentationTests: XCTestCase {
             XCTAssertLessThanOrEqual(size.height, window.height)
         }
     }
+
 }
 
 final class NotchIslandWindowPlacementTests: XCTestCase {
@@ -471,6 +538,78 @@ final class NotchIslandWindowPlacementTests: XCTestCase {
             )
             XCTAssertEqual(frame.midX, center)
         }
+    }
+
+    @MainActor
+    func testCollapsedHeaderDoesNotMoveWhenHoverOpensPeek() {
+        let geometry = NotchScreenGeometry(
+            notchWidth: 185,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+        let presentation = NotchIslandPresentation(geometry: geometry)
+        let center: CGFloat = 755.5
+        let screenTop: CGFloat = 982
+        let compactChromeFrame = NotchIslandWindowPlacement.frame(
+            notchCenterX: center,
+            screenTop: screenTop,
+            windowSize: presentation.size(for: .compact)
+        )
+        let peekChromeFrame = NotchIslandWindowPlacement.frame(
+            notchCenterX: center,
+            screenTop: screenTop,
+            windowSize: presentation.size(for: .peek)
+        )
+        let compactContentFrame = NotchIslandWindowPlacement.contentFrame(
+            inside: compactChromeFrame
+        )
+        let peekContentFrame = NotchIslandWindowPlacement.contentFrame(
+            inside: peekChromeFrame
+        )
+        let headerWidth = NotchIslandCollapsedHeaderLayout.headerWidth(
+            compactChromeSize: presentation.size(for: .compact),
+            centerWidth: geometry.notchWidth
+        )
+        let compactHeaderFrame = NotchIslandCollapsedHeaderLayout.frame(
+            inside: compactContentFrame,
+            headerWidth: headerWidth,
+            height: geometry.notchHeight
+        )
+        let peekHeaderFrame = NotchIslandCollapsedHeaderLayout.frame(
+            inside: peekContentFrame,
+            headerWidth: headerWidth,
+            height: geometry.notchHeight
+        )
+
+        XCTAssertEqual(compactHeaderFrame, peekHeaderFrame)
+        for sample in 0...60 {
+            let chromeFrame = NotchIslandMotionGeometry.chromeFrame(
+                from: compactChromeFrame,
+                to: peekChromeFrame,
+                progress: CGFloat(sample) / 60
+            )
+            let contentFrame = NotchIslandWindowPlacement.contentFrame(
+                inside: chromeFrame
+            )
+            let headerFrame = NotchIslandCollapsedHeaderLayout.frame(
+                inside: contentFrame,
+                headerWidth: headerWidth,
+                height: geometry.notchHeight
+            )
+            XCTAssertEqual(
+                headerFrame,
+                compactHeaderFrame,
+                "Header jittered at transition sample \(sample)"
+            )
+        }
+        XCTAssertGreaterThanOrEqual(
+            NotchIslandCollapsedHeaderLayout.sideSlotWidth(
+                headerWidth: headerWidth,
+                centerWidth: geometry.notchWidth
+            ),
+            36,
+            "The live pixel matrix must keep its full compact width"
+        )
     }
 
     @MainActor
@@ -589,6 +728,78 @@ final class NotchIslandWindowPlacementTests: XCTestCase {
             )
             for point in points {
                 XCTAssertTrue(shape.contains(point))
+            }
+        }
+    }
+
+    @MainActor
+    func testMotionFramesKeepInputRectangleInsideCurrentShell() {
+        let center: CGFloat = 755.5
+        let screenTop: CGFloat = 982
+        let start = NotchIslandWindowPlacement.frame(
+            notchCenterX: center,
+            screenTop: screenTop,
+            windowSize: CGSize(width: 303, height: 32)
+        )
+        let target = NotchIslandWindowPlacement.frame(
+            notchCenterX: center,
+            screenTop: screenTop,
+            windowSize: CGSize(width: 389, height: 94)
+        )
+
+        for sample in 0...24 {
+            let progress = CGFloat(sample) / 24
+            let chromeFrame = NotchIslandMotionGeometry.chromeFrame(
+                from: start,
+                to: target,
+                progress: progress
+            )
+            let contentFrame = NotchIslandWindowPlacement.contentFrame(
+                inside: chromeFrame
+            )
+            let localChrome = CGRect(
+                origin: .zero,
+                size: chromeFrame.size
+            )
+            let localContent = CGRect(
+                x: contentFrame.minX - chromeFrame.minX,
+                y: 0,
+                width: contentFrame.width,
+                height: contentFrame.height
+            )
+            let shape = NotchIslandShape().path(in: localChrome)
+            let points = [
+                CGPoint(
+                    x: localContent.minX + 0.5,
+                    y: localContent.minY + 0.5
+                ),
+                CGPoint(
+                    x: localContent.maxX - 0.5,
+                    y: localContent.minY + 0.5
+                ),
+                CGPoint(
+                    x: localContent.minX + 0.5,
+                    y: localContent.maxY - 0.5
+                ),
+                CGPoint(
+                    x: localContent.maxX - 0.5,
+                    y: localContent.maxY - 0.5
+                )
+            ]
+
+            XCTAssertEqual(chromeFrame.midX, center, accuracy: 0.001)
+            XCTAssertEqual(chromeFrame.maxY, screenTop, accuracy: 0.001)
+            XCTAssertEqual(
+                contentFrame.midX,
+                chromeFrame.midX,
+                accuracy: 0.001
+            )
+            XCTAssertEqual(contentFrame.height, chromeFrame.height)
+            for point in points {
+                XCTAssertTrue(
+                    shape.contains(point),
+                    "Input corner escaped at transition sample \(sample)"
+                )
             }
         }
     }
@@ -973,6 +1184,81 @@ final class NotchIslandWindowTests: XCTestCase {
         }
     }
 
+    func testHoverTransitionUsesLivePairedFramesUntilCompletion()
+        async throws {
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let geometry = NotchScreenGeometry(
+            notchWidth: 200,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+        let expectedCenter = screen.frame.midX
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let controller = NotchIslandWindowController(
+            mixer: model,
+            targetScreenProvider: { screen },
+            geometryResolver: { _ in geometry },
+            notchCenterResolver: { _ in expectedCenter },
+            reduceMotionProvider: { false }
+        )
+        defer { controller.invalidate() }
+
+        controller.show()
+        let compactFrame = controller.chromeWindow.frame
+        let peekFrame = NotchIslandWindowPlacement.frame(
+            notchCenterX: expectedCenter,
+            screenTop: screen.frame.maxY,
+            windowSize: controller.presentation.size(for: .peek)
+        )
+        controller.presentation.hoverChanged(true)
+        controller.window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(controller.chromeWindow.frame, compactFrame)
+        XCTAssertEqual(
+            controller.window.frame,
+            NotchIslandWindowPlacement.contentFrame(
+                inside: compactFrame
+            ),
+            "SwiftUI fitting size must not resize the input window ahead of chrome"
+        )
+        await Task.yield()
+        try await Task.sleep(for: .milliseconds(80))
+
+        let intermediateFrame = controller.chromeWindow.frame
+        XCTAssertTrue(controller.isFrameTransitionRunning)
+        XCTAssertEqual(
+            model.visualRefreshCoordinator.activeCompactMonitorCount,
+            1,
+            "Hover must keep one continuous pixel-wave monitor"
+        )
+        XCTAssertNotEqual(intermediateFrame, compactFrame)
+        XCTAssertNotEqual(intermediateFrame, peekFrame)
+        XCTAssertEqual(intermediateFrame.midX, expectedCenter, accuracy: 0.001)
+        XCTAssertEqual(
+            controller.window.frame,
+            NotchIslandWindowPlacement.contentFrame(
+                inside: intermediateFrame
+            )
+        )
+
+        // Cancel a synthetic hover-exit that AppKit may emit because XCTest's
+        // real pointer is outside this temporary top-of-screen window.
+        controller.presentation.hoverChanged(true)
+        try await Task.sleep(for: .milliseconds(220))
+        XCTAssertFalse(controller.isFrameTransitionRunning)
+        XCTAssertEqual(
+            model.visualRefreshCoordinator.activeCompactMonitorCount,
+            1
+        )
+        XCTAssertEqual(controller.chromeWindow.frame, peekFrame)
+        XCTAssertEqual(
+            controller.window.frame,
+            NotchIslandWindowPlacement.contentFrame(inside: peekFrame)
+        )
+    }
+
     func testPeekAndClickInSameTurnStartOnlyFinalGeometryTransition()
         throws {
         let screen = try XCTUnwrap(
@@ -1251,10 +1537,11 @@ final class NotchIslandWindowTests: XCTestCase {
             line: line
         )
 
-        guard let hostingView = controller.window.contentView
-            as? NotchIslandHostingView else {
+        guard let hostingView = controller.window.contentView?.subviews
+            .compactMap({ $0 as? NotchIslandHostingView })
+            .first else {
             XCTFail(
-                "The interactive window must keep its native hosting view",
+                "The fixed AppKit container must keep its native hosting view",
                 file: file,
                 line: line
             )

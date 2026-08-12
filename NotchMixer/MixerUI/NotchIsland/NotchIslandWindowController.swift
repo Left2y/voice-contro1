@@ -184,6 +184,11 @@ final class NotchIslandWindowController {
     private var isMenuTracking = false
     private var lastMenuTrackingEndedAt: TimeInterval?
     private var isShown = false
+    private let frameAnimator = NotchIslandFrameAnimator()
+
+    var isFrameTransitionRunning: Bool {
+        frameAnimator.isAnimating
+    }
 
     init(
         mixer: AppModel,
@@ -269,8 +274,20 @@ final class NotchIslandWindowController {
             rootView: NotchIslandView(mixer: mixer, presentation: presentation),
             presentation: presentation
         )
+        // Do not install NSHostingView as NSWindow's root content view.
+        // Its fitting size changes immediately when compact/peek/expanded
+        // SwiftUI content changes and AppKit can then resize a borderless
+        // window before our paired chrome/content frame transition begins.
+        // A plain AppKit container has no intrinsic size, so window geometry
+        // remains exclusively owned by `applyWindowFrame`.
+        let contentContainer = NSView(
+            frame: NSRect(origin: .zero, size: initialContentSize)
+        )
+        contentContainer.autoresizesSubviews = true
         host.autoresizingMask = [.width, .height]
-        window.contentView = host
+        host.frame = contentContainer.bounds
+        contentContainer.addSubview(host)
+        window.contentView = contentContainer
         window.onPrimaryMouseDown = { [weak self] in
             guard let self else { return }
             MixerPerformanceTrace.primaryMouseDown(
@@ -361,6 +378,7 @@ final class NotchIslandWindowController {
     }
 
     func invalidate() {
+        frameAnimator.cancel()
         focusDismissalTask?.cancel()
         focusDismissalTask = nil
         modeChangeTask?.cancel()
@@ -654,6 +672,7 @@ final class NotchIslandWindowController {
         completion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) -> Bool {
         guard let screen = targetScreenProvider() else {
+            frameAnimator.cancel()
             window.orderOut(nil)
             chromeWindow.orderOut(nil)
             completion?(false)
@@ -665,6 +684,7 @@ final class NotchIslandWindowController {
             geometry: geometry,
             isSessionLocked: isSessionLocked
         ) else {
+            frameAnimator.cancel()
             window.orderOut(nil)
             chromeWindow.orderOut(nil)
             completion?(false)
@@ -691,27 +711,27 @@ final class NotchIslandWindowController {
                     reduceMotion: reduceMotionProvider()
                 )
             if shouldAnimate {
+                frameAnimator.animate(
+                    chromeWindow: chromeWindow,
+                    contentWindow: window,
+                    to: chromeTargetFrame,
+                    duration: NotchIslandMotionPolicy.duration,
+                    completion: completion
+                )
+            } else {
+                frameAnimator.cancel()
                 NSAnimationContext.runAnimationGroup { context in
-                    context.duration =
-                        NotchIslandMotionPolicy.duration
-                    context.timingFunction =
-                        NotchIslandMotionPolicy.timingFunction
-                    chromeWindow.animator().setFrame(
+                    context.duration = 0
+                    context.allowsImplicitAnimation = false
+                    chromeWindow.setFrame(
                         chromeTargetFrame,
                         display: true
                     )
-                    window.animator().setFrame(
+                    window.setFrame(
                         contentTargetFrame,
                         display: true
                     )
-                } completionHandler: {
-                    Task { @MainActor in
-                        completion?(true)
-                    }
                 }
-            } else {
-                chromeWindow.setFrame(chromeTargetFrame, display: true)
-                window.setFrame(contentTargetFrame, display: true)
                 completion?(true)
             }
         } else {

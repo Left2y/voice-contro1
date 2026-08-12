@@ -183,6 +183,7 @@ final class AppModelTests: XCTestCase {
             currentUID: builtIn.uid,
             currentName: builtIn.name,
             currentKind: builtIn.kind,
+            currentSupport: builtIn.independentControlSupport,
             onSelect: { _ in }
         )
         let unrelatedRefresh = OutputDeviceMenu(
@@ -190,6 +191,7 @@ final class AppModelTests: XCTestCase {
             currentUID: builtIn.uid,
             currentName: builtIn.name,
             currentKind: builtIn.kind,
+            currentSupport: builtIn.independentControlSupport,
             onSelect: { _ in XCTFail("Equality must not invoke menu actions") }
         )
         let changedSelection = OutputDeviceMenu(
@@ -197,11 +199,21 @@ final class AppModelTests: XCTestCase {
             currentUID: "display",
             currentName: "U27U",
             currentKind: .display,
+            currentSupport: .supported,
+            onSelect: { _ in }
+        )
+        let changedCompatibility = OutputDeviceMenu(
+            devices: [builtIn],
+            currentUID: builtIn.uid,
+            currentName: builtIn.name,
+            currentKind: builtIn.kind,
+            currentSupport: .unavailable(reason: "仅原声"),
             onSelect: { _ in }
         )
 
         XCTAssertEqual(first, unrelatedRefresh)
         XCTAssertNotEqual(first, changedSelection)
+        XCTAssertNotEqual(first, changedCompatibility)
     }
 
     func testManualOutputSelectionRefreshesImmediatelyAndPreservesRouteOnFailure() {
@@ -249,6 +261,75 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(outputDevices.selectedUIDs, [display.uid, builtIn.uid])
         XCTAssertEqual(model.outputDeviceUID, display.uid)
         XCTAssertTrue(model.errorMessage?.contains("OSStatus -1") == true)
+        XCTAssertEqual(model.surfaceIssue?.kind, .outputDeviceSwitch)
+        XCTAssertFalse(model.surfaceIssue?.replacesChannelContent == true)
+    }
+
+    func testUnsupportedOutputDeviceKeepsChannelsVisibleAndExplainsNativeFallback() {
+        let device = HALAudioOutputDevice.Snapshot(
+            objectID: 303,
+            uid: "duplex-output",
+            name: "USB Audio",
+            isDefault: true,
+            kind: .speaker,
+            independentControlSupport: .unavailable(
+                reason: "该设备同时包含输入通道，当前仅提供系统原声。"
+            )
+        )
+        let model = AppModel(
+            discovery: StaticAudioProcessDiscovery(processes: [
+                AudioProcessSnapshot(
+                    objectID: 304,
+                    processID: 1_304,
+                    bundleID: "com.example.music",
+                    displayName: "Music",
+                    isRunningOutput: true
+                )
+            ]),
+            outputDevices: RecordingAudioOutputDeviceManager(
+                devices: [device],
+                currentUID: device.uid
+            ),
+            settingsStore: StaticMixerSettingsStore(settings: [:]),
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+
+        XCTAssertEqual(model.visibleChannels.map(\.displayName), ["Music"])
+        XCTAssertEqual(model.surfaceIssue?.kind, .outputCompatibility)
+        XCTAssertFalse(model.surfaceIssue?.replacesChannelContent == true)
+        XCTAssertEqual(model.outputDeviceControlSupport, device.independentControlSupport)
+
+        let channel = model.visibleChannels[0]
+        model.setVolume(0.4, for: channel)
+        guard case let .failed(failure) = model.control(for: channel).health else {
+            return XCTFail("Unsupported devices must fail safe before creating an audio tap.")
+        }
+        XCTAssertEqual(failure.kind, .unsupportedOutput)
+        XCTAssertTrue(failure.message.contains("保持系统原声"))
+        XCTAssertFalse(model.hasControlledChannels)
+    }
+
+    func testAudioEngineErrorsMapToActionableFailureKinds() {
+        let permissionFailure = MixerChannelFailure.from(
+            NSError(
+                domain: MixerChannelFailure.audioEngineErrorDomain,
+                code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "tap failed"]
+            )
+        )
+        let formatFailure = MixerChannelFailure.from(
+            NSError(
+                domain: MixerChannelFailure.audioEngineErrorDomain,
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "bad format"]
+            )
+        )
+
+        XCTAssertEqual(permissionFailure.kind, .permission)
+        XCTAssertTrue(permissionFailure.offersPermissionSettings)
+        XCTAssertEqual(formatFailure.kind, .unsupportedOutput)
+        XCTAssertFalse(formatFailure.offersPermissionSettings)
     }
 
     func testSceneLifecycleUsesFirstFreeNameAndNormalizesVolume() throws {
@@ -450,6 +531,67 @@ final class HALAudioOutputDeviceTests: XCTestCase {
         XCTAssertEqual(HALAudioOutputDevice.Kind.headphones.systemImageName, "headphones")
         XCTAssertEqual(HALAudioOutputDevice.Kind.speaker.systemImageName, "hifispeaker.2")
     }
+
+    func testIndependentControlAcceptsSingleOutputFloatDevice() {
+        XCTAssertEqual(
+            HALAudioOutputDevice.independentControlSupport(
+                isAggregate: false,
+                inputChannelCount: 0,
+                outputStreamCount: 1,
+                outputFormat: supportedFloatFormat()
+            ),
+            .supported
+        )
+    }
+
+    func testIndependentControlRejectsDuplexAndMultiStreamDevices() {
+        let duplex = HALAudioOutputDevice.independentControlSupport(
+            isAggregate: false,
+            inputChannelCount: 1,
+            outputStreamCount: 1,
+            outputFormat: supportedFloatFormat()
+        )
+        let multiStream = HALAudioOutputDevice.independentControlSupport(
+            isAggregate: false,
+            inputChannelCount: 0,
+            outputStreamCount: 2,
+            outputFormat: supportedFloatFormat()
+        )
+
+        XCTAssertFalse(duplex.isSupported)
+        XCTAssertTrue(duplex.reason?.contains("输入通道") == true)
+        XCTAssertFalse(multiStream.isSupported)
+        XCTAssertTrue(multiStream.reason?.contains("多个输出音频流") == true)
+    }
+
+    func testIndependentControlRejectsNonInterleavedFormat() {
+        var format = supportedFloatFormat()
+        format.mFormatFlags |= kAudioFormatFlagIsNonInterleaved
+
+        let support = HALAudioOutputDevice.independentControlSupport(
+            isAggregate: false,
+            inputChannelCount: 0,
+            outputStreamCount: 1,
+            outputFormat: format
+        )
+
+        XCTAssertFalse(support.isSupported)
+        XCTAssertTrue(support.reason?.contains("32-bit Float") == true)
+    }
+
+    private func supportedFloatFormat() -> AudioStreamBasicDescription {
+        var format = AudioStreamBasicDescription()
+        format.mSampleRate = 48_000
+        format.mFormatID = kAudioFormatLinearPCM
+        format.mFormatFlags = kAudioFormatFlagIsFloat
+            | kAudioFormatFlagIsPacked
+        format.mBytesPerPacket = 8
+        format.mFramesPerPacket = 1
+        format.mBytesPerFrame = 8
+        format.mChannelsPerFrame = 2
+        format.mBitsPerChannel = 32
+        return format
+    }
 }
 
 private struct StaticAudioProcessDiscovery: AudioProcessDiscovering {
@@ -512,7 +654,8 @@ private final class RecordingAudioOutputDeviceManager: AudioOutputDeviceManaging
                 uid: device.uid,
                 name: device.name,
                 isDefault: device.uid == currentUID,
-                kind: device.kind
+                kind: device.kind,
+                independentControlSupport: device.independentControlSupport
             )
         }
     }

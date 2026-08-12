@@ -9,6 +9,8 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
     private var islandController: NotchIslandWindowController?
     private var menuBarController: MenuBarPanelController?
     private var revealRequestObserver: NSObjectProtocol?
+    private var systemLifecycleObservers: [NSObjectProtocol] = []
+    private var wakeRecoveryTask: Task<Void, Never>?
     private var globalHotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
     private let existingInstance: NSRunningApplication?
@@ -54,6 +56,7 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         observeRevealRequests()
+        observeSystemLifecycle()
         registerGlobalHotKey()
         islandController?.show()
     }
@@ -63,6 +66,12 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
             DistributedNotificationCenter.default().removeObserver(revealRequestObserver)
             self.revealRequestObserver = nil
         }
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+        for observer in systemLifecycleObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        systemLifecycleObservers.removeAll()
         menuBarController?.invalidate()
         menuBarController = nil
         islandController?.invalidate()
@@ -102,6 +111,39 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
         if islandController?.revealForLaunch() != true {
             menuBarController?.show()
         }
+    }
+
+    private func observeSystemLifecycle() {
+        let center = NSWorkspace.shared.notificationCenter
+        let sleepObserver = center.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.wakeRecoveryTask?.cancel()
+                self.wakeRecoveryTask = nil
+                self.model.prepareForSystemSleep()
+            }
+        }
+        let wakeObserver = center.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.wakeRecoveryTask?.cancel()
+                self.wakeRecoveryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(750))
+                    guard !Task.isCancelled, let self else { return }
+                    self.wakeRecoveryTask = nil
+                    self.model.resumeAfterSystemWake()
+                }
+            }
+        }
+        systemLifecycleObservers = [sleepObserver, wakeObserver]
     }
 
     /// Carbon hot keys provide a global shortcut without asking for

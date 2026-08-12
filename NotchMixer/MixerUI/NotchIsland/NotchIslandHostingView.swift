@@ -7,6 +7,12 @@ final class NotchIslandHostingView: NSHostingView<NotchIslandView> {
         presentation _: NotchIslandPresentation
     ) {
         super.init(rootView: rootView)
+        // The AppKit controller is the sole owner of both companion-window
+        // frames. Without this, NSHostingView publishes each SwiftUI mode's
+        // intrinsic height back into the borderless content window before the
+        // chrome transition starts, producing a one-frame black rectangle on
+        // hover. Keep SwiftUI constrained to the frame AppKit gives it.
+        sizingOptions = []
         // This hosting view fills a separate opaque content window whose frame
         // is positioned wholly inside the AppKit-drawn island silhouette. The
         // native Slider/Menu subtree therefore never depends on transparent

@@ -10,6 +10,7 @@ enum MixerVisualRefreshSuspension: Hashable, Sendable {
     case surfaceTransition
     case nativeControlTracking
     case nativeMenuTracking
+    case systemSleep
 }
 
 /// One display clock and one batched meter read for every visible mixer row.

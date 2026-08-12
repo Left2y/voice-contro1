@@ -27,6 +27,7 @@ struct SegmentedVolumeSlider: View {
     /// mouse-up. The local override follows the same pattern as other reliable
     /// macOS mixer controls and is cleared only after native tracking ends.
     @State private var dragOverrideValue: Double?
+    @State private var isEditing = false
 
     init(
         value: Binding<Float>,
@@ -77,13 +78,10 @@ struct SegmentedVolumeSlider: View {
 
     var body: some View {
         ZStack {
-            waveformTrack
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-
             // Keep the native Slider as the only input view. A non-zero
             // opacity preserves its AppKit hit-testing/tracking identity while
-            // making the stock track and thumb visually negligible.
+            // the opaque, non-interactive Canvas above it masks every native
+            // pressed/hover visual without intercepting the pointer sequence.
             Slider(
                 value: sliderBinding,
                 in: 0...1,
@@ -96,12 +94,17 @@ struct SegmentedVolumeSlider: View {
             .accessibilityLabel(accessibilityLabel)
             .accessibilityValue("\(Int(displayedValue * 100))%")
 
+            waveformTrack
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
             // Keep one inert visual thumb above the nearly transparent native
             // control. On macOS 26 it uses Apple's real Liquid Glass material;
             // older systems receive a matching material fallback. The native
             // Slider still owns the complete pointer sequence.
             SegmentedVolumeThumb(
-                value: Float(displayedValue)
+                value: Float(displayedValue),
+                isPressed: isEditing
             )
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -146,6 +149,7 @@ struct SegmentedVolumeSlider: View {
     }
 
     private func editingChanged(_ isEditing: Bool) {
+        self.isEditing = isEditing
         if isEditing {
             if dragOverrideValue == nil {
                 dragOverrideValue = Double(min(max(value, 0), 1))
@@ -231,27 +235,29 @@ private struct SegmentedVolumeTrack: View {
             thumbX: thumbX
         )
 
-        let insetX = SegmentedVolumeTrackDrawing.trackHeight * 0.3
-        let columnPitch = SegmentedVolumeTrackDrawing.squareSize
-            + SegmentedVolumeTrackDrawing.columnGap
+        // The matrix owns the complete horizontal track. The former 6-point
+        // inset became a conspicuous 12-pixel empty cap on Retina displays.
+        // Clip the edge cells to the capsule instead, so the pixels meet both
+        // ends while retaining the real rounded silhouette.
+        context.clip(to: trackPath)
+        let matrixRect = trackRect.insetBy(
+            dx: SegmentedVolumeTrackDrawing.matrixHorizontalInset,
+            dy: 0
+        )
+        let columnLayout = SegmentedVolumeTrackDrawing.matrixColumnLayout(
+            in: matrixRect.width
+        )
         let rowPitch = SegmentedVolumeTrackDrawing.squareSize
             + SegmentedVolumeTrackDrawing.rowGap
-        let gridWidth = max(size.width - insetX * 2, 0)
-        let columnCount = max(
-            1,
-            Int(
-                (gridWidth + SegmentedVolumeTrackDrawing.columnGap)
-                    / columnPitch
-            )
-        )
         let gridHeight = SegmentedVolumeTrackDrawing.squareSize
             * CGFloat(SegmentedVolumeTrackDrawing.rowCount)
             + SegmentedVolumeTrackDrawing.rowGap
                 * CGFloat(SegmentedVolumeTrackDrawing.rowCount - 1)
         let originY = (size.height - gridHeight) / 2
 
-        for column in 0..<columnCount {
-            let squareX = insetX + CGFloat(column) * columnPitch
+        for column in 0..<columnLayout.count {
+            let squareX = matrixRect.minX
+                + CGFloat(column) * columnLayout.pitch
             let centerX = squareX
                 + SegmentedVolumeTrackDrawing.squareSize / 2
             let isBeforeThumb = centerX <= thumbX
@@ -364,10 +370,11 @@ private struct SegmentedVolumeTrack: View {
 /// tracking path while presenting one consistent glass handle.
 private struct SegmentedVolumeThumb: View {
     let value: Float
+    let isPressed: Bool
 
     var body: some View {
         GeometryReader { proxy in
-            SegmentedVolumeThumbSurface()
+            SegmentedVolumeThumbSurface(isPressed: isPressed)
                 .frame(
                     width: SegmentedVolumeTrackDrawing.thumbDiameter,
                     height: SegmentedVolumeTrackDrawing.thumbDiameter
@@ -384,6 +391,8 @@ private struct SegmentedVolumeThumb: View {
 }
 
 private struct SegmentedVolumeThumbSurface: View {
+    let isPressed: Bool
+
     var body: some View {
         Group {
             if #available(macOS 26.0, *) {
@@ -405,7 +414,9 @@ private struct SegmentedVolumeThumbSurface: View {
         Circle()
             .fill(
                 .white.opacity(
-                    SegmentedVolumeTrackDrawing.thumbWhiteContentOpacity
+                    SegmentedVolumeTrackDrawing.thumbContentOpacity(
+                        isPressed: isPressed
+                    )
                 )
             )
             .glassEffect(
@@ -437,8 +448,11 @@ private struct SegmentedVolumeThumbSurface: View {
                 Circle()
                     .fill(
                         .white.opacity(
-                            SegmentedVolumeTrackDrawing
-                                .thumbFallbackWhiteOpacity
+                            isPressed
+                                ? SegmentedVolumeTrackDrawing
+                                    .thumbPressedWhiteContentOpacity
+                                : SegmentedVolumeTrackDrawing
+                                    .thumbFallbackWhiteOpacity
                         )
                     )
             }
@@ -467,10 +481,38 @@ enum SegmentedVolumeTrackDrawing {
     static let rowCount = 5
     static let thumbDiameter: CGFloat = 22
     static let thumbWhiteContentOpacity = 0.06
+    static let thumbPressedWhiteContentOpacity = 0.22
     static let thumbWhiteTintOpacity = 0.18
     static let thumbFallbackWhiteOpacity = 0.16
     static let thumbHighlightOpacity = 0.46
     static let nativeControlOpacity = 0.001
+    static let matrixHorizontalInset: CGFloat = 0
+
+    static func thumbContentOpacity(isPressed: Bool) -> Double {
+        isPressed
+            ? thumbPressedWhiteContentOpacity
+            : thumbWhiteContentOpacity
+    }
+
+    /// Fits the first and last matrix cells exactly against the two track
+    /// edges. The tiny pitch adjustment is spread over every gap, remaining
+    /// visually indistinguishable from `columnGap` while avoiding a special
+    /// empty cap or a visibly compressed final column.
+    static func matrixColumnLayout(
+        in width: CGFloat
+    ) -> (count: Int, pitch: CGFloat) {
+        let clampedWidth = max(width, 0)
+        guard clampedWidth > 0 else { return (0, 0) }
+        guard clampedWidth > squareSize else { return (1, 0) }
+
+        let nominalPitch = squareSize + columnGap
+        let count = max(
+            2,
+            Int(floor((clampedWidth + columnGap) / nominalPitch))
+        )
+        let pitch = (clampedWidth - squareSize) / CGFloat(count - 1)
+        return (count, pitch)
+    }
 
     static func thumbPosition(
         for value: CGFloat,
