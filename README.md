@@ -88,7 +88,6 @@ Voice Contro1 把这条路径缩短为一次展开和一次拖动：
 | SHA-256 | `30af23bfc1cabbc726099ecf46c822fe1740d8380a987541f50f63deb840b591` |
 
 - [GitHub Release 与安装包](https://github.com/Left2y/voice-contro1/releases/tag/v0.5.0)
-- [NAS Gitea 镜像与安装包（局域网）](http://192.168.2.217:8418/left2y/notch-mixer/releases/tag/v0.5.0)
 
 > 当前是内部测试包，使用稳定的本地临时签名，但尚未使用 Apple Developer ID
 > 签名和公证，也没有自动更新。请只从上面的项目 Release 页面下载。
