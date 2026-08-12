@@ -8,6 +8,7 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
     let model: AppModel
     private var islandController: NotchIslandWindowController?
     private var menuBarController: MenuBarPanelController?
+    private var trustCenterController: TrustCenterWindowController?
     private var revealRequestObserver: NSObjectProtocol?
     private var systemLifecycleObservers: [NSObjectProtocol] = []
     private var wakeRecoveryTask: Task<Void, Never>?
@@ -20,7 +21,7 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
     )
 
     override init() {
-        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let isRunningTests = NotchMixerRuntime.isRunningTests
         let existingInstance = isRunningTests ? nil : Self.runningInstance()
         self.existingInstance = existingInstance
         ownsAudioSession = !isRunningTests && existingInstance == nil
@@ -76,6 +77,8 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
         menuBarController = nil
         islandController?.invalidate()
         islandController = nil
+        trustCenterController?.invalidate()
+        trustCenterController = nil
         unregisterGlobalHotKey()
         if ownsAudioSession {
             model.stopAllAudioPreservingPreferences()
@@ -111,6 +114,15 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
         if islandController?.revealForLaunch() != true {
             menuBarController?.show()
         }
+    }
+
+    func showTrustCenter() {
+        menuBarController?.hide()
+        islandController?.collapse()
+        if trustCenterController == nil {
+            trustCenterController = TrustCenterWindowController(model: model)
+        }
+        trustCenterController?.show()
     }
 
     private func observeSystemLifecycle() {

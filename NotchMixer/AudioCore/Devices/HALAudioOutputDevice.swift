@@ -49,6 +49,7 @@ enum HALAudioOutputDevice {
         let name: String
         let isDefault: Bool
         let kind: Kind
+        let transportType: UInt32
         let independentControlSupport: IndependentControlSupport
 
         init(
@@ -57,6 +58,7 @@ enum HALAudioOutputDevice {
             name: String,
             isDefault: Bool,
             kind: Kind,
+            transportType: UInt32 = kAudioDeviceTransportTypeUnknown,
             independentControlSupport: IndependentControlSupport = .supported
         ) {
             self.objectID = objectID
@@ -64,10 +66,16 @@ enum HALAudioOutputDevice {
             self.name = name
             self.isDefault = isDefault
             self.kind = kind
+            self.transportType = transportType
             self.independentControlSupport = independentControlSupport
         }
 
         var id: String { uid }
+
+        var supportsAccessoryBattery: Bool {
+            transportType == kAudioDeviceTransportTypeBluetooth
+                || transportType == kAudioDeviceTransportTypeBluetoothLE
+        }
     }
 
     static func currentName() -> String? {
@@ -189,6 +197,7 @@ enum HALAudioOutputDevice {
                 transportType: transportType,
                 terminalType: terminalType
             ),
+            transportType: transportType,
             independentControlSupport: independentControlSupport(
                 deviceID: deviceID,
                 transportType: transportType

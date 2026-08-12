@@ -2,6 +2,41 @@ import XCTest
 import SwiftUI
 @testable import NotchMixer
 
+final class NotchIslandCompactStatusTests: XCTestCase {
+    func testControlledRoutesTakePriorityOverStaleRunningOutputSnapshot() {
+        let status = NotchIslandCompactStatusSnapshot(
+            controlledChannelCount: 3,
+            runningOutputCount: 0
+        )
+
+        XCTAssertEqual(status.routeCount, 3)
+        XCTAssertTrue(status.hasActivity)
+        XCTAssertEqual(status.accessibilityDescription, "当前有 3 路应用已接管")
+    }
+
+    func testRunningOutputsRemainVisibleBeforeAnyRouteIsControlled() {
+        let status = NotchIslandCompactStatusSnapshot(
+            controlledChannelCount: 0,
+            runningOutputCount: 2
+        )
+
+        XCTAssertEqual(status.routeCount, 2)
+        XCTAssertTrue(status.hasActivity)
+        XCTAssertEqual(status.accessibilityDescription, "当前有 2 个应用发声")
+    }
+
+    func testIdleStatusShowsZeroWithoutActivity() {
+        let status = NotchIslandCompactStatusSnapshot(
+            controlledChannelCount: 0,
+            runningOutputCount: 0
+        )
+
+        XCTAssertEqual(status.routeCount, 0)
+        XCTAssertFalse(status.hasActivity)
+        XCTAssertEqual(status.accessibilityDescription, "当前没有应用发声")
+    }
+}
+
 final class NotchScreenGeometryTests: XCTestCase {
     func testResolvesPhysicalNotchFromAuxiliaryAreas() {
         let geometry = NotchScreenGeometry.resolve(

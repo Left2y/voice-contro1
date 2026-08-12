@@ -3,7 +3,7 @@
 set -eu
 
 usage() {
-    echo "Usage: scripts/verify-release-app.sh '/path/to/Voice Contro1.app' [--allow-local] [--version 0.6.0] [--build 35]" >&2
+    echo "Usage: scripts/verify-release-app.sh '/path/to/Voice Contro1.app' [--allow-local] [--version VERSION] [--build BUILD]" >&2
     exit 64
 }
 

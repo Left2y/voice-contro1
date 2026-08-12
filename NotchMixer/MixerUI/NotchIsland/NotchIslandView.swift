@@ -35,6 +35,29 @@ enum NotchIslandCollapsedHeaderLayout {
     }
 }
 
+struct NotchIslandCompactStatusSnapshot: Equatable {
+    let routeCount: Int
+    let hasActivity: Bool
+    let accessibilityDescription: String
+
+    init(controlledChannelCount: Int, runningOutputCount: Int) {
+        let controlled = max(controlledChannelCount, 0)
+        let running = max(runningOutputCount, 0)
+
+        if controlled > 0 {
+            routeCount = controlled
+            hasActivity = true
+            accessibilityDescription = "当前有 \(controlled) 路应用已接管"
+        } else {
+            routeCount = running
+            hasActivity = running > 0
+            accessibilityDescription = running > 0
+                ? "当前有 \(running) 个应用发声"
+                : "当前没有应用发声"
+        }
+    }
+}
+
 enum AppAccentPalette {
     static let colors: [Color] = [
         Color(red: 0.35, green: 0.86, blue: 0.72),
@@ -171,7 +194,7 @@ struct NotchIslandView: View {
                     .allowsHitTesting(false)
             }
             .accessibilityLabel(
-                "展开 Voice Contro1，当前有 \(mixer.runningOutputCount) 个应用发声"
+                "展开 Voice Contro1，\(compactStatusSnapshot.accessibilityDescription)"
             )
         }
     }
@@ -209,11 +232,13 @@ struct NotchIslandView: View {
     }
 
     private var compactStatus: some View {
-        HStack(spacing: 5) {
+        let status = compactStatusSnapshot
+
+        return HStack(spacing: 5) {
             Circle()
-                .fill(mixer.hasRunningOutput ? accent : Color.white.opacity(0.3))
+                .fill(status.hasActivity ? accent : Color.white.opacity(0.3))
                 .frame(width: 6, height: 6)
-            Text("\(mixer.runningOutputCount) 路")
+            Text("\(status.routeCount) 路")
                 .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.82))
                 // The compact side slot is narrower than this label. Wrapping
@@ -222,6 +247,13 @@ struct NotchIslandView: View {
                 .lineLimit(1)
                 .fixedSize()
         }
+    }
+
+    private var compactStatusSnapshot: NotchIslandCompactStatusSnapshot {
+        NotchIslandCompactStatusSnapshot(
+            controlledChannelCount: mixer.controlledChannelCount,
+            runningOutputCount: mixer.runningOutputCount
+        )
     }
 
     private var collapsedTopBand: some View {
@@ -295,7 +327,7 @@ struct NotchIslandView: View {
                     )
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                Text(mixer.outputDeviceName)
+                Text(mixer.outputDeviceStatusLabel)
                     .font(
                         .system(
                             size: 9,
@@ -305,6 +337,7 @@ struct NotchIslandView: View {
                     )
                     .foregroundStyle(.white.opacity(0.45))
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             Spacer(minLength: 4)
             Image(systemName: "chevron.down")
@@ -418,8 +451,12 @@ struct NotchIslandView: View {
         } else if mixer.visibleChannels.isEmpty {
             islandEmptyState(
                 symbol: "waveform",
-                title: "等待应用发声",
-                detail: "播放音乐、视频或会议音频后会自动出现"
+                title: mixer.shouldShowFirstSuccessGuide
+                    ? "首次使用 · 播放一段音频"
+                    : "等待应用发声",
+                detail: mixer.shouldShowFirstSuccessGuide
+                    ? "打开音乐、视频或会议音频，发声应用会自动出现。音频只在本机实时处理。"
+                    : "播放音乐、视频或会议音频后会自动出现"
             )
         } else {
             ScrollView {
@@ -494,8 +531,30 @@ struct NotchIslandView: View {
 
             Text("⇧⌘M")
                 .foregroundStyle(.white.opacity(0.34))
+
+            Button {
+                NotchMixerAppDelegate.current?.showTrustCenter()
+            } label: {
+                Image(systemName: "checkmark.shield")
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white.opacity(0.56))
+            .help("信任与诊断")
+            .accessibilityLabel("打开信任与诊断")
+
             Spacer()
-            if mixer.hasControlledChannels {
+            if mixer.soloChannelID != nil {
+                Button(action: mixer.restoreSolo) {
+                    Text("恢复 Solo")
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(accent.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(accent)
+            } else if mixer.hasControlledChannels {
                 Button(action: mixer.restoreAllNative) {
                     Text("全部原声")
                         .padding(.horizontal, 8)
@@ -556,13 +615,23 @@ struct NotchIslandView: View {
     }
 
     private var engineSummary: String {
+        if mixer.shouldShowFirstSuccessGuide {
+            switch mixer.firstSuccessStep {
+            case .adjustOneApp:
+                return "\(mixer.outputDeviceStatusLabel) · 第 2 步：调节任一应用"
+            case .reviewPermission:
+                return "检查系统音频录制权限后重试"
+            case .playAudio, .complete:
+                break
+            }
+        }
         if mixer.activeChannelCount > 0 {
-            return "\(mixer.outputDeviceName) · \(mixer.activeChannelCount) 路已接管"
+            return "\(mixer.outputDeviceStatusLabel) · \(mixer.activeChannelCount) 路已接管"
         }
         if mixer.runningOutputCount > 0 {
-            return "\(mixer.outputDeviceName) · \(mixer.runningOutputCount) 个应用发声"
+            return "\(mixer.outputDeviceStatusLabel) · \(mixer.runningOutputCount) 个应用发声"
         }
-        return "\(mixer.outputDeviceName) · 原声模式"
+        return "\(mixer.outputDeviceStatusLabel) · 原声模式"
     }
 
 }
@@ -644,6 +713,44 @@ private struct ChannelRowView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(control.isMuted ? "取消静音 \(channel.displayName)" : "静音 \(channel.displayName)")
 
+                Button {
+                    mixer.toggleSolo(for: channel)
+                } label: {
+                    Text("SOLO")
+                        .font(.system(size: 7.5, weight: .bold, design: .rounded))
+                        .tracking(0.4)
+                        .foregroundStyle(
+                            mixer.isSoloed(channel)
+                                ? Color.black.opacity(0.82)
+                                : Color.white.opacity(0.58)
+                        )
+                        .frame(width: 34, height: 28)
+                        .background(
+                            mixer.isSoloed(channel)
+                                ? accent
+                                : Color.white.opacity(0.07),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!mixer.canSolo(channel) && !mixer.isSoloed(channel))
+                .opacity(
+                    mixer.canSolo(channel) || mixer.isSoloed(channel)
+                        ? 1
+                        : 0.38
+                )
+                .help(
+                    mixer.canSolo(channel) || mixer.isSoloed(channel)
+                        ? "仅保留此应用，恢复时不改写长期偏好"
+                        : "至少接管两路应用后可用"
+                )
+                .accessibilityLabel(
+                    mixer.isSoloed(channel)
+                        ? "恢复 Solo"
+                        : "Solo \(channel.displayName)"
+                )
+
                 SegmentedVolumeSlider(
                     value: Binding(
                         get: { mixer.control(for: channel).volume },
@@ -715,7 +822,13 @@ private struct ChannelRowView: View {
     }
 
     private func healthLabel(_ health: MixerChannelHealth) -> String {
-        switch health {
+        if mixer.shouldShowFirstSuccessGuide,
+           mixer.firstSuccessStep == .adjustOneApp,
+           channel.isRunningOutput,
+           health == .native {
+            return "第 2 步 · 拖动下方音量条"
+        }
+        return switch health {
         case .native: "原声"
         case .starting: "正在接管"
         case .active: "独立控制"
@@ -725,7 +838,7 @@ private struct ChannelRowView: View {
     }
 
     private func healthColor(_ health: MixerChannelHealth) -> Color {
-        switch health {
+        return switch health {
         case .native: .white.opacity(0.34)
         case .starting, .recovering: .blue.opacity(0.9)
         case .active: accent

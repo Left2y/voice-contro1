@@ -193,3 +193,36 @@ Slider interaction, output-menu interaction, and transparent-edge behavior;
 automated hit-testing remains supporting evidence rather than a substitute.
 
 final result: build 35 real trackpad validation accepted by user
+
+## Build 36 compact route status
+
+Build 36 changes only the collapsed status source. Controlled, starting, and
+recovering routes now take priority over a temporarily stale running-output
+snapshot, so three controlled routes cannot render as `0 路`. The input window,
+Slider, menu, shape, and motion implementations are unchanged from build 35.
+
+- Three focused status cases passed, including `controlled=3, running=0`.
+- 181 full tests and 181 AddressSanitizer tests passed with 5 environment-gated
+  skips and 0 failures.
+- Static analysis and the Universal `arm64 + x86_64` Release build passed.
+- Installed candidate reports `0.6.0 (36)` and passes the local artifact gate.
+
+final result: pending installed build 36 compact-count visual confirmation
+
+## Build 38 current-device battery status
+
+Build 38 appends a compact battery percentage to the existing output-device
+status only when the current Core Audio route is Bluetooth/Bluetooth LE and a
+same-name connected device exposes a valid system battery value. It adds no
+new control or hit-test region: the existing status label changes text and
+symbol, while Slider, menu, window, shape, and motion geometry stay unchanged.
+
+- Six focused tests cover model publication, main and component values,
+  invalid/disconnected data, and transport filtering.
+- 193 full tests and 193 AddressSanitizer tests ran with 188 passes, 5
+  environment-gated skips, and 0 failures.
+- Static analysis and the Universal `arm64 + x86_64` Release build passed.
+- Pending: compare an AirPods/Beats reading with macOS Control Center and
+  inspect truncation using a long Bluetooth device name on both surfaces.
+
+final result: build 38 battery hardware and long-name visual gate pending

@@ -67,6 +67,39 @@ struct MixerInteractionRefreshGate {
     }
 }
 
+struct MixerSoloSession: Equatable {
+    let targetChannelID: String
+    let originalMuteStates: [String: Bool]
+
+    static func make(
+        targetChannelID: String,
+        activeChannelIDs: Set<String>,
+        controls: [String: MixerChannelControl]
+    ) -> MixerSoloSession? {
+        guard activeChannelIDs.count > 1,
+              activeChannelIDs.contains(targetChannelID) else {
+            return nil
+        }
+        let muteStates = Dictionary(
+            uniqueKeysWithValues: activeChannelIDs.compactMap { channelID in
+                controls[channelID].map { (channelID, $0.isMuted) }
+            }
+        )
+        guard muteStates.count == activeChannelIDs.count else { return nil }
+        return MixerSoloSession(
+            targetChannelID: targetChannelID,
+            originalMuteStates: muteStates
+        )
+    }
+
+    var isolatedMuteStates: [String: Bool] {
+        originalMuteStates.mapValues { _ in true }
+            .merging([targetChannelID: false]) { _, targetValue in
+                targetValue
+            }
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var channels: [AppChannelSnapshot] = []
@@ -77,20 +110,26 @@ final class AppModel: ObservableObject {
     @Published private(set) var outputDeviceName: String = "系统默认输出"
     @Published private(set) var outputDeviceUID: String?
     @Published private(set) var outputDeviceKind: HALAudioOutputDevice.Kind = .speaker
+    @Published private(set) var outputDeviceBattery: OutputDeviceBatterySnapshot?
     @Published private(set) var outputDeviceControlSupport:
         HALAudioOutputDevice.IndependentControlSupport = .supported
     @Published private(set) var availableOutputDevices: [HALAudioOutputDevice.Snapshot] = []
     @Published private(set) var scenes: [MixerScene] = []
     @Published private(set) var isSystemSuspended = false
+    @Published private(set) var productExperience: ProductExperienceSnapshot
+    @Published private(set) var soloChannelID: String?
 
     private static let channelStartTimeout: Duration = .seconds(30)
+    private static let outputDeviceBatteryRefreshInterval: TimeInterval = 60
 
     private let discovery: any AudioProcessDiscovering
     private let processMonitor: HALAudioProcessMonitor
     private let topologyMonitor: HALAudioTopologyMonitor
     private let outputDevices: any AudioOutputDeviceManaging
+    private let outputDeviceBatteryProvider: any OutputDeviceBatteryProviding
     private let settingsStore: any MixerSettingsStoring
     private let sceneStore: any MixerSceneStoring
+    private let productExperienceStore: any ProductExperienceStoring
     private let audioGraph = SharedAudioGraph()
     private let restoresStoredChannels: Bool
     private var storedSettings: [String: StoredMixerSetting]
@@ -99,6 +138,9 @@ final class AppModel: ObservableObject {
     private var rebuildTasks: [String: Task<Void, Never>] = [:]
     private var suspendedAutoRestoreIDs: Set<String> = []
     private var watchdogTimer: Timer?
+    private var outputDeviceBatteryRefreshTask: Task<Void, Never>?
+    private var lastOutputDeviceBatteryRefreshAt: Date?
+    private var currentOutputDevice: HALAudioOutputDevice.Snapshot?
     private var topologyRebuildTask: Task<Void, Never>?
     private var processRefreshTask: Task<Void, Never>?
     private var settingsSaveTask: Task<Void, Never>?
@@ -107,6 +149,7 @@ final class AppModel: ObservableObject {
     private var stoppingChannels: [String: PendingChannelStop] = [:]
     private var queuedActivations: [String: QueuedChannelActivation] = [:]
     private var interactionRefreshGate = MixerInteractionRefreshGate()
+    private var soloSession: MixerSoloSession?
     lazy var visualRefreshCoordinator =
         MixerVisualRefreshCoordinator(mixer: self)
 
@@ -115,8 +158,12 @@ final class AppModel: ObservableObject {
         processMonitor: HALAudioProcessMonitor = HALAudioProcessMonitor(),
         topologyMonitor: HALAudioTopologyMonitor = HALAudioTopologyMonitor(),
         outputDevices: any AudioOutputDeviceManaging = HALAudioOutputDeviceManager(),
+        outputDeviceBatteryProvider: any OutputDeviceBatteryProviding =
+            OutputDeviceBatteryProviderFactory.makeDefault(),
         settingsStore: any MixerSettingsStoring = UserDefaultsMixerSettingsStore(),
         sceneStore: any MixerSceneStoring = UserDefaultsMixerSceneStore(),
+        productExperienceStore: any ProductExperienceStoring =
+            ProductExperienceStoreFactory.makeDefault(),
         startsMonitoring: Bool = true,
         restoresStoredChannels: Bool = true
     ) {
@@ -124,11 +171,14 @@ final class AppModel: ObservableObject {
         self.processMonitor = processMonitor
         self.topologyMonitor = topologyMonitor
         self.outputDevices = outputDevices
+        self.outputDeviceBatteryProvider = outputDeviceBatteryProvider
         self.settingsStore = settingsStore
         self.sceneStore = sceneStore
+        self.productExperienceStore = productExperienceStore
         self.restoresStoredChannels = restoresStoredChannels
         storedSettings = settingsStore.load()
         scenes = sceneStore.load()
+        productExperience = productExperienceStore.load()
         refresh()
         if startsMonitoring {
             startMonitoring()
@@ -138,6 +188,13 @@ final class AppModel: ObservableObject {
 
     var hasRunningOutput: Bool {
         channels.contains(where: \.isRunningOutput)
+    }
+
+    var outputDeviceStatusLabel: String {
+        guard let batteryLabel = outputDeviceBattery?.compactLabel else {
+            return outputDeviceName
+        }
+        return "\(outputDeviceName) · \(batteryLabel)"
     }
 
     /// Compatibility shim for diagnostics and older tests. New UI must use
@@ -155,10 +212,37 @@ final class AppModel: ObservableObject {
         controls.values.count(where: { $0.health == .active })
     }
 
+    var controlledChannelCount: Int {
+        controls.values.count(where: { $0.health.isControlled })
+    }
+
     var hasControlledChannels: Bool {
         !activeChannels.isEmpty
             || pendingStarts.values.contains(where: { !$0.cancelled })
             || !rebuildTasks.isEmpty
+    }
+
+    var firstSuccessStep: FirstSuccessStep {
+        if productExperience.hasCompletedFirstSuccess {
+            return .complete
+        }
+        if audioCaptureAccessState == .needsReview {
+            return .reviewPermission
+        }
+        if runningOutputCount == 0 {
+            return .playAudio
+        }
+        return .adjustOneApp
+    }
+
+    var shouldShowFirstSuccessGuide: Bool {
+        firstSuccessStep != .complete
+    }
+
+    var soloEligibleChannels: [AppChannelSnapshot] {
+        visibleChannels.filter { channel in
+            controls[channel.id]?.health == .active
+        }
     }
 
     var visibleChannels: [AppChannelSnapshot] {
@@ -230,7 +314,59 @@ final class AppModel: ObservableObject {
         objectWillChange.send()
     }
 
+    func canSolo(_ channel: AppChannelSnapshot) -> Bool {
+        controls[channel.id]?.health == .active
+            && soloEligibleChannels.count > 1
+    }
+
+    func isSoloed(_ channel: AppChannelSnapshot) -> Bool {
+        soloChannelID == channel.id
+    }
+
+    /// Temporarily isolates one already-controlled application. The original
+    /// mute states stay in memory and are never written into long-term mixer
+    /// preferences, so Solo can always return to the exact prior state.
+    func toggleSolo(for channel: AppChannelSnapshot) {
+        if soloChannelID == channel.id {
+            restoreSolo()
+            return
+        }
+
+        restoreSolo()
+        let eligibleChannels = soloEligibleChannels
+        guard eligibleChannels.count > 1,
+              eligibleChannels.contains(where: { $0.id == channel.id }) else {
+            return
+        }
+
+        guard let session = MixerSoloSession.make(
+            targetChannelID: channel.id,
+            activeChannelIDs: Set(eligibleChannels.map(\.id)),
+            controls: controls
+        ) else {
+            return
+        }
+        soloSession = session
+        soloChannelID = channel.id
+
+        for (channelID, isMuted) in session.isolatedMuteStates {
+            applyTransientMute(isMuted, channelID: channelID)
+        }
+        recordProductSignal(.soloStarted)
+    }
+
+    func restoreSolo() {
+        guard let session = soloSession else { return }
+        soloSession = nil
+        soloChannelID = nil
+
+        for (channelID, wasMuted) in session.originalMuteStates {
+            applyTransientMute(wasMuted, channelID: channelID)
+        }
+    }
+
     func ignore(_ channel: AppChannelSnapshot) {
+        restoreSoloIfNeeded(for: channel.id)
         queuedActivations.removeValue(forKey: channel.id)
         cancelControlUpdate(channel.id)
         cancelPendingStart(channel.id, restoreNative: true)
@@ -262,6 +398,10 @@ final class AppModel: ObservableObject {
             reconcileOutputCompatibilityIssue()
             return
         }
+
+        // Solo belongs to the current output route. Restore its transient
+        // state before loading the next device's durable per-app settings.
+        restoreSolo()
 
         let status = outputDevices.select(uid: uid)
         guard status == noErr else {
@@ -427,6 +567,7 @@ final class AppModel: ObservableObject {
     }
 
     func setVolume(_ volume: Float, for channel: AppChannelSnapshot) {
+        restoreSoloIfNeeded(for: channel.id)
         let clampedVolume = min(max(volume, 0), 1)
         var control = control(for: channel)
         control.volume = clampedVolume
@@ -470,6 +611,7 @@ final class AppModel: ObservableObject {
     }
 
     func toggleMute(for channel: AppChannelSnapshot) {
+        restoreSoloIfNeeded(for: channel.id)
         var control = control(for: channel)
         control.isMuted.toggle()
         controls[channel.id] = control
@@ -480,6 +622,7 @@ final class AppModel: ObservableObject {
         } else {
             activate(channel)
         }
+        recordProductSignal(.muteToggle)
     }
 
     func volumeInteractionEnded(for channel: AppChannelSnapshot) {
@@ -508,9 +651,11 @@ final class AppModel: ObservableObject {
         case .topology:
             scheduleTopologyRebuild()
         }
+        recordProductSignal(.volumeAdjustment)
     }
 
     func retry(_ channel: AppChannelSnapshot) {
+        restoreSoloIfNeeded(for: channel.id)
         guard canRetry(channel) else { return }
         stopChannel(channel.id, gracefully: false, updateControl: false)
         suspendedAutoRestoreIDs.remove(channel.id)
@@ -523,6 +668,7 @@ final class AppModel: ObservableObject {
     }
 
     func restoreNative(_ channel: AppChannelSnapshot) {
+        restoreSoloIfNeeded(for: channel.id)
         queuedActivations.removeValue(forKey: channel.id)
         cancelControlUpdate(channel.id)
         cancelPendingStart(channel.id, restoreNative: true)
@@ -541,9 +687,12 @@ final class AppModel: ObservableObject {
         }
         storedSettings[channel.id] = setting
         saveSettingsImmediately()
+        recordProductSignal(.recovery)
     }
 
     func restoreAllNative() {
+        soloSession = nil
+        soloChannelID = nil
         queuedActivations.removeAll()
         cancelAllControlUpdates()
         for channelID in Array(pendingStarts.keys) {
@@ -572,12 +721,14 @@ final class AppModel: ObservableObject {
             controls[channel.id] = .native
         }
         saveSettingsImmediately()
+        recordProductSignal(.recovery)
         Diagnostics.recovery.notice("Restored all channels to native audio")
     }
 
     /// Stops every tap for process shutdown without erasing the user's saved
     /// per-application volume, mute, or auto-restore preferences.
     func stopAllAudioPreservingPreferences() {
+        restoreSolo()
         queuedActivations.removeAll()
         cancelAllControlUpdates()
         saveSettingsImmediately()
@@ -636,6 +787,7 @@ final class AppModel: ObservableObject {
             "Voice Contro1 diagnostics",
             "generated=\(Date().ISO8601Format())",
             "outputDevice=\(outputDeviceName)",
+            "outputDeviceBattery=\(outputDeviceBattery?.detailLabel ?? "unavailable")",
             "outputDeviceIndependentControl=\(outputDeviceControlSupport.isSupported)",
             "audioCaptureAccess=\(audioCaptureAccessState)",
             "systemSuspended=\(isSystemSuspended)",
@@ -643,6 +795,13 @@ final class AppModel: ObservableObject {
             "activeChannels=\(activeChannels.count)",
             "pendingStarts=\(pendingStarts.count)",
             "visibleProcesses=\(channels.count)",
+            "soloActive=\(soloSession != nil)",
+            "localSignals.volumeAdjustments=\(productExperience.volumeAdjustmentCount)",
+            "localSignals.muteToggles=\(productExperience.muteToggleCount)",
+            "localSignals.soloSessions=\(productExperience.soloSessionCount)",
+            "localSignals.recoveries=\(productExperience.recoveryCount)",
+            "localSignals.independentControlStarts=\(productExperience.independentControlStartCount)",
+            "firstSuccessCompleted=\(productExperience.hasCompletedFirstSuccess)",
             "---"
         ] + channelLines).joined(separator: "\n")
     }
@@ -813,6 +972,7 @@ final class AppModel: ObservableObject {
         audioCaptureAccessState = .available
         suspendedAutoRestoreIDs.remove(channel.id)
         persist(control, enabled: true, for: channel.id)
+        recordProductSignal(.independentControlStarted)
         Diagnostics.engine.notice("Started audio channel: \(channel.id, privacy: .public)")
     }
 
@@ -822,6 +982,7 @@ final class AppModel: ObservableObject {
         failure: MixerChannelFailure
     ) {
         guard let pending = pendingStarts[channelID], pending.token == token else { return }
+        restoreSoloIfNeeded(for: channelID)
         pending.timeoutTask?.cancel()
         pendingStarts.removeValue(forKey: channelID)
 
@@ -903,6 +1064,7 @@ final class AppModel: ObservableObject {
         reason: String,
         recoveryAttempts: Int = 0
     ) {
+        restoreSoloIfNeeded(for: channel.id)
         guard pendingStarts[channel.id] == nil, rebuildTasks[channel.id] == nil else { return }
         guard let active = activeChannels.removeValue(forKey: channel.id) else {
             activate(channel, recoveryAttempts: recoveryAttempts)
@@ -937,6 +1099,7 @@ final class AppModel: ObservableObject {
     }
 
     private func stopChannel(_ channelID: String, gracefully: Bool, updateControl: Bool) {
+        restoreSoloIfNeeded(for: channelID)
         cancelControlUpdate(channelID)
         guard let active = activeChannels.removeValue(forKey: channelID) else { return }
         let pendingStop = PendingChannelStop()
@@ -983,15 +1146,38 @@ final class AppModel: ObservableObject {
         scheduleSettingsSave()
     }
 
+    private func restoreSoloIfNeeded(for channelID: String) {
+        guard soloSession?.originalMuteStates[channelID] != nil else { return }
+        restoreSolo()
+    }
+
+    private func applyTransientMute(_ isMuted: Bool, channelID: String) {
+        guard var control = controls[channelID] else { return }
+        control.isMuted = isMuted
+        controls[channelID] = control
+        guard let active = activeChannels[channelID] else { return }
+        scheduleControlUpdate(channelID: channelID, worker: active.worker)
+    }
+
+    private func recordProductSignal(_ signal: LocalProductSignal) {
+        productExperience.record(signal)
+        productExperienceStore.save(productExperience)
+    }
+
     private func updateOutputDevices() {
         let previousUID = outputDeviceUID
         let current = outputDevices.current()
+        currentOutputDevice = current
         outputDeviceName = current?.name ?? "系统默认输出"
         outputDeviceUID = current?.uid
         outputDeviceKind = current?.kind ?? .speaker
         outputDeviceControlSupport = current?.independentControlSupport
             ?? .unavailable(reason: "无法读取当前输出设备能力。")
         availableOutputDevices = outputDevices.available()
+        scheduleOutputDeviceBatteryRefresh(
+            for: current,
+            force: previousUID != current?.uid
+        )
         reconcileOutputCompatibilityIssue()
 
         guard previousUID != nil, previousUID != outputDeviceUID else { return }
@@ -1021,6 +1207,43 @@ final class AppModel: ObservableObject {
                 title: "当前设备仅支持系统原声",
                 message: reason
             )
+        }
+    }
+
+    private func scheduleOutputDeviceBatteryRefresh(
+        for device: HALAudioOutputDevice.Snapshot?,
+        force: Bool = false
+    ) {
+        guard let device, device.supportsAccessoryBattery else {
+            outputDeviceBatteryRefreshTask?.cancel()
+            outputDeviceBatteryRefreshTask = nil
+            lastOutputDeviceBatteryRefreshAt = nil
+            outputDeviceBattery = nil
+            return
+        }
+
+        let now = Date()
+        if !force {
+            guard outputDeviceBatteryRefreshTask == nil else { return }
+            if let lastOutputDeviceBatteryRefreshAt,
+               now.timeIntervalSince(lastOutputDeviceBatteryRefreshAt)
+                    < Self.outputDeviceBatteryRefreshInterval {
+                return
+            }
+        }
+
+        outputDeviceBatteryRefreshTask?.cancel()
+        lastOutputDeviceBatteryRefreshAt = now
+        let provider = outputDeviceBatteryProvider
+        let expectedUID = device.uid
+        outputDeviceBatteryRefreshTask = Task { [weak self] in
+            let battery = await provider.battery(for: device)
+            guard !Task.isCancelled, let self,
+                  self.outputDeviceUID == expectedUID else {
+                return
+            }
+            self.outputDeviceBatteryRefreshTask = nil
+            self.outputDeviceBattery = battery
         }
     }
 
@@ -1166,6 +1389,7 @@ final class AppModel: ObservableObject {
     }
 
     private func pollHealth() async {
+        scheduleOutputDeviceBatteryRefresh(for: currentOutputDevice)
         let channelsByID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
         for (channelID, active) in activeChannels {
             let metrics = await active.worker.metrics()

@@ -1,7 +1,7 @@
 # Voice Contro1 0.6.0 公开 Beta 就绪清单
 
 日期：2026-08-12
-候选构建：`0.6.0 (35)`
+候选构建：`0.6.0 (38)`
 状态：本地候选开发中；未签名、未公证、未发布
 
 ## 本轮范围
@@ -26,27 +26,42 @@
   绑定自己的 Process Tap，移除一条线路后另一条仍继续回调。
 - 新增发布包检查脚本，统一校验 Bundle ID、版本/build、隐私用途说明、Universal
   架构、深度签名、Developer ID、Gatekeeper 与公证票据。
+- 首次使用路径直接在现有空状态与应用行内提示“播放音频 → 调节一路”，首次成功
+  接管后自动完成，不新增会干扰刘海或状态栏输入路由的覆盖窗口。
+- 新增临时 Solo 与精确恢复；仅作用于已经稳定接管的线路，临时静音不写入长期
+  偏好，手动调节、线路异常、设备重建或恢复原声都会先退出 Solo。
+- 新增“信任与诊断”窗口，明确本机处理、无自动遥测和诊断包含范围，并显示只在
+  本机保存的聚合试用计数。
+- 新增当前蓝牙播放设备电量；仅在 Core Audio 标记为 Bluetooth / Bluetooth LE、
+  系统快照存在同名已连接设备且电量可解析时显示，其他输出与读取失败均隐藏。
+  查询不在主线程执行，并限制为设备切换立即刷新、后台最多每 60 秒一次。
+- 新增 `notarize-release.sh` 和 `make notarize-public-beta`，在取得 Developer ID
+  与 Keychain notary profile 后可完成提交、公证等待、staple、Gatekeeper 与最终
+  包体门禁；脚本会拒绝未使用 Developer ID 签名的包体。
 
 ## 发布门禁
 
 | 门禁 | 当前结论 |
 |---|---|
-| 完整 XCTest | 178 项执行，5 项环境型跳过，0 失败 |
-| AddressSanitizer | 178 项执行，5 项环境型跳过，0 失败 |
-| 静态分析 | 通过，无代码诊断 |
-| Universal Release | `arm64 + x86_64`，`0.6.0 (35)`，通过 |
+| 完整 XCTest | 193 项执行：188 通过、5 项环境型跳过、0 失败 |
+| AddressSanitizer | 193 项执行：188 通过、5 项环境型跳过、0 失败 |
+| 静态分析 | build 38 通过，无代码诊断 |
+| Universal Release | `arm64 + x86_64`，`0.6.0 (38)`，本地包体门禁通过 |
 | 单路/双路/逐路身份硬件音频 | 4 项实机通过，含 60 秒 callback soak |
 | Safari + QQ 音乐 | 2026-08-12 自动验收未检测到两路同时发声，8 秒超时；待播放现场复测 |
-| 真实触控板、设备菜单、透明边缘 | build 35 安装包已由用户确认通过（2026-08-12） |
+| 蓝牙设备电量 | 6 项解析/状态测试通过；当前未连接可报告电量的播放设备，待 AirPods/Beats 与 macOS 系统读数对照 |
+| 真实触控板、设备菜单、透明边缘 | build 35 已由用户确认；build 38 新增可见 Solo/信任按钮与设备电量文字，需重跑完整真人门禁 |
 | Developer ID + Notarization | 当前机器没有可用签名身份，阻止公开分发 |
 | 8/24 小时耐久 | 公开 Beta 扩大发布前必须补齐 |
 
-本地临时签名候选已安装到
-`/Users/cyleft/Documents/macos音量控制bar/Voice Contro1.app` 并通过本地包体门禁。
-公开分发门禁按预期失败，唯一直接原因是当前 Keychain 中没有
+build 38 本地临时签名候选位于
+`音量控制/.build/ReleaseDerivedData/Build/Products/Release/Voice Contro1.app`，并通过
+本地包体门禁。工作区顶层正在运行的安装包仍为 build 36，本轮没有在运行期间覆盖，
+需退出后再执行 `make install-local`。
+公开分发仍被门禁阻止，当前 Keychain 中检测到 `0 valid identities`，没有
 `Developer ID Application` 身份，因此也无法完成 Notarization/staple。
 
-build 35 可以作为公开 Beta 候选源码提交到开发分支。Developer ID 公证完成前，
+build 38 完成自动门禁与真人复核后可作为公开 Beta 候选源码提交到开发分支。Developer ID 公证完成前，
 不打公开标签、不推送安装包，也不把本候选描述为已经公开发布。
 
 ## 最终人工验收
@@ -60,6 +75,8 @@ build 35 可以作为公开 Beta 候选源码提交到开发分支。Developer I
 7. 让 Mac 睡眠再唤醒，原声不能持续中断，已启用线路应自动恢复或给出一次可恢复提示。
 8. 在内置扬声器、AirPods、HDMI/显示器和 USB 音频设备上分别执行切换；不兼容设备
    必须显示“仅原声”，不能静音整机。
+9. 将支持电量的蓝牙耳机设为当前输出，面板电量应与 macOS 蓝牙/控制中心一致；
+   切回内置、HDMI、USB 或 AirPlay 后必须隐藏，不能残留旧设备数字。
 
 ## 本地命令
 
@@ -74,5 +91,6 @@ make verify-local
 Developer ID 签名并完成公证、staple 后，才运行：
 
 ```bash
+make notarize-public-beta NOTARY_PROFILE=voice-contro1
 make verify-public-beta
 ```

@@ -92,8 +92,9 @@ struct MenuBarContentView: View {
     private var statusStrip: some View {
         HStack(spacing: 8) {
             statusChip(
-                symbol: model.outputDeviceKind.systemImageName,
-                text: model.outputDeviceName
+                symbol: model.outputDeviceBattery?.systemImageName
+                    ?? model.outputDeviceKind.systemImageName,
+                text: model.outputDeviceStatusLabel
             )
             .layoutPriority(1)
 
@@ -118,6 +119,7 @@ struct MenuBarContentView: View {
             .font(.system(size: 9, weight: .semibold, design: .rounded))
             .foregroundStyle(.white.opacity(0.58))
             .lineLimit(1)
+            .truncationMode(.middle)
             .padding(.horizontal, 10)
             .frame(height: 26)
             .background(Color.white.opacity(0.055), in: Capsule())
@@ -142,8 +144,12 @@ struct MenuBarContentView: View {
         } else if model.visibleChannels.isEmpty {
             emptyState(
                 symbol: "waveform",
-                title: "等待应用发声",
-                detail: "播放音乐、视频或会议音频后会自动出现"
+                title: model.shouldShowFirstSuccessGuide
+                    ? "首次使用 · 播放一段音频"
+                    : "等待应用发声",
+                detail: model.shouldShowFirstSuccessGuide
+                    ? "打开音乐、视频或会议音频，发声应用会自动出现。音频只在本机实时处理。"
+                    : "播放音乐、视频或会议音频后会自动出现"
             )
         } else {
             ScrollView {
@@ -220,9 +226,31 @@ struct MenuBarContentView: View {
                 .accessibilityLabel("恢复被忽略的应用")
             }
 
+            Button {
+                NotchMixerAppDelegate.current?.showTrustCenter()
+            } label: {
+                Image(systemName: "checkmark.shield")
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white.opacity(0.56))
+            .help("信任与诊断")
+            .accessibilityLabel("打开信任与诊断")
+
             Spacer(minLength: 4)
 
-            if model.hasControlledChannels {
+            if model.soloChannelID != nil {
+                Button(action: model.restoreSolo) {
+                    Text("恢复 Solo")
+                        .padding(.horizontal, 9)
+                        .frame(height: 28)
+                        .background(accent.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(accent)
+                .help("恢复 Solo 前每个应用的静音状态")
+            } else if model.hasControlledChannels {
                 Button(action: model.restoreAllNative) {
                     Text("全部原声")
                         .padding(.horizontal, 9)
@@ -254,13 +282,23 @@ struct MenuBarContentView: View {
     }
 
     private var engineSummary: String {
+        if model.shouldShowFirstSuccessGuide {
+            switch model.firstSuccessStep {
+            case .adjustOneApp:
+                return "\(model.outputDeviceStatusLabel) · 第 2 步：调节任一应用"
+            case .reviewPermission:
+                return "检查系统音频录制权限后重试"
+            case .playAudio, .complete:
+                break
+            }
+        }
         if model.activeChannelCount > 0 {
-            return "\(model.outputDeviceName) · \(model.activeChannelCount) 路已接管"
+            return "\(model.outputDeviceStatusLabel) · \(model.activeChannelCount) 路已接管"
         }
         if model.runningOutputCount > 0 {
-            return "\(model.outputDeviceName) · \(model.runningOutputCount) 个应用发声"
+            return "\(model.outputDeviceStatusLabel) · \(model.runningOutputCount) 个应用发声"
         }
-        return "\(model.outputDeviceName) · 原声模式"
+        return "\(model.outputDeviceStatusLabel) · 原声模式"
     }
 }
 
@@ -377,6 +415,44 @@ private struct MenuBarChannelRow: View {
                         : "静音 \(channel.displayName)"
                 )
 
+                Button {
+                    model.toggleSolo(for: channel)
+                } label: {
+                    Text("SOLO")
+                        .font(.system(size: 7.5, weight: .bold, design: .rounded))
+                        .tracking(0.4)
+                        .foregroundStyle(
+                            model.isSoloed(channel)
+                                ? Color.black.opacity(0.82)
+                                : Color.white.opacity(0.58)
+                        )
+                        .frame(width: 36, height: 28)
+                        .background(
+                            model.isSoloed(channel)
+                                ? accent
+                                : Color.white.opacity(0.07),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canSolo(channel) && !model.isSoloed(channel))
+                .opacity(
+                    model.canSolo(channel) || model.isSoloed(channel)
+                        ? 1
+                        : 0.38
+                )
+                .help(
+                    model.canSolo(channel) || model.isSoloed(channel)
+                        ? "仅保留此应用，恢复时不改写长期偏好"
+                        : "至少接管两路应用后可用"
+                )
+                .accessibilityLabel(
+                    model.isSoloed(channel)
+                        ? "恢复 Solo"
+                        : "Solo \(channel.displayName)"
+                )
+
                 SegmentedVolumeSlider(
                     value: Binding(
                         get: { model.control(for: channel).volume },
@@ -468,7 +544,13 @@ private struct MenuBarChannelRow: View {
     }
 
     private func healthLabel(_ health: MixerChannelHealth) -> String {
-        switch health {
+        if model.shouldShowFirstSuccessGuide,
+           model.firstSuccessStep == .adjustOneApp,
+           channel.isRunningOutput,
+           health == .native {
+            return "第 2 步 · 拖动下方音量条"
+        }
+        return switch health {
         case .native: "原声"
         case .starting: "正在接管"
         case .active: "独立控制"
@@ -478,7 +560,7 @@ private struct MenuBarChannelRow: View {
     }
 
     private func healthColor(_ health: MixerChannelHealth) -> Color {
-        switch health {
+        return switch health {
         case .native: .white.opacity(0.34)
         case .starting, .recovering: .blue.opacity(0.90)
         case .active: accent
