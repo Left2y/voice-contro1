@@ -32,6 +32,33 @@
   <a href="docs/11-post-v0.4-product-roadmap.md">后续路线图</a>
 </p>
 
+<table>
+  <tr>
+    <td width="55%" align="center" valign="top">
+      <a href="docs/images/voice-contro1-mixer-build38.jpg">
+        <img
+          src="docs/images/voice-contro1-mixer-build38.jpg"
+          height="395"
+          alt="Voice Contro1 双路应用混音面板"
+        >
+      </a>
+      <br>
+      <sub><strong>高频混音面板</strong><br>QQ 音乐 + Safari 双路独立控制，含逐路波形、静音与 Solo。</sub>
+    </td>
+    <td width="45%" align="center" valign="top">
+      <a href="docs/images/voice-contro1-trust-center-build38.jpg">
+        <img
+          src="docs/images/voice-contro1-trust-center-build38.jpg"
+          height="395"
+          alt="Voice Contro1 信任与诊断窗口"
+        >
+      </a>
+      <br>
+      <sub><strong>信任与诊断</strong><br>明确本机处理边界、权限、输出设备与试用健康信号。</sub>
+    </td>
+  </tr>
+</table>
+
 > 开发中的公开 Beta 候选为 `0.6.0 (38)`；设备保护与睡眠恢复已完成，新增
 > 首次成功、Solo、信任中心和当前蓝牙播放设备电量后的真人门禁仍待复核，Developer ID 签名与
 > 公证也尚未补齐。当前可下载的稳定内测包仍是 `0.5.0 (26)`。进度见
