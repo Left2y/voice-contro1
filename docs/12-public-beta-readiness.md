@@ -1,8 +1,8 @@
 # Voice Contro1 0.6.0 公开 Beta 就绪清单
 
-日期：2026-08-12
+日期：2026-08-23
 候选构建：`0.6.0 (38)`
-状态：本地候选开发中；未签名、未公证、未发布
+状态：本地候选开发中；已临时签名，未完成 Developer ID 签名、公证和发布
 
 ## 本轮范围
 
@@ -43,10 +43,11 @@
 
 | 门禁 | 当前结论 |
 |---|---|
-| 完整 XCTest | 193 项执行：188 通过、5 项环境型跳过、0 失败 |
-| AddressSanitizer | 193 项执行：188 通过、5 项环境型跳过、0 失败 |
+| 完整 XCTest | 194 项执行：189 通过、5 项环境型跳过、0 失败 |
+| AddressSanitizer | 194 项执行：189 通过、5 项环境型跳过、0 失败，无内存诊断 |
 | 静态分析 | build 38 通过，无代码诊断 |
-| Universal Release | `arm64 + x86_64`，`0.6.0 (38)`，本地包体门禁通过 |
+| Universal Release | `arm64 + x86_64`，`0.6.0 (38)`，本地包体门禁通过；ARM64 原生与 Rosetta x86_64 均从最终安装包启动成功，真实 Intel Mac 仍待复核 |
+| 无刘海状态栏入口 | 串联回归通过：刘海两窗保持隐藏，状态图标首个 `mouseDown` 打开可交互状态栏面板；仍待无刘海真机首击复核 |
 | 单路/双路/逐路身份硬件音频 | 4 项实机通过，含 60 秒 callback soak |
 | Safari + QQ 音乐 | 2026-08-12 自动验收未检测到两路同时发声，8 秒超时；待播放现场复测 |
 | 蓝牙设备电量 | 6 项解析/状态测试通过；当前未连接可报告电量的播放设备，待 AirPods/Beats 与 macOS 系统读数对照 |
@@ -54,10 +55,9 @@
 | Developer ID + Notarization | 当前机器没有可用签名身份，阻止公开分发 |
 | 8/24 小时耐久 | 公开 Beta 扩大发布前必须补齐 |
 
-build 38 本地临时签名候选位于
-`音量控制/.build/ReleaseDerivedData/Build/Products/Release/Voice Contro1.app`，并通过
-本地包体门禁。工作区顶层正在运行的安装包仍为 build 36，本轮没有在运行期间覆盖，
-需退出后再执行 `make install-local`。
+build 38 本地临时签名候选已安装并从
+`/Users/cyleft/Documents/macos音量控制bar/Voice Contro1.app` 成功启动；其版本、build、
+`arm64 + x86_64` 架构、深度签名与 Designated Requirement 均通过本地包体门禁。
 公开分发仍被门禁阻止，当前 Keychain 中检测到 `0 valid identities`，没有
 `Developer ID Application` 身份，因此也无法完成 Notarization/staple。
 
@@ -77,6 +77,8 @@ build 38 完成自动门禁与真人复核后可作为公开 Beta 候选源码�
    必须显示“仅原声”，不能静音整机。
 9. 将支持电量的蓝牙耳机设为当前输出，面板电量应与 macOS 蓝牙/控制中心一致；
    切回内置、HDMI、USB 或 AirPlay 后必须隐藏，不能残留旧设备数字。
+10. 在无物理刘海的 Intel Mac、Apple Silicon 桌面 Mac 或外接无刘海主屏上，确认没有
+    黑色或透明刘海窗口；第一次点击状态栏图标即在图标下方弹出面板，关闭后再次点击仍可打开。
 
 ## 本地命令
 

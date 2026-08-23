@@ -1109,6 +1109,57 @@ final class NotchIslandWindowTests: XCTestCase {
         XCTAssertFalse(controller.window.ignoresMouseEvents)
     }
 
+    func testNoNotchStatusItemMouseDownOpensFallbackPanel() throws {
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let noNotch = NotchScreenGeometry.resolve(
+            frameWidth: 2_560,
+            safeAreaTop: 0,
+            leftAuxiliaryWidth: 0,
+            rightAuxiliaryWidth: 0,
+            visibleMenuBarHeight: 24,
+            statusBarThickness: 24
+        )
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false
+        )
+        let notchController = NotchIslandWindowController(
+            mixer: model,
+            targetScreenProvider: { screen },
+            geometryResolver: { _ in noNotch },
+            notchCenterResolver: { $0.frame.midX }
+        )
+        let menuController = MenuBarPanelController(model: model)
+        defer {
+            menuController.invalidate()
+            notchController.invalidate()
+        }
+
+        notchController.show()
+        XCTAssertFalse(notchController.revealForLaunch())
+        XCTAssertFalse(notchController.window.isVisible)
+        XCTAssertFalse(notchController.chromeWindow.isVisible)
+
+        let button = try XCTUnwrap(menuController.statusItem.button)
+        let configuredRawMask = button.sendAction(on: [.leftMouseDown])
+        let configuredMask = NSEvent.EventTypeMask(
+            rawValue: UInt64(configuredRawMask)
+        )
+        defer { button.sendAction(on: configuredMask) }
+
+        XCTAssertTrue(configuredMask.contains(.leftMouseDown))
+        button.performClick(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertTrue(menuController.isPresented)
+        XCTAssertTrue(menuController.panel.isVisible)
+        XCTAssertTrue(menuController.chromeWindow.isVisible)
+        XCTAssertTrue(menuController.panel.canBecomeKey)
+        XCTAssertFalse(menuController.panel.ignoresMouseEvents)
+        XCTAssertFalse(notchController.window.isVisible)
+        XCTAssertFalse(notchController.chromeWindow.isVisible)
+    }
+
     func testIslandWindowServerHitRegionMatchesVisibleShape() throws {
         let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
         let geometry = NotchScreenGeometry(
