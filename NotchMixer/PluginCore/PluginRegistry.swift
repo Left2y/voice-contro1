@@ -160,7 +160,7 @@ final class PluginRegistry: ObservableObject {
     }
 
     private func rebuildOrderedPlugins() {
-        let idx = Dictionary(uniqueKeysWithValues: (userDefaults.stringArray(forKey: key("order")) ?? []).enumerated().map { ($1, $0) })
+        let idx = Dictionary((userDefaults.stringArray(forKey: key("order")) ?? []).enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
         orderedPlugins = pluginsByID.values.sorted { l, r in
             switch (idx[l.id], idx[r.id]) {
             case let (a?, b?): return a < b; case (_?, nil): return true; case (nil, _?): return false

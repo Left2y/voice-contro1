@@ -132,10 +132,10 @@ final class AppModel: ObservableObject {
     func openAudioCaptureSettings() { if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(u) } }
 
     func saveCurrentScene() {
-        let ctrls = Dictionary(uniqueKeysWithValues: visibleChannels.map { ch -> (String, StoredDeviceControl) in
+        let ctrls = Dictionary(visibleChannels.map { ch -> (String, StoredDeviceControl) in
             let c = control(for: ch)
             return (ch.id, StoredDeviceControl(volume: preDuckVolumes[ch.id] ?? c.volume, isMuted: preSoloStates[ch.id]?.isMuted ?? c.isMuted))
-        })
+        }, uniquingKeysWith: { _, latest in latest })
         guard !ctrls.isEmpty else { return }
         let existing = Set(scenes.map(\.name)); var idx = 1; while existing.contains("场景 \(idx)") { idx += 1 }
         scenes.append(MixerScene(name: "场景 \(idx)", channelControls: ctrls)); sceneStore.save(scenes)
@@ -143,7 +143,7 @@ final class AppModel: ObservableObject {
 
     func applyScene(_ scene: MixerScene) {
         clearSolo(); cancelTemporaryDuck(restoreVolumes: false)
-        let byID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
+        let byID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for (cid, raw) in scene.channelControls {
             let sc = raw.normalized; var s = storedSettings[cid] ?? .native
             s.volume = sc.volume; s.isMuted = sc.isMuted; s.isEnabled = true; s.isIgnored = false; s.lastUsedAt = Date()
@@ -304,7 +304,7 @@ final class AppModel: ObservableObject {
     private func initializeControls(for channels: [AppChannelSnapshot]) { for ch in channels where controls[ch.id] == nil { controls[ch.id] = storedControlFallback(for: ch.id) } }
 
     private func reconcileActiveChannels(with channels: [AppChannelSnapshot]) {
-        let byID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
+        let byID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for cid in Array(activeChannels.keys) {
             guard let cur = byID[cid] else { stopChannel(cid, gracefully: true, updateControl: false); continue }
             if activeChannels[cid]?.processObjectIDs != cur.processObjectIDs { rebuild(cur, reason: "audio process set changed") }
@@ -505,7 +505,7 @@ final class AppModel: ObservableObject {
 
     private func pollHealth() {
         guard !activeChannels.isEmpty else { updateWatchdogTimer(); return }
-        let byID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) }), snapshots = audioGraph.metricsSnapshotsSynchronously(channelIDs: activeChannels.keys)
+        let byID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest }), snapshots = audioGraph.metricsSnapshotsSynchronously(channelIDs: activeChannels.keys)
         for (cid, active) in activeChannels {
             let m = snapshots[cid] ?? AudioChannelMetricsSnapshot(); var next = controls[cid] ?? .native
             guard byID[cid]?.isRunningOutput == true else {

@@ -1,6 +1,23 @@
 # 版本记录
 
-本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.0 (Build 40)**。
+本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.1 (Build 41)**。
+
+## 0.7.1 (Build 41)
+
+稳定性修复与全量防御性加固版本：
+
+### Bug 修复与崩溃根治
+- **修复跨机存在 Cursor Subagent 重复日志时的启动约 10 秒必现闪退（`SIGTRAP` / `EXC_BREAKPOINT`）**：
+  - 解决 Cursor 在主对话与 `subagents/<id>.jsonl` 生成同文件名副本时，`LocalAgentSessionParser.scanCursorSessions` 因 `Dictionary(uniqueKeysWithValues:)` 撞到重复 session ID 触发 `fatalError` 的问题；
+  - 新增统一 `preferredSession(_:_:)` 合并策略（优先保留有 Token 用量、时间更新、元数据更完整的会话记录），并在 `scanCursorSessions`、`scanGenericAgentLogs`、`scanClaudeProjects`、`scanCodexSessions`、`scanGeminiCLISessions` 与 `scanSync` 汇总层全面去重，杜绝重复统计与 SwiftUI `ForEach` ID 冲突。
+- **消除代码库内全部 `Dictionary(uniqueKeysWithValues:)` 崩溃风险**：
+  - 将 `TokenPricingCatalog`、`PluginRegistry`、`MachHardwareSamplers`、`AggregatedProcessSampler`、`SmartCleanerStore` 与 `AppModel` 共 10 处字典构造全部升级为带显式冲突消解的 `Dictionary(_:uniquingKeysWith:)`，即使模型覆写大小写折叠、插件排序缓存重复或系统接口临时返回重复键也能安全降级不闪退。
+
+### 验证与交付产物
+- **自动化验证**：补充 Cursor subagent 重复副本与 `TokenPricingCatalog` 规范化重键回归测试后，`make test` 共执行 `278` 项测试（`4` 项按运行环境条件跳过、`0` 失败、`0` 源码告警）。
+- **通用二进制（`arm64` + `x86_64`）**：`Voice Contro1 0.7.1 (Build 41)` 严格签名与通用架构验证通过。
+  - `Voice.Contro1-0.7.1-build41.dmg`（`7.0M`）：SHA-256 `1ab70ba59cf9755539c9140e5d596e4c98c74d2a3a4021e154f1e6d44263fad7`
+  - `Voice.Contro1-0.7.1-build41.zip`（`6.9M`）：SHA-256 `e73f1023c02b1600450977b270072808f15f32244f48108b897cdcbb7b8be58f`
 
 ## 0.7.0 (Build 40)
 

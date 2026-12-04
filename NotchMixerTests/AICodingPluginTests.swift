@@ -1666,6 +1666,75 @@ final class AICodingPluginTests: XCTestCase {
         XCTAssertEqual(s2.state, .completed)
     }
 
+    func testLocalAgentSessionParserDeduplicatesCursorSubagentTranscriptsWithoutCrashing() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dupID1 = "c467c48b-64f9-4981-b702-5d5152b66688"
+        let dupID2 = "89df9c6a-fe47-4736-872b-55e6f05ef6a4"
+        let cursorProjects = root.appendingPathComponent("cursor/projects/demo/agent-transcripts", isDirectory: true)
+        let mainDir1 = cursorProjects.appendingPathComponent(dupID1, isDirectory: true)
+        let subagentsDir = cursorProjects.appendingPathComponent("parent-1/subagents", isDirectory: true)
+        let mainDir2 = cursorProjects.appendingPathComponent(dupID2, isDirectory: true)
+        try FileManager.default.createDirectory(at: mainDir1, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subagentsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mainDir2, withIntermediateDirectories: true)
+
+        let mainLine1 = #"{"type":"assistant","timestamp":"2026-09-16T10:05:00Z","project_path":"/Users/dev/demo-project","model":"claude-sonnet-4","usage":{"input_tokens":200,"output_tokens":40}}"# + "\n"
+        let subLine1 = #"{"type":"assistant","timestamp":"2026-09-16T10:00:00Z","model":"claude-sonnet-4","usage":{"input_tokens":50,"output_tokens":10}}"# + "\n"
+        try Data(mainLine1.utf8).write(to: mainDir1.appendingPathComponent("\(dupID1).jsonl"))
+        try Data(subLine1.utf8).write(to: subagentsDir.appendingPathComponent("\(dupID1).jsonl"))
+
+        let mainLine2 = #"{"type":"assistant","timestamp":"2026-09-16T11:05:00Z","title":"Newer main transcript"}"# + "\n"
+        let subLine2 = #"{"type":"user","timestamp":"2026-09-16T11:00:00Z","title":"Older subagent transcript"}"# + "\n"
+        try Data(mainLine2.utf8).write(to: mainDir2.appendingPathComponent("\(dupID2).jsonl"))
+        try Data(subLine2.utf8).write(to: subagentsDir.appendingPathComponent("\(dupID2).jsonl"))
+
+        let dirs = LocalAgentDirectoryConfig(
+            claudeBaseURL: root.appendingPathComponent("claude", isDirectory: true),
+            codexBaseURL: root.appendingPathComponent("codex", isDirectory: true),
+            cursorBaseURL: root.appendingPathComponent("cursor", isDirectory: true),
+            antigravityBaseURL: root.appendingPathComponent("antigravity", isDirectory: true)
+        )
+        let formatter = ISO8601DateFormatter()
+        let now = try XCTUnwrap(formatter.date(from: "2026-09-16T11:06:00Z"))
+        let result = LocalAgentSessionParser.scanSync(directories: dirs, now: now)
+
+        let matching1 = result.sessions.filter { $0.id == "cursor:\(dupID1)" }
+        XCTAssertEqual(matching1.count, 1)
+        XCTAssertEqual(matching1.first?.tokens.inputTokens, 200)
+        XCTAssertEqual(matching1.first?.tokens.outputTokens, 40)
+        XCTAssertEqual(matching1.first?.projectPath, "/Users/dev/demo-project")
+        XCTAssertEqual(result.providerTokens[.cursor]?.inputTokens, 200)
+        XCTAssertEqual(result.providerTokens[.cursor]?.outputTokens, 40)
+
+        let matching2 = result.sessions.filter { $0.id == "cursor:\(dupID2)" }
+        XCTAssertEqual(matching2.count, 1)
+        XCTAssertEqual(matching2.first?.title, "Newer main transcript")
+    }
+
+    func testTokenPricingCatalogHandlesDuplicateNormalizedOverrideKeysWithoutCrashing() {
+        let p1 = ModelPricing(
+            modelKey: "Claude-Sonnet-4",
+            displayName: "First",
+            inputPerMillionUSD: 3.0,
+            outputPerMillionUSD: 15.0
+        )
+        let p2 = ModelPricing(
+            modelKey: " claude-sonnet-4 ",
+            displayName: "Second",
+            inputPerMillionUSD: 4.5,
+            outputPerMillionUSD: 18.0
+        )
+        let catalog = TokenPricingCatalog(customOverrides: [
+            "Claude-Sonnet-4": p1,
+            " claude-sonnet-4 ": p2
+        ])
+        let resolved = catalog.pricing(for: "claude-sonnet-4")
+        XCTAssertNotNil(resolved)
+        XCTAssertTrue([3.0, 4.5].contains(resolved?.inputPerMillionUSD ?? -1))
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory() throws -> URL {

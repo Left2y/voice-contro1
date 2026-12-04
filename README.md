@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/macOS-15.0%2B%20%7C%2026%20Liquid%20Glass-111827?style=flat-square&logo=apple" alt="macOS 15+" />
   <img src="https://img.shields.io/badge/Arch-Universal%20(arm64%20%2B%20x86__64)-0F766E?style=flat-square" alt="Universal Binary" />
   <img src="https://img.shields.io/badge/Audio-Core%20Audio%20Process%20Tap-2563EB?style=flat-square" alt="Core Audio Process Tap" />
-  <img src="https://img.shields.io/badge/Version-v0.7.0%20(Build%2040)-059669?style=flat-square" alt="v0.7.0 Build 40" />
+  <img src="https://img.shields.io/badge/Version-v0.7.1%20(Build%2041)-059669?style=flat-square" alt="v0.7.1 Build 41" />
 </p>
 
 ![Voice Contro1 液态玻璃刘海混音主控台](./docs/images/hero-audio-mixer-notch.png)
@@ -126,20 +126,20 @@ flowchart LR
 
 ## 下载与安装
 
-### 直接下载安装包（v0.7.0 · Build 40）
+### 直接下载安装包（v0.7.1 · Build 41）
 
-前往 [**GitHub Releases (v0.7.0)**](https://github.com/Left2y/voice-contro1/releases/tag/v0.7.0) 下载通用二进制安装包（支持 Apple Silicon 与 Intel 处理器，要求 macOS 15.0 及以上，macOS 26 及以上自动启用原生 `NSGlassEffectView` 液态玻璃）：
+前往 [**GitHub Releases (v0.7.1)**](https://github.com/Left2y/voice-contro1/releases/tag/v0.7.1) 下载通用二进制安装包（支持 Apple Silicon 与 Intel 处理器，要求 macOS 15.0 及以上，macOS 26 及以上自动启用原生 `NSGlassEffectView` 液态玻璃）：
 
 | 安装包文件 | 格式 | 适用架构 | 文件大小 | SHA-256 校验值 |
 | :--- | :--- | :--- | :--- | :--- |
-| `Voice.Contro1-0.7.0-build40.dmg` | 磁盘镜像 | Universal (`arm64` + `x86_64`) | `7.8M` | `8ebf0d0a7b879da73742575cd8e0a30961d463906b967abd47b0114629507258` |
-| `Voice.Contro1-0.7.0-build40.zip` | 应用压缩包 | Universal (`arm64` + `x86_64`) | `6.9M` | `79f6eff81d4ee6b7e5ba52da808a03ea1c73103fc5b7ac36d5499a5a9a18b717` |
+| `Voice.Contro1-0.7.1-build41.dmg` | 磁盘镜像 | Universal (`arm64` + `x86_64`) | `7.0M` | `1ab70ba59cf9755539c9140e5d596e4c98c74d2a3a4021e154f1e6d44263fad7` |
+| `Voice.Contro1-0.7.1-build41.zip` | 应用压缩包 | Universal (`arm64` + `x86_64`) | `6.9M` | `e73f1023c02b1600450977b270072808f15f32244f48108b897cdcbb7b8be58f` |
 
 下载后可在终端校验文件完整性：
 
 ```bash
-shasum -a 256 Voice.Contro1-0.7.0-build40.dmg
-# 期望输出：8ebf0d0a7b879da73742575cd8e0a30961d463906b967abd47b0114629507258
+shasum -a 256 Voice.Contro1-0.7.1-build41.dmg
+# 期望输出：1ab70ba59cf9755539c9140e5d596e4c98c74d2a3a4021e154f1e6d44263fad7
 ```
 
 ### 安装与首次启动授权指引
@@ -183,7 +183,7 @@ make dmg
 make install-local
 ```
 
-> `0.7.0 (Build 40)` 发布前自动化检查结果：`make test` 全套测试 **276 项运行、4 项按运行环境条件跳过、0 失败、0 源码警告**；Release Universal 构建 (`arm64` + `x86_64`) 与严格代码签名校验通过。
+> `0.7.1 (Build 41)` 发布前自动化检查结果：`make test` 全套测试 **278 项运行、4 项按运行环境条件跳过、0 失败、0 源码警告**；Release Universal 构建 (`arm64` + `x86_64`) 与严格代码签名校验通过。
 
 ---
 

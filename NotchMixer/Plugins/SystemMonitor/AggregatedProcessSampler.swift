@@ -251,7 +251,7 @@ final class AggregatedProcessSampler {
         let canonical = candidates.sorted { compareCanonical($0, $1, sortMode: sortMode) }
         guard !previousOrder.isEmpty, canonical.count > 1 else { return canonical }
 
-        let rankByID = Dictionary(uniqueKeysWithValues: previousOrder.enumerated().map { ($1, $0) })
+        let rankByID = Dictionary(previousOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
         var ordered = candidates.filter { rankByID[$0.id] != nil }.sorted { (rankByID[$0.id] ?? .max) < (rankByID[$1.id] ?? .max) }
 
         for newcomer in canonical where rankByID[newcomer.id] == nil {

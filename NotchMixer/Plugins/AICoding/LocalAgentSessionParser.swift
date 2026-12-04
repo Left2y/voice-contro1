@@ -161,15 +161,27 @@ struct LocalAgentSessionParser: LocalAgentSessionParsing, Sendable {
         if let oc = directories.opencodeDataBaseURL { sessions.append(contentsOf: scanOpenCodeSessions(baseURL: oc, pricingCatalog: pricingCatalog, staleInterval: staleInterval, calendar: calendar, now: now)) }
         if let gem = directories.geminiBaseURL { sessions.append(contentsOf: scanGeminiCLISessions(baseURL: gem, pricingCatalog: pricingCatalog, staleInterval: staleInterval, maxFiles: maxFilesPerProvider, calendar: calendar, now: now)) }
 
+        let uniqueSessions = Array(Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: preferredSession).values)
         var pTok: [AIProviderKind: AITokenBreakdown] = [:], pCost: [AIProviderKind: Double] = [:], tTok: [AIProviderKind: AITokenBreakdown] = [:], tCost: [AIProviderKind: Double] = [:]
-        for s in sessions {
+        for s in uniqueSessions {
             if s.tokens != .zero { pTok[s.provider] = (pTok[s.provider] ?? .zero) + s.tokens }
             if let c = s.estimatedCostUSD { pCost[s.provider] = (pCost[s.provider] ?? 0) + c }
             if let tt = s.todayTokens, tt != .zero { tTok[s.provider] = (tTok[s.provider] ?? .zero) + tt }
             if let tc = s.todayEstimatedCostUSD { tCost[s.provider] = (tCost[s.provider] ?? 0) + tc }
         }
-        let sorted = sessions.sorted { $0.state.sortPriority != $1.state.sortPriority ? $0.state.sortPriority < $1.state.sortPriority : ($0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id < $1.id) }
+        let sorted = uniqueSessions.sorted { $0.state.sortPriority != $1.state.sortPriority ? $0.state.sortPriority < $1.state.sortPriority : ($0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id < $1.id) }
         return LocalAgentScanResult(sessions: sorted, providerTokens: pTok, providerCostsUSD: pCost, todayProviderTokens: tTok, todayProviderCostsUSD: tCost, providerQuotas: providerQuotas, scannedAt: now)
+    }
+
+    private static func preferredSession(_ lhs: AISessionSummary, _ rhs: AISessionSummary) -> AISessionSummary {
+        let lhsHasTokens = lhs.tokens != .zero
+        let rhsHasTokens = rhs.tokens != .zero
+        if lhsHasTokens != rhsHasTokens { return lhsHasTokens ? lhs : rhs }
+        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt ? lhs : rhs }
+        if lhs.tokens.totalTokens != rhs.tokens.totalTokens { return lhs.tokens.totalTokens > rhs.tokens.totalTokens ? lhs : rhs }
+        let lhsScore = (lhs.projectPath?.isEmpty == false ? 2 : 0) + (lhs.modelID?.isEmpty == false ? 1 : 0) + (lhs.estimatedCostUSD != nil ? 1 : 0)
+        let rhsScore = (rhs.projectPath?.isEmpty == false ? 2 : 0) + (rhs.modelID?.isEmpty == false ? 1 : 0) + (rhs.estimatedCostUSD != nil ? 1 : 0)
+        return lhsScore >= rhsScore ? lhs : rhs
     }
 
     private struct TokenEvent { let model: String?; let tokens: AITokenBreakdown; let timestamp: Date? }
@@ -218,7 +230,9 @@ struct LocalAgentSessionParser: LocalAgentSessionParsing, Sendable {
         let liveByID = loadClaudeLiveSessions(baseURL: baseURL)
         var byID: [String: AISessionSummary] = [:]
         for url in collectFilesByExtension(in: baseURL.appendingPathComponent("projects", isDirectory: true), extensions: ["jsonl"], maxFilesPerExtension: maxFiles)["jsonl"] ?? [] {
-            if let p = parseClaudeSessionFile(url: url, liveByID: liveByID, pricingCatalog: pricingCatalog, staleInterval: staleInterval, calendar: calendar, now: now) { byID[p.id] = p }
+            if let p = parseClaudeSessionFile(url: url, liveByID: liveByID, pricingCatalog: pricingCatalog, staleInterval: staleInterval, calendar: calendar, now: now) {
+                byID[p.id] = byID[p.id].map { preferredSession($0, p) } ?? p
+            }
         }
         for (rawID, live) in liveByID where live.isAlive && byID["claude:\(rawID)"] == nil {
             let state: AISessionSummary.State = (live.status?.lowercased()).flatMap { $0 == "idle" ? nil : parseExplicitState($0) } ?? .completed
@@ -303,7 +317,7 @@ struct LocalAgentSessionParser: LocalAgentSessionParsing, Sendable {
         var byID: [String: AISessionSummary] = [:], newestQuota: DirectProviderQuotaPayload?
         for url in collectFilesByExtension(in: baseURL.appendingPathComponent("sessions", isDirectory: true), extensions: ["jsonl"], maxFilesPerExtension: maxFiles)["jsonl"] ?? [] {
             if let p = parseCodexRolloutFile(url: url, index: index, pricingCatalog: pricingCatalog, staleInterval: staleInterval, calendar: calendar, now: now) {
-                byID[p.rawID] = p.session
+                byID[p.rawID] = byID[p.rawID].map { preferredSession($0, p.session) } ?? p.session
                 if let q = p.quota, (q.updatedAt ?? .distantPast) > (newestQuota?.updatedAt ?? .distantPast) { newestQuota = q }
             }
         }
@@ -538,7 +552,7 @@ struct LocalAgentSessionParser: LocalAgentSessionParsing, Sendable {
 
     private static func scanGeminiCLISessions(baseURL: URL, pricingCatalog: TokenPricingCatalog, staleInterval: TimeInterval, maxFiles: Int, calendar: Calendar, now: Date) -> [AISessionSummary] {
         let files = collectFilesByExtension(in: baseURL.appendingPathComponent("tmp", isDirectory: true), extensions: ["json"], maxFilesPerExtension: maxFiles)["json"] ?? []
-        return files.filter { $0.lastPathComponent.hasPrefix("session-") && $0.deletingLastPathComponent().lastPathComponent == "chats" }.compactMap { url in
+        let parsed: [AISessionSummary] = files.filter { $0.lastPathComponent.hasPrefix("session-") && $0.deletingLastPathComponent().lastPathComponent == "chats" }.compactMap { url in
             guard let data = try? Data(contentsOf: url), let dict = AIJSON.object(from: data), let msgs = dict["messages"] as? [[String: Any]], !msgs.isEmpty else { return nil }
             let sid = (dict["sessionId"] as? String) ?? url.deletingPathExtension().lastPathComponent
             let updatedAt = AICodingDateParser.parse(dict["lastUpdated"] as? String) ?? AICodingDateParser.parse(dict["startTime"] as? String) ?? fileModDate(url) ?? now
@@ -555,10 +569,14 @@ struct LocalAgentSessionParser: LocalAgentSessionParsing, Sendable {
             let stats = aggregateTurnStats(events, fallbackModel: lastModel, fallbackDate: updatedAt, lastTurn: lastTurn, pricing: pricingCatalog, calendar: calendar, now: now)
             return AISessionSummary(id: "gemini:\(sid)", provider: .gemini, title: snippet ?? "Gemini CLI \(sid.prefix(8))", state: resolveState(updatedAt, base: .completed, staleInterval: staleInterval, now: now), contextFillFraction: stats.ctxFill, tokens: stats.total, estimatedCostUSD: stats.cost, todayTokens: stats.today, todayEstimatedCostUSD: stats.todayCost, updatedAt: updatedAt, modelID: lastModel)
         }
+        return Array(Dictionary(parsed.map { ($0.id, $0) }, uniquingKeysWith: preferredSession).values)
     }
 
     private static func scanCursorSessions(cursorBaseURL: URL, cursorAppSupportBaseURL: URL?, pricingCatalog: TokenPricingCatalog, staleInterval: TimeInterval, maxFiles: Int, calendar: Calendar, now: Date) -> [AISessionSummary] {
-        var byID = Dictionary(uniqueKeysWithValues: scanGenericAgentLogs(baseURL: cursorBaseURL, provider: .cursor, defaultBundleID: TerminalAppTarget.cursor.primaryBundleID, pricingCatalog: pricingCatalog, staleInterval: staleInterval, maxFiles: maxFiles, calendar: calendar, now: now).map { ($0.id, $0) })
+        var byID = Dictionary(
+            scanGenericAgentLogs(baseURL: cursorBaseURL, provider: .cursor, defaultBundleID: TerminalAppTarget.cursor.primaryBundleID, pricingCatalog: pricingCatalog, staleInterval: staleInterval, maxFiles: maxFiles, calendar: calendar, now: now).map { ($0.id, $0) },
+            uniquingKeysWith: preferredSession
+        )
         if let appSupport = cursorAppSupportBaseURL {
             let composers: [AISessionSummary]? = SQLiteReadOnlyReader.withDatabase(at: appSupport.appendingPathComponent("User/globalStorage/state.vscdb")) { db in
                 guard SQLiteReadOnlyReader.tableExists(db, named: "cursorDiskKV") else { return [] }
@@ -624,7 +642,7 @@ struct LocalAgentSessionParser: LocalAgentSessionParsing, Sendable {
             let fill = AIJSON.double(dict["context_fill_fraction"]) ?? contextFill(lastTurn: tok, model: model, pricing: pricingCatalog)
             out.append(AISessionSummary(id: "\(provider.rawValue):\(sid)", provider: provider, title: AIJSON.string(in: dict, keys: ["title", "name"]) ?? sid, projectPath: AIJSON.string(in: dict, keys: ["project_path", "projectPath", "cwd"]), gitBranch: AIJSON.string(in: dict, keys: ["git_branch", "gitBranch"]), state: resolveState(u, base: parseExplicitState(AIJSON.string(in: dict, keys: ["state", "status"])), staleInterval: staleInterval, now: now), contextFillFraction: fill, tokens: tok, estimatedCostUSD: cost, todayTokens: isToday ? tok : .zero, todayEstimatedCostUSD: isToday ? cost : nil, updatedAt: u, terminalBundleID: AIJSON.string(in: dict, keys: ["terminal_bundle_id", "terminalBundleID"]) ?? defaultBundleID, modelID: model))
         }
-        return out
+        return Array(Dictionary(out.map { ($0.id, $0) }, uniquingKeysWith: preferredSession).values)
     }
 
     private static func collectFilesByExtension(in directory: URL, extensions: Set<String>, maxFilesPerExtension: Int) -> [String: [URL]] {

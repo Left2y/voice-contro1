@@ -123,7 +123,7 @@ final class SmartCleanerStore: ObservableObject {
         do {
             let scanned = try await devCacheScanner.scan(enabledCategories: enabledCategories)
             guard !Task.isCancelled, cacheScanGeneration == gen else { return }
-            let prev = Dictionary(uniqueKeysWithValues: devCacheCandidates.map { ($0.id, $0.isSelected) })
+            let prev = Dictionary(devCacheCandidates.map { ($0.id, $0.isSelected) }, uniquingKeysWith: { _, latest in latest })
             devCacheCandidates = scanned.map { c in var u = c; if let p = prev[c.id], c.canToggleSelection { u.isSelected = p }; return u }
             lastCacheScanAt = Date(); lastRootMtimes = snapshotRootMtimes(); refreshDiskStatus()
         } catch is CancellationError { return } catch { if cacheScanGeneration == gen { lastErrorMessage = error.localizedDescription } }

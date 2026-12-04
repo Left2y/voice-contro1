@@ -168,7 +168,7 @@ final class MachNetworkSampler {
         if stamp != todayDayStamp { todayDayStamp = stamp; todayDownloadBytes = 0; todayUploadBytes = 0; persistToday(); lastPersistedUptime = uptime }
         let counters = Self.readInterfaceCounters()
         if (uptime - cachedDefaultRoute.uptime) >= 5 { cachedDefaultRoute = (uptime, Self.defaultRouteInterfaceName()) }
-        let defRoute = cachedDefaultRoute.name, byName = Dictionary(uniqueKeysWithValues: counters.map { ($0.name, $0) })
+        let defRoute = cachedDefaultRoute.name, byName = Dictionary(counters.map { ($0.name, $0) }, uniquingKeysWith: { _, latest in latest })
         defer { previousCounters = byName; previousTimestamp = uptime }
 
         guard let prev = previousCounters, let prevTs = previousTimestamp else {

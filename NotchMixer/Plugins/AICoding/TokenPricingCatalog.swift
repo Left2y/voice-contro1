@@ -146,12 +146,12 @@ struct TokenPricingCatalog: Sendable {
     private let builtInByKey: [String: ModelPricing]
 
     init(customOverrides: [String: ModelPricing] = [:], usdToCNYRate: Double = TokenPricingCatalog.defaultUSDToCNYRate) {
-        self.customOverrides = Dictionary(uniqueKeysWithValues: customOverrides.compactMap { k, v in
+        self.customOverrides = Dictionary(customOverrides.compactMap { k, v in
             let norm = Self.normalizeModelName(k)
             return (!norm.isEmpty && !Self.isSyntheticModel(norm)) ? (norm, v) : nil
-        })
+        }, uniquingKeysWith: { _, latest in latest })
         self.usdToCNYRate = (usdToCNYRate.isFinite && usdToCNYRate > 0) ? usdToCNYRate : Self.defaultUSDToCNYRate
-        self.builtInByKey = Dictionary(uniqueKeysWithValues: Self.builtInModels.map { ($0.modelKey, $0) })
+        self.builtInByKey = Dictionary(Self.builtInModels.map { ($0.modelKey, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
     static func isSyntheticModel(_ model: String?) -> Bool {
