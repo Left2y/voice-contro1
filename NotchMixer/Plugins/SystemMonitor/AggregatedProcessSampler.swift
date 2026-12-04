@@ -330,7 +330,8 @@ final class AggregatedProcessSampler {
 
             let cpuTicks = gotRusage ? (rusage.ri_user_time &+ rusage.ri_system_time) : 0
             let memBytes = gotRusage ? (rusage.ri_phys_footprint > 0 ? rusage.ri_phys_footprint : rusage.ri_resident_size) : 0
-            let cpuNs = UInt64((Double(cpuTicks) * machTimebaseScale.numer / machTimebaseScale.denom).rounded())
+            let scaled = machTimebaseScale.denom > 0 ? (Double(cpuTicks) * machTimebaseScale.numer / machTimebaseScale.denom).rounded() : 0
+            let cpuNs = (scaled.isFinite && scaled > 0) ? UInt64(min(scaled, Double(Int64.max))) : 0
 
             samples.append(RawProcessTelemetrySample(
                 pid: pid, parentPID: pid_t(bsd.pbi_ppid), uid: bsd.pbi_uid, processName: name,

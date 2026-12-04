@@ -191,7 +191,10 @@ struct PowerAndDeviceDetailView: View {
 
     private func rightDiagnosticsColumn(snapshot: SystemMonitorSnapshot, power: PowerSnapshot) -> some View {
         let condColor: Color = (power.batteryCondition?.localizedCaseInsensitiveContains("normal") == true) ? accent : (power.batteryCondition == nil ? .white.opacity(0.56) : .orange)
-        let cycleText = power.cycleCount.map { c in (power.designCycleCount ?? 0) > 0 ? "\(c) / \(power.designCycleCount!)" : "\(c)" } ?? "--"
+        let cycleText = power.cycleCount.map { c in
+            if let design = power.designCycleCount, design > 0 { return "\(c) / \(design)" }
+            return "\(c)"
+        } ?? "--"
         let ampsText = power.batteryAmps.flatMap { $0.isFinite ? String(format: $0 < -0.005 ? "-%.2f A" : "%.2f A", abs($0)) : nil } ?? "--"
         let timeLabel = (power.isCharging && power.timeToFullMinutes != nil) ? "充满时间" : ((!power.isPluggedIn && power.timeToEmptyMinutes != nil) ? "预计续航" : "电池时间")
         let timeValue = power.isCharging ? SystemTelemetryFormatter.durationMinutes(power.timeToFullMinutes) : (!power.isPluggedIn ? SystemTelemetryFormatter.durationMinutes(power.timeToEmptyMinutes) : (power.batteryPercent == 100 ? "已充满" : "--"))

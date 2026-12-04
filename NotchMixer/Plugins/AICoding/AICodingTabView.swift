@@ -323,8 +323,9 @@ private struct AISessionRowView: View {
 
     private func relativeAgeText(_ date: Date) -> String {
         let elapsed = max(Date().timeIntervalSince(date), 0)
+        guard elapsed.isFinite else { return "刚刚" }
         if elapsed < 60 { return "刚刚" }
-        let mins = Int(elapsed / 60)
+        let mins = Int(min(elapsed / 60, Double(365 * 1_440 * 100)))
         return mins < 60 ? "\(mins)m" : (mins < 1440 ? "\(mins / 60)h" : "\(mins / 1440)d")
     }
 }

@@ -333,7 +333,8 @@ final class AICodingStore: ObservableObject {
                 if mHas, let magpie, !magpie.windows.isEmpty, (magpie.updatedAt ?? .distantPast) > (direct.updatedAt ?? .distantPast) { return mapM(magpie) }
                 return mapD(direct)
             }
-            return mHas ? mapM(magpie!) : mapD(direct)
+            if mHas, let magpie { return mapM(magpie) }
+            return mapD(direct)
         }
         if let magpie { return mapM(magpie) }
         if let direct { return mapD(direct) }

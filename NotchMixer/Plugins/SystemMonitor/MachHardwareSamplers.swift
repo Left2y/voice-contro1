@@ -259,7 +259,8 @@ final class MachNetworkSampler {
         var map: [String: Builder] = [:], cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let cur = cursor {
             defer { cursor = cur.pointee.ifa_next }
-            let name = String(cString: cur.pointee.ifa_name); var e = map[name] ?? Builder()
+            guard let rawName = cur.pointee.ifa_name else { continue }
+            let name = String(cString: rawName); var e = map[name] ?? Builder()
             let flags = Int32(cur.pointee.ifa_flags)
             e.isUp = e.isUp || ((flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0)
             e.isLoopback = e.isLoopback || ((flags & IFF_LOOPBACK) != 0)

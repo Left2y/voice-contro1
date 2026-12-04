@@ -7,7 +7,7 @@ RELEASE_DERIVED_DATA := .build/ReleaseDerivedData
 APP_NAME := Voice Contro1
 LOCAL_APP := $(abspath ..)/$(APP_NAME).app
 
-.PHONY: project build release install-local dmg test integration-test real-app-test clean
+.PHONY: project build release install-local dmg test integration-test real-app-test ci clean
 
 project:
 	xcodegen generate
@@ -41,6 +41,9 @@ integration-test: project
 
 real-app-test: project
 	xcodebuild -project $(PROJECT) -scheme $(REAL_APP_INTEGRATION_SCHEME) -destination '$(DESTINATION)' -only-testing:NotchMixerTests/RealApplicationAudioTests test
+
+ci:
+	./scripts/ci-deep.sh
 
 clean:
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) clean

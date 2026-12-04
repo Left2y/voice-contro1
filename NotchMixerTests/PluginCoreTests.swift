@@ -571,7 +571,10 @@ final class PluginCoreTests: XCTestCase {
 
         controller.show()
         controller.presentation.expand()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        let transitionStartDeadline = Date().addingTimeInterval(0.20)
+        while !controller.transitionCoordinator.phase.isTransitioning && Date() < transitionStartDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
 
         XCTAssertTrue(
             controller.transitionCoordinator.phase.isTransitioning,
@@ -579,7 +582,13 @@ final class PluginCoreTests: XCTestCase {
         )
         model.pluginRegistry.selectTab(widePlugin.id)
 
-        RunLoop.main.run(until: Date().addingTimeInterval(0.75))
+        let expectedWideWidth = PluginPanelLayoutSpec.wideWidth + NotchIslandShape.topCurl * 2
+        let settleDeadline = Date().addingTimeInterval(1.50)
+        while (controller.transitionCoordinator.phase.isTransitioning
+               || controller.chromeWindow.frame.width < expectedWideWidth)
+            && Date() < settleDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
         controller.window.contentView?.layoutSubtreeIfNeeded()
         controller.chromeWindow.contentView?.layoutSubtreeIfNeeded()
         controller.window.display()

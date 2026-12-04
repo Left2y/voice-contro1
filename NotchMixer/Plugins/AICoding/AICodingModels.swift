@@ -117,8 +117,9 @@ struct AIQuotaWindow: Identifiable, Codable, Equatable, Hashable, Sendable {
     static func formatCountdown(to resetsAt: Date?, relativeTo now: Date = Date()) -> String? {
         guard let resetsAt else { return nil }
         let remaining = resetsAt.timeIntervalSince(now)
+        guard remaining.isFinite else { return nil }
         if remaining <= 0 { return "已重置" }
-        let sec = Int(remaining.rounded(.down))
+        let sec = Int(min(remaining.rounded(.down), Double(365 * 86_400 * 10)))
         if sec < 60 { return "<1m" }
         let mins = sec / 60, d = mins / 1_440, h = (mins % 1_440) / 60, m = mins % 60
         if d > 0 { return h > 0 ? "\(d)d \(h)h" : "\(d)d" }

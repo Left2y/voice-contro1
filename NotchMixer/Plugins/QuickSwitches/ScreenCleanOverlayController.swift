@@ -143,6 +143,9 @@ final class AppKitScreenCleanOverlayPresenter: ScreenCleanOverlayPresenting {
             w.alphaValue = shouldFadeIn ? 0 : 1
 
             let host = NSHostingView(rootView: ScreenCleanOverlayView(state: state, isPrimaryDisplay: isPrimary, onDismissRequested: onDismissRequested).environment(\.colorScheme, .dark))
+            host.sizingOptions = []
+            host.safeAreaRegions = []
+            host.sceneBridgingOptions = []
             host.frame = NSRect(origin: .zero, size: screen.frame.size)
             host.autoresizingMask = [.width, .height]
             w.contentView = host

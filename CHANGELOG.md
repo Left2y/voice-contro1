@@ -1,6 +1,31 @@
 # 版本记录
 
-本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.2 (Build 42)**。
+本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.3 (Build 43)**。
+
+## 0.7.3 (Build 43)
+
+通过多维度 Sanitizer、静态分析与跨版本 CI 压测深度加固，彻底根治窗口约束重入回路与跨机器极端数据隐患：
+
+### Bug 修复与深度加固
+- **彻底斩断 `NSHostingView.windowDidLayout` → `updateAnimatedWindowSize` → `Update Constraints in Window` 重入异常回路（`NSGenericException`）**：
+  - 在 TSan 高负载并发与 120 Hz 五标签连续切换压测下捕获并定位 `MixerInteractiveWindow` 被 AppKit Auto Layout 反向拉伸导致约束循环的原发链路；
+  - 引入共享基类 `MixerManagedFrameWindow`（`NotchIslandWindow` / `MenuBarPanel` / `MixerChromeWindow` 统一继承），通过 `locksFrameToManagedUpdates` + `applyManagedFrame(_:display:)` 锁定窗口唯一几何控制权，直接拦截外部/系统约束引擎对 `setFrame`、`setContentSize`、`setFrameOrigin`、`setFrameTopLeftPoint` 与 `constrainFrameRect` 的越权改写；
+  - 在 `MixerSurfaceHostingView` 及清洁遮罩 `NSHostingView` 上同时断开 `sizingOptions = []`、`safeAreaRegions = []`、`sceneBridgingOptions = []` 与 `intrinsicContentSize = noIntrinsicMetric`，避免视图树安全区与内在尺寸联动触发窗口约束重写。
+- **跨机器极端数据与工具链防御性加固**：
+  - 为 `AICoding`（倒计时格式化、直连速率窗口、`IncrementalJSONLCache` 与配额解析）、`SystemMonitor`（`ifaddrs` 接口名空指针、时间基准除零与整数溢出、`PowerFlowDetailView` 强制解包）、`AudioMixer`（`NowPlayingMonitor` 强制解包）与 `NotchIslandWindowPlacement`（`NaN`/`Inf`/极端尺寸钳位）全面清除强制解包与浮点转整数陷阱；
+  - 将全部 3 处 macOS 26 `NSGlassEffectView` / `.glassEffect` 调用封装进 `#if compiler(>=6.2)` 条件编译，兼容 Xcode 16（macOS 15 Runner）与 Xcode 26+ 工具链并存构建；
+  - 消除 `PluginCoreTests.testTabSwitchDuringExpandAnimationAppliesFinalWideFrameAfterTransitionCompletes` 在高负载 TSan 下的固定 `0.03s` 时序抖动。
+
+### 深度 CI 流水线与验证产物
+- **本地 7 阶段深度 CI（`make ci` / `scripts/ci-deep.sh`）+ GitHub Actions 双系统矩阵（`.github/workflows/ci.yml`，`macos-15` + `macos-26`）**：
+  - Stage 1 静态崩溃模式与隐私门禁通过（0 处 `uniqueKeysWithValues`、`displayIfNeeded`、`CATransaction.flush`、未隔离 `NSHostingView`、控制器裸 `setFrame` 或本地路径泄露）；
+  - Stage 2 全量 Debug 测试 **285 项执行（4 项按环境条件跳过、0 失败、0 源码告警）**；
+  - Stage 3 **AddressSanitizer + UndefinedBehaviorSanitizer**：全量 **285 项执行（4 项按环境条件跳过、0 失败、0 源码告警）**；
+  - Stage 4 **ThreadSanitizer**：92 项并发与压测（含 `DeepStabilityStressTests` 5 项全通过且连续 3 轮复验 0 失败、0 数据竞争、0 布局异常）；
+  - Stage 5 Release `xcodebuild analyze` 静态分析通过且 **0 源码告警**；
+  - Stage 6 **通用二进制（`arm64` + `x86_64`）**：`Voice Contro1 0.7.3 (Build 43)` 严格签名、系统动态库依赖审计与 DMG 校验通过；Stage 7 本地 15 秒冷启动无新增崩溃报告且系统音量保持不变。
+  - `Voice.Contro1-0.7.3-build43.dmg`（`7.0M`）：SHA-256 `2a57f5cf256aff8c4930bcb945114c8bde303a0abc97b39332e9068d20a15718`
+  - `Voice.Contro1-0.7.3-build43.zip`（`6.9M`）：SHA-256 `0860b3eb67c415987bf8a0c8bb735c69965f182503c981625366332edaa58637`
 
 ## 0.7.2 (Build 42)
 

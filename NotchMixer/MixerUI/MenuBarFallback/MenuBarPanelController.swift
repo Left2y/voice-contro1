@@ -431,13 +431,13 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
 
         let isShrinking = contentFrame.width < panel.frame.width || contentFrame.height < panel.frame.height
         if isShrinking {
-            panel.setFrame(contentFrame, display: false)
-            chromeWindow.setFrame(chromeFrame, display: false)
+            panel.applyManagedFrame(contentFrame, display: false)
+            chromeWindow.applyManagedFrame(chromeFrame, display: false)
             (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
         } else {
-            chromeWindow.setFrame(chromeFrame, display: false)
+            chromeWindow.applyManagedFrame(chromeFrame, display: false)
             (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
-            panel.setFrame(contentFrame, display: false)
+            panel.applyManagedFrame(contentFrame, display: false)
         }
         if reorderChrome, panel.isVisible, chromeWindow.isVisible {
             chromeWindow.order(.below, relativeTo: panel.windowNumber)

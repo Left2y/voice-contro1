@@ -10,18 +10,26 @@ enum NotchIslandPrimaryClickPolicy {
 
 enum NotchIslandWindowPlacement {
     static func frame(notchCenterX: CGFloat, screenTop: CGFloat, windowSize: CGSize) -> CGRect {
-        let center = (notchCenterX * 2).rounded() / 2
-        let width = alignedWidth(Int(ceil(windowSize.width)), minimum: 1, adjust: 1, center: center)
-        let height = max(ceil(windowSize.height), 1)
-        let top = screenTop.rounded()
+        let safeCenterX = notchCenterX.isFinite ? notchCenterX : 0
+        let safeScreenTop = screenTop.isFinite ? screenTop : 0
+        let rawWidth = windowSize.width.isFinite ? min(max(windowSize.width, 1), 16_384) : 1
+        let rawHeight = windowSize.height.isFinite ? min(max(windowSize.height, 1), 16_384) : 1
+        let center = (safeCenterX * 2).rounded() / 2
+        let width = alignedWidth(Int(ceil(rawWidth)), minimum: 1, adjust: 1, center: center)
+        let height = max(ceil(rawHeight), 1)
+        let top = safeScreenTop.rounded()
         return CGRect(x: center - width / 2, y: top - height, width: width, height: height)
     }
 
     static func contentFrame(inside chromeFrame: CGRect) -> CGRect {
-        let inset = NotchIslandShape.hostingHorizontalInset(for: chromeFrame.size)
-        let availableWidth = max(chromeFrame.width - inset * 2, 0)
-        let width = alignedWidth(Int(floor(availableWidth)), minimum: 0, adjust: -1, center: chromeFrame.midX)
-        return CGRect(x: chromeFrame.midX - width / 2, y: chromeFrame.minY, width: width, height: chromeFrame.height)
+        let safeWidth = chromeFrame.width.isFinite ? min(max(chromeFrame.width, 0), 16_384) : 0
+        let safeHeight = chromeFrame.height.isFinite ? min(max(chromeFrame.height, 0), 16_384) : 0
+        let safeMidX = chromeFrame.midX.isFinite ? chromeFrame.midX : 0
+        let safeMinY = chromeFrame.minY.isFinite ? chromeFrame.minY : 0
+        let inset = NotchIslandShape.hostingHorizontalInset(for: CGSize(width: safeWidth, height: safeHeight))
+        let availableWidth = max(safeWidth - inset * 2, 0)
+        let width = alignedWidth(Int(floor(availableWidth)), minimum: 0, adjust: -1, center: safeMidX)
+        return CGRect(x: safeMidX - width / 2, y: safeMinY, width: width, height: safeHeight)
     }
 
     private static func alignedWidth(_ base: Int, minimum: Int, adjust: Int, center: CGFloat) -> CGFloat {
@@ -513,13 +521,13 @@ final class NotchIslandWindowController {
 
         let isShrinking = contentFrame.width < window.frame.width || contentFrame.height < window.frame.height
         if isShrinking {
-            window.setFrame(contentFrame, display: false)
-            chromeWindow.setFrame(chromeFrame, display: false)
+            window.applyManagedFrame(contentFrame, display: false)
+            chromeWindow.applyManagedFrame(chromeFrame, display: false)
             (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
         } else {
-            chromeWindow.setFrame(chromeFrame, display: false)
+            chromeWindow.applyManagedFrame(chromeFrame, display: false)
             (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
-            window.setFrame(contentFrame, display: false)
+            window.applyManagedFrame(contentFrame, display: false)
         }
         if reorderChrome, isShown, window.isVisible, chromeWindow.isVisible {
             chromeWindow.order(.below, relativeTo: window.windowNumber)

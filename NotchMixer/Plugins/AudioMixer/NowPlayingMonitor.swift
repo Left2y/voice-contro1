@@ -286,9 +286,11 @@ final class SystemMediaNowPlayingProvider: NowPlayingProviding {
         let prefLower = preferredBundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         let scriptTarget: (appName: String, bundleID: String)? = {
-            if prefLower == Self.appleMusicBundleID.lowercased(), running.contains(prefLower!) { return ("Music", Self.appleMusicBundleID) }
-            if prefLower == Self.spotifyBundleID.lowercased(), running.contains(prefLower!) { return ("Spotify", Self.spotifyBundleID) }
-            guard prefLower == nil else { return nil }
+            if let prefLower {
+                if prefLower == Self.appleMusicBundleID.lowercased(), running.contains(prefLower) { return ("Music", Self.appleMusicBundleID) }
+                if prefLower == Self.spotifyBundleID.lowercased(), running.contains(prefLower) { return ("Spotify", Self.spotifyBundleID) }
+                return nil
+            }
             for c in [mostRecentNotificationBundleID?.lowercased(), Self.appleMusicBundleID.lowercased(), Self.spotifyBundleID.lowercased()].compactMap({ $0 }) where running.contains(c) {
                 return c == Self.appleMusicBundleID.lowercased() ? ("Music", Self.appleMusicBundleID) : ("Spotify", Self.spotifyBundleID)
             }
@@ -315,8 +317,14 @@ final class SystemMediaNowPlayingProvider: NowPlayingProviding {
             accessibilityPromptHandler()
             return .permissionRequired(.accessibility, "请开启辅助功能权限以控制播放与读取曲目")
         }
-        let axTarget: String? = (preferredBundleID != nil && prefLower != nil && prefLower != Self.appleMusicBundleID.lowercased() && prefLower != Self.spotifyBundleID.lowercased() && running.contains(prefLower!))
-            ? preferredBundleID : Self.orderedThirdPartyPlayers.first { running.contains($0.bundleID.lowercased()) }?.bundleID
+        let axTarget: String? = if let preferredBundleID, let prefLower,
+                                   prefLower != Self.appleMusicBundleID.lowercased(),
+                                   prefLower != Self.spotifyBundleID.lowercased(),
+                                   running.contains(prefLower) {
+            preferredBundleID
+        } else {
+            Self.orderedThirdPartyPlayers.first { running.contains($0.bundleID.lowercased()) }?.bundleID
+        }
         if let axTarget, let res = axBridge.performCommand(command, bundleID: axTarget) { return res }
         return mediaKeyPoster(command) ? .succeeded(optimisticIsPlaying: nil) : .unavailable("无法发送系统媒体按键")
     }

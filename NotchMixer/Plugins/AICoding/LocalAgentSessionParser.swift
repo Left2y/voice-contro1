@@ -78,10 +78,18 @@ private enum IncrementalJSONLCache {
         if let existing, existing.fileSize == size, existing.mtimeSec == mtSec, existing.mtimeNsec == mtNsec,
            let cached = (existing.fullState ?? existing.committedState).value as? State { return (cached, modDate) }
 
-        let prevState = existing?.committedState.value as? State
-        let canResume = existing != nil && size >= (existing?.committedOffset ?? 0) && prevState != nil
-        let startOffset: Int64 = canResume ? existing!.committedOffset : 0
-        var committed = canResume ? prevState! : initial()
+        let startOffset: Int64
+        let canResume: Bool
+        var committed: State
+        if let existing, size >= existing.committedOffset, let prevState = existing.committedState.value as? State {
+            canResume = true
+            startOffset = existing.committedOffset
+            committed = prevState
+        } else {
+            canResume = false
+            startOffset = 0
+            committed = initial()
+        }
         guard size > startOffset else { return size == 0 ? nil : (committed, modDate) }
 
         let toRead = Int(min(size - startOffset, 32 * 1024 * 1024))

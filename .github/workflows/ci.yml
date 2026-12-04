@@ -1,0 +1,43 @@
+name: Deep CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: deep-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deep-ci:
+    name: Deep CI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print environment info
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Run Deep CI Pipeline (headless)
+        run: ./scripts/ci-deep.sh --ci-headless
+
+      - name: Upload Release DMG Artifact
+        if: matrix.os == 'macos-26'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceContro1-DMG-${{ matrix.os }}
+          path: build/*.dmg
+          if-no-files-found: error

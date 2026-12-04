@@ -306,7 +306,8 @@ enum AntigravityQuotaProbe {
         func rank(_ p: DirectProviderQuotaPayload) -> (Int64, Double, Int, Int, Date) {
             let active = p.windows.compactMap { ($0.effectiveUsedFraction ?? 0) > 0.0001 ? $0.resetsAt : nil }
             let maxTS = (active.isEmpty ? p.windows.compactMap(\.resetsAt) : active).map(\.timeIntervalSince1970).max() ?? 0
-            return (maxTS > 0 ? Int64(floor(maxTS / 300.0)) : 0, p.windows.reduce(0.0) { $0 + ($1.effectiveUsedFraction ?? 0) }, p.source == .direct ? 1 : 0, p.windows.count, p.updatedAt ?? .distantPast)
+            let bucket = (maxTS.isFinite && maxTS > 0 && maxTS < 1e15) ? Int64(floor(maxTS / 300.0)) : 0
+            return (bucket, p.windows.reduce(0.0) { $0 + ($1.effectiveUsedFraction ?? 0) }, p.source == .direct ? 1 : 0, p.windows.count, p.updatedAt ?? .distantPast)
         }
         return nonEmpty.max { l, r in
             let (a, b) = (rank(l), rank(r))
@@ -364,7 +365,9 @@ enum AntigravityQuotaProbe {
         let windows = groupModelQuotaConfigs(((us["cascadeModelConfigData"] as? [String: Any])?["clientModelConfigs"] as? [[String: Any]]) ?? [])
         guard !windows.isEmpty else { return nil }
         let t = rawPlan?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let plan: String? = (t?.isEmpty == false) ? (t!.caseInsensitiveCompare("Google AI Ultra") == .orderedSame ? "AI Ultra" : (t!.caseInsensitiveCompare("Google AI Pro") == .orderedSame ? "AI Pro" : t)) : nil
+        let plan: String? = if let t, !t.isEmpty {
+            t.caseInsensitiveCompare("Google AI Ultra") == .orderedSame ? "AI Ultra" : (t.caseInsensitiveCompare("Google AI Pro") == .orderedSame ? "AI Pro" : t)
+        } else { nil }
         return DirectProviderQuotaPayload(provider: .antigravity, displayName: "Antigravity", planName: plan, status: .connected, windows: windows, source: .direct, updatedAt: now)
     }
 
@@ -472,7 +475,11 @@ enum CodexQuotaProbe {
     private static func parseRateLimitWindow(_ dict: [String: Any], idPrefix: String, namePrefix: String? = nil) -> AIQuotaWindow? {
         guard let used = AIJSON.double(dict["used_percent"]) else { return nil }
         let secs = AIJSON.double(dict["limit_window_seconds"]) ?? AIJSON.double(dict["window_minutes"]).map { $0 * 60 }
-        let wl = secs.map { let m = Int(($0 / 60).rounded()); return m >= 1_440 ? "\(m / 1_440)d" : (m >= 60 ? "\(m / 60)h" : "\(max(m, 1))m") } ?? "Quota"
+        let wl = secs.flatMap { s -> String? in
+            guard s.isFinite, s > 0 else { return nil }
+            let m = Int(min((s / 60).rounded(), Double(365 * 1_440 * 10)))
+            return m >= 1_440 ? "\(m / 1_440)d" : (m >= 60 ? "\(m / 60)h" : "\(max(m, 1))m")
+        } ?? "Quota"
         return AIQuotaWindow(id: "\(idPrefix)-\(wl)", label: namePrefix.map { "\($0) · \(wl)" } ?? wl, usedFraction: used / 100.0, resetsAt: AIJSON.date(dict["reset_at"] ?? dict["resets_at"]), status: .connected)
     }
 }

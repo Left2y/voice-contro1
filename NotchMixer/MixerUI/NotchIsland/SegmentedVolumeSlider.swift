@@ -302,6 +302,7 @@ private struct SegmentedVolumeThumb: View, @MainActor Animatable {
     @ViewBuilder
     private var thumbBody: some View {
         let rim = Circle().strokeBorder(.white.opacity(isDragging ? min(SegmentedVolumeTrackDrawing.thumbHighlightOpacity + 0.18, 0.72) : SegmentedVolumeTrackDrawing.thumbHighlightOpacity), lineWidth: 0.65)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             Circle().fill(.white.opacity(SegmentedVolumeTrackDrawing.thumbWhiteContentOpacity))
                 .glassEffect(.regular.tint(.white.opacity(SegmentedVolumeTrackDrawing.thumbWhiteTintOpacity)).interactive(false), in: Circle())
@@ -311,6 +312,11 @@ private struct SegmentedVolumeThumb: View, @MainActor Animatable {
                 .overlay { Circle().fill(.white.opacity(SegmentedVolumeTrackDrawing.thumbFallbackWhiteOpacity)) }
                 .overlay { rim }
         }
+        #else
+        Circle().fill(.ultraThinMaterial)
+            .overlay { Circle().fill(.white.opacity(SegmentedVolumeTrackDrawing.thumbFallbackWhiteOpacity)) }
+            .overlay { rim }
+        #endif
     }
 }
 

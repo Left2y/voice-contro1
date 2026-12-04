@@ -5,10 +5,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Left2y/voice-contro1/actions/workflows/ci.yml">
+    <img src="https://github.com/Left2y/voice-contro1/actions/workflows/ci.yml/badge.svg" alt="Deep CI Status" />
+  </a>
   <img src="https://img.shields.io/badge/macOS-15.0%2B%20%7C%2026%20Liquid%20Glass-111827?style=flat-square&logo=apple" alt="macOS 15+" />
   <img src="https://img.shields.io/badge/Arch-Universal%20(arm64%20%2B%20x86__64)-0F766E?style=flat-square" alt="Universal Binary" />
   <img src="https://img.shields.io/badge/Audio-Core%20Audio%20Process%20Tap-2563EB?style=flat-square" alt="Core Audio Process Tap" />
-  <img src="https://img.shields.io/badge/Version-v0.7.2%20(Build%2042)-059669?style=flat-square" alt="v0.7.2 Build 42" />
+  <img src="https://img.shields.io/badge/Version-v0.7.3%20(Build%2043)-059669?style=flat-square" alt="v0.7.3 Build 43" />
 </p>
 
 ![Voice Contro1 液态玻璃刘海混音主控台](./docs/images/hero-audio-mixer-notch.png)
@@ -126,20 +129,20 @@ flowchart LR
 
 ## 下载与安装
 
-### 直接下载安装包（v0.7.2 · Build 42）
+### 直接下载安装包（v0.7.3 · Build 43）
 
-前往 [**GitHub Releases (v0.7.2)**](https://github.com/Left2y/voice-contro1/releases/tag/v0.7.2) 下载通用二进制安装包（支持 Apple Silicon 与 Intel 处理器，要求 macOS 15.0 及以上，macOS 26 及以上自动启用原生 `NSGlassEffectView` 液态玻璃）：
+前往 [**GitHub Releases (v0.7.3)**](https://github.com/Left2y/voice-contro1/releases/tag/v0.7.3) 下载通用二进制安装包（支持 Apple Silicon 与 Intel 处理器，要求 macOS 15.0 及以上，macOS 26 及以上自动启用原生 `NSGlassEffectView` 液态玻璃）：
 
 | 安装包文件 | 格式 | 适用架构 | 文件大小 | SHA-256 校验值 |
 | :--- | :--- | :--- | :--- | :--- |
-| `Voice.Contro1-0.7.2-build42.dmg` | 磁盘镜像 | Universal (`arm64` + `x86_64`) | `7.0M` | `ae07cce05eedff424af7e1a752b35741f024772e9a2a1280f1ff387d349e6768` |
-| `Voice.Contro1-0.7.2-build42.zip` | 应用压缩包 | Universal (`arm64` + `x86_64`) | `6.9M` | `4c3f919ddc3a69b693af1a24847fed7ee14e06623eb294268e76a3bd49c855f7` |
+| `Voice.Contro1-0.7.3-build43.dmg` | 磁盘镜像 | Universal (`arm64` + `x86_64`) | `7.0M` | `2a57f5cf256aff8c4930bcb945114c8bde303a0abc97b39332e9068d20a15718` |
+| `Voice.Contro1-0.7.3-build43.zip` | 应用压缩包 | Universal (`arm64` + `x86_64`) | `6.9M` | `0860b3eb67c415987bf8a0c8bb735c69965f182503c981625366332edaa58637` |
 
 下载后可在终端校验文件完整性：
 
 ```bash
-shasum -a 256 Voice.Contro1-0.7.2-build42.dmg
-# 期望输出：ae07cce05eedff424af7e1a752b35741f024772e9a2a1280f1ff387d349e6768
+shasum -a 256 Voice.Contro1-0.7.3-build43.dmg
+# 期望输出：2a57f5cf256aff8c4930bcb945114c8bde303a0abc97b39332e9068d20a15718
 ```
 
 ### 安装与首次启动授权指引
@@ -181,9 +184,15 @@ make dmg
 
 # 5. 编译 Release 并本地重签安装至用户目录
 make install-local
+
+# 6. 运行完整 7 阶段深度 CI（静态门禁 + Debug/ASan+UBSan/TSan + Analyze + Universal DMG + 冷启动观测）
+make ci
 ```
 
-> `0.7.2 (Build 42)` 发布前自动化检查结果：`make test` 全套测试 **280 项运行、4 项按运行环境条件跳过、0 失败、0 源码警告**；Release 静态分析与 Universal 构建 (`arm64` + `x86_64`) 严格代码签名校验通过。
+> `0.7.3 (Build 43)` 发布前自动化与深度 CI 验证结果：
+> - 全量 Debug（**285 项运行、4 项按环境条件跳过、0 失败、0 源码警告**）与 **ASan + UBSan**（285 项运行、0 失败）全通过；
+> - **ThreadSanitizer** 92 项并发与 120 Hz 全插件压力测试连续 3 轮通过（0 数据竞争、0 布局异常）；
+> - Release `analyze` 静态分析 0 源码警告、Universal 构建 (`arm64` + `x86_64`) 严格代码签名与动态库依赖审计通过，本地 15 秒冷启动无新增崩溃报告，并配置 GitHub Actions `macos-15` + `macos-26` 双系统云端 CI 矩阵。
 
 ---
 
@@ -191,12 +200,14 @@ make install-local
 
 ```text
 .
-├── Makefile                         # project / build / release / test / dmg / install-local 构建入口
+├── .github/workflows/ci.yml         # macOS 15 + macOS 26 双环境 GitHub Actions 深度 CI 工作流
+├── Makefile                         # project / build / release / test / dmg / install-local / ci 入口
 ├── project.yml                      # XcodeGen 工程声明与构建配置（macOS 15.0+, Swift 6.0）
 ├── CHANGELOG.md                     # 累计版本更新日志
 ├── AGENTS.md                        # 双窗交互架构约束与发布门禁规范
 ├── THIRD_PARTY_NOTICES.md           # 第三方架构致谢与开源声明
 ├── scripts/
+│   ├── ci-deep.sh                   # 7 阶段深度 CI（静态/隐私门禁 + Sanitizer + 严签 + 冷启动观测）
 │   ├── package-dmg.sh               # Release Universal .dmg 打包、验签与 SHA-256 输出脚本
 │   └── sign-local.sh                # Ad-hoc 与 Designated Requirement 本地重签脚本
 ├── docs/

@@ -2,8 +2,77 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+@MainActor
+class MixerManagedFrameWindow: NSWindow {
+    var locksFrameToManagedUpdates = false {
+        didSet {
+            if locksFrameToManagedUpdates, managedFrame == nil {
+                managedFrame = frame
+            }
+        }
+    }
+    private var isApplyingManagedFrame = false
+    private(set) var managedFrame: NSRect?
+    private(set) var rejectedUnmanagedFrameMutationCount = 0
+
+    func applyManagedFrame(_ frameRect: NSRect, display flag: Bool) {
+        let wasApplying = isApplyingManagedFrame
+        isApplyingManagedFrame = true
+        managedFrame = frameRect
+        defer { isApplyingManagedFrame = wasApplying }
+        super.setFrame(frameRect, display: flag)
+    }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        if locksFrameToManagedUpdates && !isApplyingManagedFrame {
+            rejectedUnmanagedFrameMutationCount += 1
+            return
+        }
+        super.setFrame(frameRect, display: flag)
+    }
+
+    override func setFrame(_ frameRect: NSRect, display displayFlag: Bool, animate animateFlag: Bool) {
+        if locksFrameToManagedUpdates && !isApplyingManagedFrame {
+            rejectedUnmanagedFrameMutationCount += 1
+            return
+        }
+        super.setFrame(frameRect, display: displayFlag, animate: animateFlag)
+    }
+
+    override func setContentSize(_ size: NSSize) {
+        if locksFrameToManagedUpdates && !isApplyingManagedFrame {
+            rejectedUnmanagedFrameMutationCount += 1
+            return
+        }
+        super.setContentSize(size)
+    }
+
+    override func setFrameOrigin(_ point: NSPoint) {
+        if locksFrameToManagedUpdates && !isApplyingManagedFrame {
+            rejectedUnmanagedFrameMutationCount += 1
+            return
+        }
+        super.setFrameOrigin(point)
+    }
+
+    override func setFrameTopLeftPoint(_ point: NSPoint) {
+        if locksFrameToManagedUpdates && !isApplyingManagedFrame {
+            rejectedUnmanagedFrameMutationCount += 1
+            return
+        }
+        super.setFrameTopLeftPoint(point)
+    }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        if locksFrameToManagedUpdates && !isApplyingManagedFrame {
+            return managedFrame ?? frameRect
+        }
+        return super.constrainFrameRect(frameRect, to: screen)
+    }
+}
+
 /// Interactive surface window for both Notch Island and Menu Bar panel.
-final class MixerInteractiveWindow: NSWindow {
+final class MixerInteractiveWindow: MixerManagedFrameWindow {
     var onPrimaryMouseDown: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
@@ -19,7 +88,7 @@ typealias NotchIslandWindow = MixerInteractiveWindow
 typealias MenuBarPanel = MixerInteractiveWindow
 
 /// Backing visual-only chrome window; never becomes key or receives mouse events.
-final class MixerChromeWindow: NSWindow {
+final class MixerChromeWindow: MixerManagedFrameWindow {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
@@ -63,7 +132,14 @@ enum HostedScrollViewScrollerSuppressor {
 }
 
 @MainActor
-class MixerSurfaceHostingView<Content: View>: NSHostingView<Content> {
+protocol MixerSurfaceHostingInspectable: NSView {
+    var sizingOptions: NSHostingSizingOptions { get }
+    var safeAreaRegions: SafeAreaRegions { get }
+    var sceneBridgingOptions: NSHostingSceneBridgingOptions { get }
+}
+
+@MainActor
+class MixerSurfaceHostingView<Content: View>: NSHostingView<Content>, MixerSurfaceHostingInspectable {
     private let scrollerStyleObserver = NotificationObserverToken()
     private var lastSuppressedSize = CGSize.zero
     private var lastSubviewCount = -1
@@ -72,6 +148,8 @@ class MixerSurfaceHostingView<Content: View>: NSHostingView<Content> {
     @MainActor required dynamic init(rootView: Content) {
         super.init(rootView: rootView)
         sizingOptions = []
+        safeAreaRegions = []
+        sceneBridgingOptions = []
         wantsLayer = true
         layer?.masksToBounds = true
         layer?.isOpaque = false
@@ -79,6 +157,10 @@ class MixerSurfaceHostingView<Content: View>: NSHostingView<Content> {
 
     @MainActor required dynamic init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
 
     override func layout() {
@@ -327,6 +409,7 @@ class MixerChromeSilhouetteNSView: NSView {
     }
 
     private static func makeBackdropView() -> NSView {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             glass.style = .clear
@@ -334,6 +417,7 @@ class MixerChromeSilhouetteNSView: NSView {
             glass.wantsLayer = true
             return glass
         }
+        #endif
         let vfx = NSVisualEffectView()
         vfx.material = .hudWindow
         vfx.blendingMode = .behindWindow
@@ -416,11 +500,13 @@ class MixerChromeSilhouetteNSView: NSView {
     }
 
     private func applyBackdropCornerRadius(_ radius: CGFloat) {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = backdropView as? NSGlassEffectView {
             glass.cornerRadius = radius
-        } else {
-            backdropView.layer?.cornerRadius = radius
+            return
         }
+        #endif
+        backdropView.layer?.cornerRadius = radius
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -469,6 +555,7 @@ enum MixerSurfaceWindowKit {
         contentWindow.animationBehavior = .none
         contentWindow.acceptsMouseMovedEvents = true
         contentWindow.ignoresMouseEvents = false
+        (contentWindow as? MixerManagedFrameWindow)?.locksFrameToManagedUpdates = true
 
         chromeWindow.isOpaque = false
         chromeWindow.backgroundColor = .clear
@@ -480,6 +567,7 @@ enum MixerSurfaceWindowKit {
         chromeWindow.hidesOnDeactivate = false
         chromeWindow.animationBehavior = .none
         chromeWindow.ignoresMouseEvents = true
+        (chromeWindow as? MixerManagedFrameWindow)?.locksFrameToManagedUpdates = true
     }
 
     static func activateForInteraction(_ window: NSWindow) {
