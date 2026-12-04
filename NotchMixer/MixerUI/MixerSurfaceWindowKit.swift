@@ -67,9 +67,11 @@ class MixerSurfaceHostingView<Content: View>: NSHostingView<Content> {
     private let scrollerStyleObserver = NotificationObserverToken()
     private var lastSuppressedSize = CGSize.zero
     private var lastSubviewCount = -1
+    private var hasScheduledScrollerSuppression = false
 
     @MainActor required dynamic init(rootView: Content) {
         super.init(rootView: rootView)
+        sizingOptions = []
         wantsLayer = true
         layer?.masksToBounds = true
         layer?.isOpaque = false
@@ -84,7 +86,20 @@ class MixerSurfaceHostingView<Content: View>: NSHostingView<Content> {
         if lastSuppressedSize != bounds.size || lastSubviewCount != subviews.count {
             lastSuppressedSize = bounds.size
             lastSubviewCount = subviews.count
-            HostedScrollViewScrollerSuppressor.suppressLegacyScrollers(in: self)
+            scheduleDeferredScrollerSuppression()
+        }
+    }
+
+    private func scheduleDeferredScrollerSuppression() {
+        guard !hasScheduledScrollerSuppression else { return }
+        hasScheduledScrollerSuppression = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.hasScheduledScrollerSuppression = false
+                guard self.window != nil else { return }
+                HostedScrollViewScrollerSuppressor.suppressLegacyScrollers(in: self)
+            }
         }
     }
 
@@ -286,6 +301,9 @@ class MixerChromeSilhouetteNSView: NSView {
     private var previousLayoutBounds = CGRect.null
     private var lastDrawnSize = CGSize.zero
     private var renderedPath = CGPath(rect: .zero, transform: nil)
+    private var isSyncingBounds = false
+    private var lastSyncedBounds = CGRect.null
+    private var lastBackdropCornerRadius: CGFloat = -1
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -333,40 +351,65 @@ class MixerChromeSilhouetteNSView: NSView {
 
     override func layout() {
         super.layout()
-        guard bounds != previousLayoutBounds else { return }
+        guard !isSyncingBounds, bounds != previousLayoutBounds else { return }
         previousLayoutBounds = bounds
         syncForCurrentBounds()
     }
 
     func syncForCurrentBounds() {
+        guard !isSyncingBounds else { return }
         let localBounds = CGRect(origin: .zero, size: bounds.size)
+        guard localBounds != lastSyncedBounds else { return }
+
+        isSyncingBounds = true
+        defer { isSyncingBounds = false }
+        lastSyncedBounds = localBounds
+        previousLayoutBounds = bounds
         rebuildPathIfNeeded()
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        overlayView.frame = localBounds
+        if overlayView.frame != localBounds {
+            overlayView.frame = localBounds
+        }
         overlayView.renderedPath = renderedPath
 
+        let targetBackdropFrame: CGRect
+        let targetRadius: CGFloat
+        let targetAlpha: CGFloat
+        let shouldHide: Bool
         switch style {
         case .notch:
             let topCurl = min(NotchIslandShape.topCurl, localBounds.width / 4, localBounds.height / 2)
             let bodyWidth = max(localBounds.width - topCurl * 2, 0)
-            let bottomRadius = NotchIslandShape.bottomCornerRadius(in: localBounds)
-            let glassAlpha = min(max((localBounds.height - 36) / 28, 0), 1)
-            backdropView.frame = CGRect(
+            targetRadius = NotchIslandShape.bottomCornerRadius(in: localBounds)
+            targetAlpha = min(max((localBounds.height - 36) / 28, 0), 1)
+            targetBackdropFrame = CGRect(
                 x: topCurl,
-                y: -bottomRadius,
+                y: -targetRadius,
                 width: bodyWidth,
-                height: localBounds.height + bottomRadius
+                height: localBounds.height + targetRadius
             )
-            applyBackdropCornerRadius(bottomRadius)
-            backdropView.alphaValue = glassAlpha
-            backdropView.isHidden = glassAlpha <= 0.001
+            shouldHide = targetAlpha <= 0.001
         case let .rounded(cornerRadius, _, _):
-            backdropView.frame = localBounds
-            applyBackdropCornerRadius(cornerRadius)
-            backdropView.alphaValue = 1.0
-            backdropView.isHidden = false
+            targetBackdropFrame = localBounds
+            targetRadius = cornerRadius
+            targetAlpha = 1.0
+            shouldHide = false
+        }
+
+        if backdropView.frame != targetBackdropFrame {
+            backdropView.frame = targetBackdropFrame
+        }
+        if lastBackdropCornerRadius != targetRadius {
+            lastBackdropCornerRadius = targetRadius
+            applyBackdropCornerRadius(targetRadius)
+        }
+        if abs(backdropView.alphaValue - targetAlpha) > 0.0005 {
+            backdropView.alphaValue = targetAlpha
+        }
+        if backdropView.isHidden != shouldHide {
+            backdropView.isHidden = shouldHide
         }
         CATransaction.commit()
         overlayView.needsDisplay = true

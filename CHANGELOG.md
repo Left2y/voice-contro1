@@ -1,6 +1,21 @@
 # 版本记录
 
-本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.1 (Build 41)**。
+本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.2 (Build 42)**。
+
+## 0.7.2 (Build 42)
+
+彻底修复 120 Hz 动画期间触发的 AppKit 布局重入异常崩溃（`NSGenericException`）：
+
+### Bug 修复与稳定性提升
+- **彻底解决刘海与状态栏动画过程中的 `NSGenericException`（Layout Window pass 死循环）**：
+  - 在 `MixerSurfaceHostingView`（`NotchIslandHostingView` / `MenuBarPanelHostingView` 基类）初始化中显式设置 `sizingOptions = []`，阻止 `NSHostingView.updateAnimatedWindowSize` 与 `DualWindowFrameAnimator` 在同一帧互相争抢窗口尺寸约束；
+  - 将 `MixerSurfaceHostingView.layout()` 中的 `HostedScrollViewScrollerSuppressor.suppressLegacyScrollers(in:)` 迁移至去重异步 `DispatchQueue.main.async`，避免布局阶段调用 `scrollView.tile()` 触发额外一轮重排；
+  - 移除 `NotchIslandWindowController` 与 `MenuBarPanelController` 在 `CADisplayLink` 逐帧 `commitPairedFrames` 中调用的同步 `displayIfNeeded()`、`CATransaction.flush()` 与逐帧 `chromeWindow.order(.below, ...)`，仅更新 `setFrame(..., display: false)` 并由 VSync 合批提交（窗口 Z 序仅在动画起止与静态对齐时设置）；
+  - 为 `MixerChromeSilhouetteNSView` 新增 `isSyncingBounds` / `lastSyncedBounds` 重入守卫与变更对比，仅在 frame / 圆角 / 透明度确实变化时更新视图属性。
+- **回归测试与静态分析**：新增宿主 `sizingOptions == []` 验证与 `compact → peek → expanded → compact` 完整动画闭环回归测试；`make test` 共执行 `280` 项测试（`4` 项按运行环境条件跳过、`0` 失败、`0` 源码告警），Release `xcodebuild analyze` 通过且 `0` 告警。
+- **通用二进制（`arm64` + `x86_64`）**：`Voice Contro1 0.7.2 (Build 42)` 严格签名与通用架构验证通过。
+  - `Voice.Contro1-0.7.2-build42.dmg`（`7.0M`）：SHA-256 `ae07cce05eedff424af7e1a752b35741f024772e9a2a1280f1ff387d349e6768`
+  - `Voice.Contro1-0.7.2-build42.zip`（`6.9M`）：SHA-256 `4c3f919ddc3a69b693af1a24847fed7ee14e06623eb294268e76a3bd49c855f7`
 
 ## 0.7.1 (Build 41)
 

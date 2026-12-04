@@ -375,6 +375,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
 
         if animated && !reduceMotionProvider() && panel.isVisible && chromeWindow.isVisible
             && (chromeWindow.frame != targetFrame || panel.frame != contentTargetFrame) {
+            chromeWindow.order(.below, relativeTo: panel.windowNumber)
             tabTransitionRevision &+= 1
             let revision = tabTransitionRevision
             if !hasActiveTabTransitionSuspension {
@@ -395,10 +396,13 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
                     let stepChrome = MenuBarPanelPlacement.frame(anchorFrame: stepAnchor, panelSize: stepSize, visibleFrame: visibleFrame)
                     let stepInset = min(MenuBarPanelShape.hostingInset, max((stepChrome.width - 1) / 2, 0))
                     let stepContent = stepChrome.insetBy(dx: stepInset, dy: 0)
-                    self.commitPairedFrames(chromeFrame: stepChrome, contentFrame: stepContent)
+                    self.commitPairedFrames(chromeFrame: stepChrome, contentFrame: stepContent, reorderChrome: false)
                 },
                 completion: { [weak self] _ in
                     guard let self, self.tabTransitionRevision == revision else { return }
+                    if self.panel.isVisible, self.chromeWindow.isVisible {
+                        self.chromeWindow.order(.below, relativeTo: self.panel.windowNumber)
+                    }
                     if sizeChanged, self.chromeWindow.isVisible { self.chromeWindow.invalidateShadow() }
                     self.endTabTransitionSuspensionIfNeeded()
                 }
@@ -407,14 +411,16 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
             frameAnimator.cancel(notifyIncomplete: true)
             tabTransitionRevision &+= 1
             endTabTransitionSuspensionIfNeeded()
-            commitPairedFrames(chromeFrame: targetFrame, contentFrame: contentTargetFrame)
+            commitPairedFrames(chromeFrame: targetFrame, contentFrame: contentTargetFrame, reorderChrome: true)
             if sizeChanged { chromeWindow.invalidateShadow() }
         }
     }
 
-    private func commitPairedFrames(chromeFrame: CGRect, contentFrame: CGRect) {
-        if chromeWindow.frame == chromeFrame, panel.frame == contentFrame {
-            (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
+    private func commitPairedFrames(chromeFrame: CGRect, contentFrame: CGRect, reorderChrome: Bool = false) {
+        guard chromeWindow.frame != chromeFrame || panel.frame != contentFrame else {
+            if reorderChrome, panel.isVisible, chromeWindow.isVisible {
+                chromeWindow.order(.below, relativeTo: panel.windowNumber)
+            }
             return
         }
 
@@ -426,24 +432,19 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         let isShrinking = contentFrame.width < panel.frame.width || contentFrame.height < panel.frame.height
         if isShrinking {
             panel.setFrame(contentFrame, display: false)
-            panel.displayIfNeeded()
             chromeWindow.setFrame(chromeFrame, display: false)
             (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
-            chromeWindow.displayIfNeeded()
         } else {
             chromeWindow.setFrame(chromeFrame, display: false)
             (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
-            chromeWindow.displayIfNeeded()
             panel.setFrame(contentFrame, display: false)
-            panel.displayIfNeeded()
         }
-        if panel.isVisible, chromeWindow.isVisible {
+        if reorderChrome, panel.isVisible, chromeWindow.isVisible {
             chromeWindow.order(.below, relativeTo: panel.windowNumber)
         }
 
         CATransaction.commit()
         NSAnimationContext.endGrouping()
-        CATransaction.flush()
     }
 
     private func endTabTransitionSuspensionIfNeeded() {

@@ -1709,6 +1709,66 @@ final class AppAccentPaletteTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testSurfaceHostingViewsDisableAutomaticWindowSizing() {
+        let model = AppModel(startsMonitoring: false, restoresStoredChannels: false)
+        let presentation = NotchIslandPresentation(
+            geometry: NotchScreenGeometry(
+                notchWidth: 200,
+                notchHeight: 32,
+                hasPhysicalNotch: true
+            )
+        )
+        let notchHost = NotchIslandHostingView(
+            rootView: NotchIslandView(mixer: model, presentation: presentation),
+            presentation: presentation
+        )
+        let menuBarHost = MenuBarPanelHostingView(
+            rootView: MenuBarContentView(model: model, panelState: MenuBarPanelViewState())
+        )
+        XCTAssertEqual(notchHost.sizingOptions, [])
+        XCTAssertEqual(menuBarHost.sizingOptions, [])
+    }
+
+    @MainActor
+    func testAnimatedNotchPeekExpandCollapseCompletesWithoutLayoutLoop() throws {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            throw XCTSkip("No NSScreen available")
+        }
+        let geometry = NotchScreenGeometry(
+            notchWidth: 200,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+        let expectedCenter = screen.frame.midX
+        let model = AppModel(startsMonitoring: false, restoresStoredChannels: false)
+        let controller = NotchIslandWindowController(
+            mixer: model,
+            targetScreenProvider: { screen },
+            geometryResolver: { _ in geometry },
+            notchCenterResolver: { _ in expectedCenter },
+            reduceMotionProvider: { false }
+        )
+        defer { controller.invalidate() }
+
+        controller.show()
+        controller.presentation.hoverChanged(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+
+        controller.presentation.expand()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+
+        controller.presentation.collapse()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+
+        XCTAssertEqual(controller.transitionCoordinator.phase, .stable(.compact))
+        XCTAssertEqual(
+            controller.window.frame,
+            NotchIslandWindowPlacement.contentFrame(inside: controller.chromeWindow.frame)
+        )
+        XCTAssertEqual(controller.chromeWindow.frame.midX, expectedCenter, accuracy: 0.001)
+    }
+
     private func channel(
         id: String,
         bundleID: String?,

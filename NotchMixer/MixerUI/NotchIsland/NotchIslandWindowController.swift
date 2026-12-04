@@ -467,13 +467,18 @@ final class NotchIslandWindowController {
                             windowSize: stepSize
                         )
                         let stepContent = NotchIslandWindowPlacement.contentFrame(inside: stepChrome)
-                        self.commitPairedFrames(chromeFrame: stepChrome, contentFrame: stepContent)
+                        self.commitPairedFrames(chromeFrame: stepChrome, contentFrame: stepContent, reorderChrome: false)
                     },
-                    completion: completion
+                    completion: { [weak self] completed in
+                        if let self, self.isShown, self.window.isVisible, self.chromeWindow.isVisible {
+                            self.chromeWindow.order(.below, relativeTo: self.window.windowNumber)
+                        }
+                        completion?(completed)
+                    }
                 )
             } else {
                 frameAnimator.cancel(notifyIncomplete: true)
-                commitPairedFrames(chromeFrame: chromeTargetFrame, contentFrame: contentTargetFrame)
+                commitPairedFrames(chromeFrame: chromeTargetFrame, contentFrame: contentTargetFrame, reorderChrome: true)
                 completion?(true)
             }
         } else {
@@ -493,9 +498,11 @@ final class NotchIslandWindowController {
         return true
     }
 
-    private func commitPairedFrames(chromeFrame: CGRect, contentFrame: CGRect) {
-        if chromeWindow.frame == chromeFrame, window.frame == contentFrame {
-            (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
+    private func commitPairedFrames(chromeFrame: CGRect, contentFrame: CGRect, reorderChrome: Bool = false) {
+        guard chromeWindow.frame != chromeFrame || window.frame != contentFrame else {
+            if reorderChrome, isShown, window.isVisible, chromeWindow.isVisible {
+                chromeWindow.order(.below, relativeTo: window.windowNumber)
+            }
             return
         }
 
@@ -507,24 +514,19 @@ final class NotchIslandWindowController {
         let isShrinking = contentFrame.width < window.frame.width || contentFrame.height < window.frame.height
         if isShrinking {
             window.setFrame(contentFrame, display: false)
-            window.displayIfNeeded()
             chromeWindow.setFrame(chromeFrame, display: false)
             (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
-            chromeWindow.displayIfNeeded()
         } else {
             chromeWindow.setFrame(chromeFrame, display: false)
             (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
-            chromeWindow.displayIfNeeded()
             window.setFrame(contentFrame, display: false)
-            window.displayIfNeeded()
         }
-        if isShown, window.isVisible, chromeWindow.isVisible {
+        if reorderChrome, isShown, window.isVisible, chromeWindow.isVisible {
             chromeWindow.order(.below, relativeTo: window.windowNumber)
         }
 
         CATransaction.commit()
         NSAnimationContext.endGrouping()
-        CATransaction.flush()
     }
 
     private func resolvedVisibleScreen() -> NSScreen? {
