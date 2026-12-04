@@ -3,58 +3,50 @@ import Foundation
 
 enum CoreAudioPropertyReader {
     static func processObjectIDs() throws -> [AudioObjectID] {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
+        try array(
+            objectID: AudioObjectID(kAudioObjectSystemObject),
+            selector: kAudioHardwarePropertyProcessObjectList,
+            repeating: AudioObjectID(kAudioObjectUnknown)
         )
+    }
+
+    static func array<Element>(
+        objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
+        repeating placeholder: Element
+    ) throws -> [Element] {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
         var byteCount: UInt32 = 0
-
-        let sizeStatus = AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            0,
-            nil,
-            &byteCount
-        )
+        let sizeStatus = AudioObjectGetPropertyDataSize(objectID, &address, 0, nil, &byteCount)
         guard sizeStatus == noErr else {
-            throw CoreAudioDiscoveryError.propertySize(selector: address.mSelector, status: sizeStatus)
+            throw CoreAudioDiscoveryError.propertySize(selector: selector, status: sizeStatus)
         }
-
-        let stride = UInt32(MemoryLayout<AudioObjectID>.stride)
+        let stride = UInt32(MemoryLayout<Element>.stride)
         guard byteCount.isMultiple(of: stride) else {
-            throw CoreAudioDiscoveryError.malformedProperty(selector: address.mSelector, byteCount: byteCount)
+            throw CoreAudioDiscoveryError.malformedProperty(selector: selector, byteCount: byteCount)
         }
         guard byteCount > 0 else { return [] }
 
-        var values = [AudioObjectID](repeating: kAudioObjectUnknown, count: Int(byteCount / stride))
+        var values = [Element](repeating: placeholder, count: Int(byteCount / stride))
         let dataStatus = values.withUnsafeMutableBytes { buffer in
-            AudioObjectGetPropertyData(
-                AudioObjectID(kAudioObjectSystemObject),
-                &address,
-                0,
-                nil,
-                &byteCount,
-                buffer.baseAddress!
-            )
+            AudioObjectGetPropertyData(objectID, &address, 0, nil, &byteCount, buffer.baseAddress!)
         }
         guard dataStatus == noErr else {
-            throw CoreAudioDiscoveryError.propertyData(selector: address.mSelector, status: dataStatus)
+            throw CoreAudioDiscoveryError.propertyData(selector: selector, status: dataStatus)
         }
-
         return values
     }
 
     static func value<T: FixedWidthInteger>(
         objectID: AudioObjectID,
         selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
         initialValue: T
     ) throws -> T {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
         var value = initialValue
         var byteCount = UInt32(MemoryLayout<T>.size)
         let status = withUnsafeMutableBytes(of: &value) { buffer in
@@ -68,13 +60,11 @@ enum CoreAudioPropertyReader {
 
     static func ownedString(
         objectID: AudioObjectID,
-        selector: AudioObjectPropertySelector
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
     ) throws -> String? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
         guard AudioObjectHasProperty(objectID, &address) else { return nil }
 
         var value: Unmanaged<CFString>?
@@ -83,8 +73,6 @@ enum CoreAudioPropertyReader {
         guard status == noErr else {
             throw CoreAudioDiscoveryError.propertyData(selector: selector, status: status)
         }
-        guard let value else { return nil }
-
-        return value.takeRetainedValue() as String
+        return value?.takeRetainedValue() as String?
     }
 }

@@ -13,8 +13,8 @@ configs:
 
 settings:
   base:
-    CURRENT_PROJECT_VERSION: 38
-    MARKETING_VERSION: 0.6.0
+    CURRENT_PROJECT_VERSION: 40
+    MARKETING_VERSION: 0.7.0
     MACOSX_DEPLOYMENT_TARGET: 15.0
     SWIFT_VERSION: 6.0
     SWIFT_STRICT_CONCURRENCY: complete
@@ -31,8 +31,10 @@ targets:
         excludes:
           - Resources/Info.plist
     dependencies:
+      - sdk: Accelerate.framework
       - sdk: AppKit.framework
       - sdk: CoreAudio.framework
+      - sdk: libsqlite3.tbd
     info:
       path: NotchMixer/Resources/Info.plist
       properties:
@@ -45,6 +47,7 @@ targets:
         LSApplicationCategoryType: public.app-category.utilities
         LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
         LSUIElement: true
+        NSAppleEventsUsageDescription: Voice Contro1 需要自动化权限以读取并控制本机音乐播放器（如 Apple Music、Spotify）的播放状态与切歌。
         NSAudioCaptureUsageDescription: Voice Contro1 需要读取系统音频，才能识别正在发声的应用并分别调节音量。音频只在本机实时处理，不会保存或上传。
         NSHighResolutionCapable: true
     settings:
@@ -78,6 +81,7 @@ targets:
     dependencies:
       - target: NotchMixer
       - sdk: AVFoundation.framework
+      - sdk: libsqlite3.tbd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cyleft.NotchMixerTests

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import NotchMixer
 
@@ -126,6 +127,24 @@ final class MixerVisualRefreshCoordinatorTests: XCTestCase {
         monitor.stop()
     }
 
+    func testSilentAudioLevelMonitorDoesNotPublishRedundantFrames() {
+        let model = makeModel()
+        let monitor = AudioLevelMonitor(mixer: model)
+        var emittedCount = 0
+        let sub = monitor.$frame.dropFirst().sink { _ in emittedCount += 1 }
+        defer { sub.cancel() }
+
+        monitor.start()
+        monitor.ingest(peak: 0)
+        monitor.ingest(peak: 0)
+        XCTAssertEqual(emittedCount, 0)
+
+        monitor.ingest(peak: 0.8)
+        XCTAssertEqual(emittedCount, 1)
+        XCTAssertTrue(monitor.frame.hasVisibleEnergy)
+        monitor.stop()
+    }
+
     func testAppModelKeepsVisualWorkPausedUntilEverySliderEnds() {
         let model = makeModel()
         let coordinator = model.visualRefreshCoordinator
@@ -164,38 +183,6 @@ final class MixerVisualRefreshCoordinatorTests: XCTestCase {
             MixerVisualRefreshCoordinator.timerRunLoopMode,
             .common
         )
-    }
-
-    func testSystemSleepSuspensionIsIdempotentAndRecoversVisualClock() {
-        let model = makeModel()
-        let coordinator = model.visualRefreshCoordinator
-        let monitor = ChannelLevelMonitor(
-            mixer: model,
-            channel: makeChannel(0)
-        )
-        monitor.start()
-
-        model.prepareForSystemSleep()
-        model.prepareForSystemSleep()
-
-        XCTAssertTrue(model.isSystemSuspended)
-        XCTAssertEqual(
-            coordinator.suspensionCount(for: .systemSleep),
-            1
-        )
-        XCTAssertFalse(coordinator.isTimerRunning)
-
-        model.resumeAfterSystemWake()
-        model.resumeAfterSystemWake()
-
-        XCTAssertFalse(model.isSystemSuspended)
-        XCTAssertEqual(
-            coordinator.suspensionCount(for: .systemSleep),
-            0
-        )
-        XCTAssertTrue(coordinator.isTimerRunning)
-
-        monitor.stop()
     }
 
     private func makeModel() -> AppModel {

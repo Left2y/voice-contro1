@@ -8,14 +8,24 @@ final class NotchIslandPresentation: ObservableObject {
         case expanded
     }
 
+    struct ExpandedTabLayout: Equatable, Sendable {
+        let tabID: String
+        let bodyWidth: CGFloat
+        let bodyHeight: CGFloat
+    }
+
     @Published private(set) var mode: Mode = .compact
     @Published private(set) var geometry: NotchScreenGeometry
     @Published private(set) var channelCount = 0
+    @Published private(set) var expandedTabID: String = AudioMixerPlugin.pluginID
 
     var onModeChange: ((Mode) -> Void)?
+    var onExpandedTabLayoutChange: (() -> Void)?
+    var expandedTabLayoutProvider: (@MainActor () -> ExpandedTabLayout)?
 
     private var delayedCollapse: Task<Void, Never>?
     private var expandedLayoutChannelCount: Int?
+    private var frozenExpandedTabSize: CGSize?
 
     init(geometry: NotchScreenGeometry) {
         self.geometry = geometry
@@ -28,9 +38,10 @@ final class NotchIslandPresentation: ObservableObject {
     var windowSize: CGSize {
         let topFlareWidth = NotchIslandShape.topCurl * 2
         let maximumWidth = max(
-            468,
+            PluginPanelLayoutSpec.wideWidth,
+            PluginPanelLayoutSpec.compactWidth,
             geometry.notchWidth + 188,
-            geometry.notchWidth + 104
+            geometry.notchWidth + 136
         )
         return CGSize(
             width: maximumWidth + topFlareWidth,
@@ -49,12 +60,12 @@ final class NotchIslandPresentation: ObservableObject {
         case .compact:
             if geometry.hasPhysicalNotch {
                 return CGSize(
-                    width: geometry.notchWidth + 104 + topFlareWidth,
+                    width: geometry.notchWidth + 136 + topFlareWidth,
                     height: geometry.notchHeight
                 )
             }
             return CGSize(
-                width: 216 + topFlareWidth,
+                width: 248 + topFlareWidth,
                 height: max(geometry.notchHeight, 28)
             )
         case .peek:
@@ -64,23 +75,24 @@ final class NotchIslandPresentation: ObservableObject {
             )
         case .expanded:
             // Freeze the expanded window envelope for the complete
-            // presentation. Audio discovery can add or remove processes while
-            // a native Slider or NSMenu is tracking; resizing the AppKit
-            // windows underneath that pointer sequence can cancel the drag or
-            // move the device picker away from its mouse-down.
-            let layoutChannelCount =
-                expandedLayoutChannelCount ?? channelCount
-            let bodyHeight: CGFloat
-            if layoutChannelCount == 0 {
-                bodyHeight = 292
-            } else {
-                bodyHeight = min(
-                    660,
-                    132 + CGFloat(layoutChannelCount) * 75
+            // presentation on any single tab. Audio discovery or plugin polling
+            // can add or remove rows while a native Slider or NSMenu is
+            // tracking; resizing the AppKit windows underneath that pointer
+            // sequence can cancel the drag or move controls away from mouse-down.
+            if let frozenExpandedTabSize,
+               expandedTabID != AudioMixerPlugin.pluginID {
+                return CGSize(
+                    width: frozenExpandedTabSize.width + topFlareWidth,
+                    height: geometry.notchHeight + frozenExpandedTabSize.height
                 )
             }
+            let layoutChannelCount =
+                expandedLayoutChannelCount ?? channelCount
+            let bodyHeight = AudioMixerPlugin.notchBodyHeight(
+                channelCount: layoutChannelCount
+            )
             return CGSize(
-                width: 468 + topFlareWidth,
+                width: PluginPanelLayoutSpec.compactWidth + topFlareWidth,
                 height: geometry.notchHeight + bodyHeight
             )
         }
@@ -119,8 +131,39 @@ final class NotchIslandPresentation: ObservableObject {
         delayedCollapse?.cancel()
         delayedCollapse = nil
         guard mode != .expanded else { return }
-        expandedLayoutChannelCount = channelCount
+        captureExpandedLayout()
         setMode(.expanded)
+    }
+
+    func selectExpandedTab(
+        tabID: String,
+        preferredWidth: CGFloat,
+        preferredHeight: CGFloat
+    ) {
+        let normalizedWidth = Self.normalizedExpandedWidth(preferredWidth)
+        let normalizedHeight = Self.normalizedExpandedBodyHeight(preferredHeight)
+        let tabChanged = expandedTabID != tabID
+        expandedTabID = tabID
+
+        guard mode == .expanded else {
+            frozenExpandedTabSize = tabID == AudioMixerPlugin.pluginID
+                ? nil
+                : CGSize(width: normalizedWidth, height: normalizedHeight)
+            return
+        }
+
+        guard tabChanged else { return }
+
+        if tabID == AudioMixerPlugin.pluginID {
+            expandedLayoutChannelCount = channelCount
+            frozenExpandedTabSize = nil
+        } else {
+            frozenExpandedTabSize = CGSize(
+                width: normalizedWidth,
+                height: normalizedHeight
+            )
+        }
+        onExpandedTabLayoutChange?()
     }
 
     func collapse() {
@@ -129,6 +172,41 @@ final class NotchIslandPresentation: ObservableObject {
         guard mode != .compact else { return }
         setMode(.compact)
         expandedLayoutChannelCount = nil
+        if expandedTabID == AudioMixerPlugin.pluginID {
+            frozenExpandedTabSize = nil
+        }
+    }
+
+    private func captureExpandedLayout() {
+        expandedLayoutChannelCount = channelCount
+        guard let layout = expandedTabLayoutProvider?() else {
+            if expandedTabID == AudioMixerPlugin.pluginID {
+                frozenExpandedTabSize = nil
+            }
+            return
+        }
+        expandedTabID = layout.tabID
+        if layout.tabID == AudioMixerPlugin.pluginID {
+            frozenExpandedTabSize = nil
+        } else {
+            frozenExpandedTabSize = CGSize(
+                width: Self.normalizedExpandedWidth(layout.bodyWidth),
+                height: Self.normalizedExpandedBodyHeight(layout.bodyHeight)
+            )
+        }
+    }
+
+    private static func normalizedExpandedWidth(_ width: CGFloat) -> CGFloat {
+        guard width.isFinite else { return PluginPanelLayoutSpec.compactWidth }
+        if width >= (PluginPanelLayoutSpec.compactWidth + PluginPanelLayoutSpec.wideWidth) / 2 {
+            return PluginPanelLayoutSpec.wideWidth
+        }
+        return PluginPanelLayoutSpec.compactWidth
+    }
+
+    private static func normalizedExpandedBodyHeight(_ height: CGFloat) -> CGFloat {
+        guard height.isFinite else { return 340 }
+        return min(max(ceil(height), 240), 660)
     }
 
     private func setMode(_ newMode: Mode) {

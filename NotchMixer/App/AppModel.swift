@@ -1,102 +1,25 @@
 import AppKit
 import Foundation
 
-enum MixerDeferredRefreshAction: Equatable {
-    case none
-    case process
-    case topology
-}
+enum MixerDeferredRefreshAction: Equatable { case none, process, topology }
 
-/// Prevents discovery and topology publications from replacing SwiftUI rows
-/// while AppKit owns a native Slider tracking sequence.
-///
-/// A topology rebuild already includes a process refresh, so it supersedes a
-/// pending process-only refresh when the final interaction ends.
 struct MixerInteractionRefreshGate {
     private(set) var activeChannelIDs: Set<String> = []
     private(set) var hasDeferredProcessRefresh = false
     private(set) var hasDeferredTopologyRefresh = false
 
-    var hasActiveInteractions: Bool {
-        !activeChannelIDs.isEmpty
-    }
-
-    mutating func begin(channelID: String) {
-        activeChannelIDs.insert(channelID)
-    }
-
-    mutating func deferProcessRefresh() {
-        hasDeferredProcessRefresh = true
-    }
-
-    mutating func deferTopologyRefresh() {
-        hasDeferredTopologyRefresh = true
-    }
-
-    mutating func shouldRunProcessRefreshNow() -> Bool {
-        guard !hasActiveInteractions else {
-            deferProcessRefresh()
-            return false
-        }
-        return true
-    }
-
-    mutating func shouldRunTopologyRefreshNow() -> Bool {
-        guard !hasActiveInteractions else {
-            deferTopologyRefresh()
-            return false
-        }
-        return true
-    }
+    var hasActiveInteractions: Bool { !activeChannelIDs.isEmpty }
+    mutating func begin(channelID: String) { activeChannelIDs.insert(channelID) }
+    mutating func deferProcessRefresh() { hasDeferredProcessRefresh = true }
+    mutating func deferTopologyRefresh() { hasDeferredTopologyRefresh = true }
+    mutating func shouldRunProcessRefreshNow() -> Bool { guard !hasActiveInteractions else { deferProcessRefresh(); return false }; return true }
+    mutating func shouldRunTopologyRefreshNow() -> Bool { guard !hasActiveInteractions else { deferTopologyRefresh(); return false }; return true }
 
     mutating func end(channelID: String) -> MixerDeferredRefreshAction {
-        activeChannelIDs.remove(channelID)
-        guard !hasActiveInteractions else { return .none }
-
-        let action: MixerDeferredRefreshAction
-        if hasDeferredTopologyRefresh {
-            action = .topology
-        } else if hasDeferredProcessRefresh {
-            action = .process
-        } else {
-            action = .none
-        }
-        hasDeferredProcessRefresh = false
-        hasDeferredTopologyRefresh = false
+        activeChannelIDs.remove(channelID); guard !hasActiveInteractions else { return .none }
+        let action: MixerDeferredRefreshAction = hasDeferredTopologyRefresh ? .topology : (hasDeferredProcessRefresh ? .process : .none)
+        hasDeferredProcessRefresh = false; hasDeferredTopologyRefresh = false
         return action
-    }
-}
-
-struct MixerSoloSession: Equatable {
-    let targetChannelID: String
-    let originalMuteStates: [String: Bool]
-
-    static func make(
-        targetChannelID: String,
-        activeChannelIDs: Set<String>,
-        controls: [String: MixerChannelControl]
-    ) -> MixerSoloSession? {
-        guard activeChannelIDs.count > 1,
-              activeChannelIDs.contains(targetChannelID) else {
-            return nil
-        }
-        let muteStates = Dictionary(
-            uniqueKeysWithValues: activeChannelIDs.compactMap { channelID in
-                controls[channelID].map { (channelID, $0.isMuted) }
-            }
-        )
-        guard muteStates.count == activeChannelIDs.count else { return nil }
-        return MixerSoloSession(
-            targetChannelID: targetChannelID,
-            originalMuteStates: muteStates
-        )
-    }
-
-    var isolatedMuteStates: [String: Bool] {
-        originalMuteStates.mapValues { _ in true }
-            .merging([targetChannelID: false]) { _, targetValue in
-                targetValue
-            }
     }
 }
 
@@ -105,1539 +28,554 @@ final class AppModel: ObservableObject {
     @Published private(set) var channels: [AppChannelSnapshot] = []
     @Published private(set) var controls: [String: MixerChannelControl] = [:]
     @Published private(set) var lastUpdatedAt: Date?
-    @Published private(set) var surfaceIssue: MixerSurfaceIssue?
-    @Published private(set) var audioCaptureAccessState: AudioCaptureAccessState = .unknown
+    @Published private(set) var errorMessage: String?
     @Published private(set) var outputDeviceName: String = "系统默认输出"
     @Published private(set) var outputDeviceUID: String?
     @Published private(set) var outputDeviceKind: HALAudioOutputDevice.Kind = .speaker
-    @Published private(set) var outputDeviceBattery: OutputDeviceBatterySnapshot?
-    @Published private(set) var outputDeviceControlSupport:
-        HALAudioOutputDevice.IndependentControlSupport = .supported
     @Published private(set) var availableOutputDevices: [HALAudioOutputDevice.Snapshot] = []
     @Published private(set) var scenes: [MixerScene] = []
-    @Published private(set) var isSystemSuspended = false
-    @Published private(set) var productExperience: ProductExperienceSnapshot
-    @Published private(set) var soloChannelID: String?
+    @Published private(set) var soloedChannelID: String?
+    @Published private(set) var isDucking = false
 
-    private static let channelStartTimeout: Duration = .seconds(30)
-    private static let outputDeviceBatteryRefreshInterval: TimeInterval = 60
+    private static let channelStartTimeout: Duration = .seconds(30), duckAttenuationFactor: Float = 0.25
 
-    private let discovery: any AudioProcessDiscovering
-    private let processMonitor: HALAudioProcessMonitor
-    private let topologyMonitor: HALAudioTopologyMonitor
-    private let outputDevices: any AudioOutputDeviceManaging
-    private let outputDeviceBatteryProvider: any OutputDeviceBatteryProviding
-    private let settingsStore: any MixerSettingsStoring
-    private let sceneStore: any MixerSceneStoring
-    private let productExperienceStore: any ProductExperienceStoring
-    private let audioGraph = SharedAudioGraph()
-    private let restoresStoredChannels: Bool
-    private var storedSettings: [String: StoredMixerSetting]
-    private var activeChannels: [String: ActiveChannel] = [:]
-    private var pendingStarts: [String: PendingChannelStart] = [:]
-    private var rebuildTasks: [String: Task<Void, Never>] = [:]
-    private var suspendedAutoRestoreIDs: Set<String> = []
-    private var watchdogTimer: Timer?
-    private var outputDeviceBatteryRefreshTask: Task<Void, Never>?
-    private var lastOutputDeviceBatteryRefreshAt: Date?
-    private var currentOutputDevice: HALAudioOutputDevice.Snapshot?
-    private var topologyRebuildTask: Task<Void, Never>?
-    private var processRefreshTask: Task<Void, Never>?
-    private var settingsSaveTask: Task<Void, Never>?
-    private var controlDispatchTasks: [String: Task<Void, Never>] = [:]
-    private var controlRevisions: [String: UInt64] = [:]
-    private var stoppingChannels: [String: PendingChannelStop] = [:]
-    private var queuedActivations: [String: QueuedChannelActivation] = [:]
-    private var interactionRefreshGate = MixerInteractionRefreshGate()
-    private var soloSession: MixerSoloSession?
-    lazy var visualRefreshCoordinator =
-        MixerVisualRefreshCoordinator(mixer: self)
+    let pluginEventBus: PluginEventBus, pluginScheduler: PluginScheduler, pluginRegistry: PluginRegistry
+    private let discovery: any AudioProcessDiscovering, processMonitor: HALAudioProcessMonitor, topologyMonitor: HALAudioTopologyMonitor
+    private let outputDevices: any AudioOutputDeviceManaging, settingsStore: any MixerSettingsStoring, sceneStore: any MixerSceneStoring
+    private let audioGraph = SharedAudioGraph(), startsMonitoring: Bool, restoresStoredChannels: Bool
+
+    private var storedSettings: [String: StoredMixerSetting], activeChannels: [String: ActiveChannel] = [:], pendingStarts: [String: PendingChannelStart] = [:]
+    private var rebuildTasks: [String: Task<Void, Never>] = [:], suspendedAutoRestoreIDs: Set<String> = [], watchdogTimer: Timer?
+    private var topologyRebuildTask: Task<Void, Never>?, topologyRebuildGeneration: UInt64 = 0
+    private var processRefreshTask, settingsSaveTask, duckRestoreTask: Task<Void, Never>?
+    private var stoppingChannels: [String: PendingChannelStop] = [:], queuedActivations: [String: QueuedChannelActivation] = [:]
+    private var preSoloStates: [String: PreSoloChannelState] = [:], preDuckVolumes: [String: Float] = [:]
+    private var duckEventSubscription: PluginEventSubscription?, interactionRefreshGate = MixerInteractionRefreshGate()
+    lazy var visualRefreshCoordinator = MixerVisualRefreshCoordinator(mixer: self)
 
     init(
-        discovery: any AudioProcessDiscovering = HALAudioProcessDiscovery(),
-        processMonitor: HALAudioProcessMonitor = HALAudioProcessMonitor(),
-        topologyMonitor: HALAudioTopologyMonitor = HALAudioTopologyMonitor(),
-        outputDevices: any AudioOutputDeviceManaging = HALAudioOutputDeviceManager(),
-        outputDeviceBatteryProvider: any OutputDeviceBatteryProviding =
-            OutputDeviceBatteryProviderFactory.makeDefault(),
-        settingsStore: any MixerSettingsStoring = UserDefaultsMixerSettingsStore(),
-        sceneStore: any MixerSceneStoring = UserDefaultsMixerSceneStore(),
-        productExperienceStore: any ProductExperienceStoring =
-            ProductExperienceStoreFactory.makeDefault(),
-        startsMonitoring: Bool = true,
-        restoresStoredChannels: Bool = true
+        discovery: any AudioProcessDiscovering = HALAudioProcessDiscovery(), processMonitor: HALAudioProcessMonitor = HALAudioProcessMonitor(),
+        topologyMonitor: HALAudioTopologyMonitor = HALAudioTopologyMonitor(), outputDevices: any AudioOutputDeviceManaging = HALAudioOutputDeviceManager(),
+        settingsStore: any MixerSettingsStoring = UserDefaultsMixerSettingsStore(), sceneStore: any MixerSceneStoring = UserDefaultsMixerSceneStore(),
+        startsMonitoring: Bool = true, restoresStoredChannels: Bool = true, pluginDefaults: UserDefaults = .standard, registersDefaultPlugins: Bool = true
     ) {
-        self.discovery = discovery
-        self.processMonitor = processMonitor
-        self.topologyMonitor = topologyMonitor
-        self.outputDevices = outputDevices
-        self.outputDeviceBatteryProvider = outputDeviceBatteryProvider
-        self.settingsStore = settingsStore
-        self.sceneStore = sceneStore
-        self.productExperienceStore = productExperienceStore
-        self.restoresStoredChannels = restoresStoredChannels
-        storedSettings = settingsStore.load()
-        scenes = sceneStore.load()
-        productExperience = productExperienceStore.load()
+        self.discovery = discovery; self.processMonitor = processMonitor; self.topologyMonitor = topologyMonitor
+        self.outputDevices = outputDevices; self.settingsStore = settingsStore; self.sceneStore = sceneStore
+        self.startsMonitoring = startsMonitoring; self.restoresStoredChannels = restoresStoredChannels
+
+        let bus = PluginEventBus(), scheduler = PluginScheduler()
+        self.pluginEventBus = bus; self.pluginScheduler = scheduler
+        self.pluginRegistry = PluginRegistry(eventBus: bus, scheduler: scheduler, userDefaults: pluginDefaults)
+        storedSettings = settingsStore.load(); scenes = sceneStore.load()
+        pluginRegistry.setVisualRefreshCoordinator(visualRefreshCoordinator)
+        visualRefreshCoordinator.onSuspensionChanged = { [weak self] in self?.pluginRegistry.notifyInteractionSuspensionChanged($0) }
+        duckEventSubscription = bus.subscribe { [weak self] event in
+            if case let .audioDuckRequested(duration) = event { self?.duckActiveChannelsTemporarily(duration: duration) }
+        }
         refresh()
-        if startsMonitoring {
-            startMonitoring()
-            startWatchdog()
-        }
+        if registersDefaultPlugins { pluginRegistry.register(AudioMixerPlugin(model: self)) }
+        if startsMonitoring { startMonitoring(); updateWatchdogTimer() }
     }
 
-    var hasRunningOutput: Bool {
-        channels.contains(where: \.isRunningOutput)
-    }
-
-    var outputDeviceStatusLabel: String {
-        guard let batteryLabel = outputDeviceBattery?.compactLabel else {
-            return outputDeviceName
-        }
-        return "\(outputDeviceName) · \(batteryLabel)"
-    }
-
-    /// Compatibility shim for diagnostics and older tests. New UI must use
-    /// `surfaceIssue` so an output-device warning never replaces the app list
-    /// with an unrelated discovery error state.
-    var errorMessage: String? {
-        surfaceIssue?.message
-    }
-
-    var runningOutputCount: Int {
-        channels.count(where: \.isRunningOutput)
-    }
-
-    var activeChannelCount: Int {
-        controls.values.count(where: { $0.health == .active })
-    }
-
-    var controlledChannelCount: Int {
-        controls.values.count(where: { $0.health.isControlled })
-    }
-
-    var hasControlledChannels: Bool {
-        !activeChannels.isEmpty
-            || pendingStarts.values.contains(where: { !$0.cancelled })
-            || !rebuildTasks.isEmpty
-    }
-
-    var firstSuccessStep: FirstSuccessStep {
-        if productExperience.hasCompletedFirstSuccess {
-            return .complete
-        }
-        if audioCaptureAccessState == .needsReview {
-            return .reviewPermission
-        }
-        if runningOutputCount == 0 {
-            return .playAudio
-        }
-        return .adjustOneApp
-    }
-
-    var shouldShowFirstSuccessGuide: Bool {
-        firstSuccessStep != .complete
-    }
-
-    var soloEligibleChannels: [AppChannelSnapshot] {
-        visibleChannels.filter { channel in
-            controls[channel.id]?.health == .active
-        }
-    }
+    var hasRunningOutput: Bool { channels.contains(where: \.isRunningOutput) }
+    var runningOutputCount: Int { channels.count(where: \.isRunningOutput) }
+    var activeChannelCount: Int { controls.values.count(where: { $0.health == .active }) }
+    var hasControlledChannels: Bool { !activeChannels.isEmpty || pendingStarts.values.contains(where: { !$0.cancelled }) || !rebuildTasks.isEmpty }
 
     var visibleChannels: [AppChannelSnapshot] {
-        channels.filter { channel in
-            let setting = storedSettings[channel.id]
-            guard setting?.isIgnored != true else { return false }
-            return channel.isRunningOutput
-                || setting?.isEnabled == true
-                || setting?.isFavorite == true
-                || setting?.lastUsedAt.map { Date().timeIntervalSince($0) < 600 } == true
-                || controls[channel.id]?.health.isControlled == true
-                || controls[channel.id]?.health.isFailed == true
-        }
-        .sorted { lhs, rhs in
-            let lhsSetting = storedSettings[lhs.id]
-            let rhsSetting = storedSettings[rhs.id]
-            let lhsIsFavorite = lhsSetting?.isFavorite == true
-            let rhsIsFavorite = rhsSetting?.isFavorite == true
-            if lhsIsFavorite != rhsIsFavorite {
-                return lhsIsFavorite
-            }
-            if lhs.isRunningOutput != rhs.isRunningOutput {
-                return lhs.isRunningOutput
-            }
-            let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(
-                rhs.displayName
-            )
-            if nameOrder != .orderedSame {
-                return nameOrder == .orderedAscending
-            }
-            return lhs.id < rhs.id
+        let now = Date()
+        return channels.filter { ch in
+            let s = storedSettings[ch.id]; guard s?.isIgnored != true else { return false }
+            return ch.isRunningOutput || s?.isEnabled == true || s?.isFavorite == true || s?.lastUsedAt.map { now.timeIntervalSince($0) < 600 } == true || controls[ch.id]?.health.isControlled == true || controls[ch.id]?.health.isFailed == true
+        }.sorted { l, r in
+            let lf = storedSettings[l.id]?.isFavorite == true, rf = storedSettings[r.id]?.isFavorite == true
+            if lf != rf { return lf }; if l.isRunningOutput != r.isRunningOutput { return l.isRunningOutput }
+            let cmp = l.displayName.localizedCaseInsensitiveCompare(r.displayName)
+            return cmp != .orderedSame ? cmp == .orderedAscending : l.id < r.id
         }
     }
 
     var ignoredChannels: [AppChannelSnapshot] {
-        channels
-            .filter { storedSettings[$0.id]?.isIgnored == true }
-            .sorted {
-                $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
-                    == .orderedAscending
-            }
+        channels.filter { storedSettings[$0.id]?.isIgnored == true }.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
     }
 
-    func control(for channel: AppChannelSnapshot) -> MixerChannelControl {
-        if let control = controls[channel.id] {
-            return control
-        }
-        let setting = storedSettings[channel.id] ?? .native
-        let deviceControl = setting.control(forDeviceUID: outputDeviceUID)
-        return MixerChannelControl(
-            volume: deviceControl.volume,
-            isMuted: deviceControl.isMuted,
-            peak: 0,
-            health: .native
-        )
-    }
-
-    func isFavorite(_ channel: AppChannelSnapshot) -> Bool {
-        storedSettings[channel.id]?.isFavorite == true
-    }
+    func control(for channel: AppChannelSnapshot) -> MixerChannelControl { controls[channel.id] ?? storedControlFallback(for: channel.id) }
+    func isFavorite(_ channel: AppChannelSnapshot) -> Bool { storedSettings[channel.id]?.isFavorite == true }
 
     func toggleFavorite(_ channel: AppChannelSnapshot) {
-        var setting = storedSettings[channel.id] ?? .native
-        setting.isFavorite.toggle()
-        setting.isIgnored = false
-        setting.lastUsedAt = Date()
-        storedSettings[channel.id] = setting
-        saveSettingsImmediately()
-        objectWillChange.send()
-    }
-
-    func canSolo(_ channel: AppChannelSnapshot) -> Bool {
-        controls[channel.id]?.health == .active
-            && soloEligibleChannels.count > 1
-    }
-
-    func isSoloed(_ channel: AppChannelSnapshot) -> Bool {
-        soloChannelID == channel.id
-    }
-
-    /// Temporarily isolates one already-controlled application. The original
-    /// mute states stay in memory and are never written into long-term mixer
-    /// preferences, so Solo can always return to the exact prior state.
-    func toggleSolo(for channel: AppChannelSnapshot) {
-        if soloChannelID == channel.id {
-            restoreSolo()
-            return
-        }
-
-        restoreSolo()
-        let eligibleChannels = soloEligibleChannels
-        guard eligibleChannels.count > 1,
-              eligibleChannels.contains(where: { $0.id == channel.id }) else {
-            return
-        }
-
-        guard let session = MixerSoloSession.make(
-            targetChannelID: channel.id,
-            activeChannelIDs: Set(eligibleChannels.map(\.id)),
-            controls: controls
-        ) else {
-            return
-        }
-        soloSession = session
-        soloChannelID = channel.id
-
-        for (channelID, isMuted) in session.isolatedMuteStates {
-            applyTransientMute(isMuted, channelID: channelID)
-        }
-        recordProductSignal(.soloStarted)
-    }
-
-    func restoreSolo() {
-        guard let session = soloSession else { return }
-        soloSession = nil
-        soloChannelID = nil
-
-        for (channelID, wasMuted) in session.originalMuteStates {
-            applyTransientMute(wasMuted, channelID: channelID)
-        }
+        var s = storedSettings[channel.id] ?? .native; s.isFavorite.toggle(); s.isIgnored = false; s.lastUsedAt = Date()
+        storedSettings[channel.id] = s; saveSettingsImmediately(); objectWillChange.send()
     }
 
     func ignore(_ channel: AppChannelSnapshot) {
-        restoreSoloIfNeeded(for: channel.id)
-        queuedActivations.removeValue(forKey: channel.id)
-        cancelControlUpdate(channel.id)
-        cancelPendingStart(channel.id, restoreNative: true)
-        cancelRebuild(channel.id)
-        stopChannel(channel.id, gracefully: true, updateControl: false)
-        var setting = storedSettings[channel.id] ?? .native
-        setting.isIgnored = true
-        setting.isFavorite = false
-        setting.isEnabled = false
-        storedSettings[channel.id] = setting
-        controls[channel.id] = .native
-        saveSettingsImmediately()
+        clearChannelRuntimeState(channel.id, cancelRebuildTask: true); stopChannel(channel.id, gracefully: true, updateControl: false)
+        var s = storedSettings[channel.id] ?? .native; s.isIgnored = true; s.isFavorite = false; s.isEnabled = false
+        storedSettings[channel.id] = s; controls[channel.id] = .native; saveSettingsImmediately()
     }
 
     func unignore(_ channel: AppChannelSnapshot) {
-        var setting = storedSettings[channel.id] ?? .native
-        setting.isIgnored = false
-        setting.lastUsedAt = Date()
-        storedSettings[channel.id] = setting
-        saveSettingsImmediately()
-        objectWillChange.send()
+        var s = storedSettings[channel.id] ?? .native; s.isIgnored = false; s.lastUsedAt = Date()
+        storedSettings[channel.id] = s; saveSettingsImmediately(); objectWillChange.send()
     }
 
     func selectOutputDevice(_ uid: String) {
-        guard uid != outputDeviceUID else {
-            if surfaceIssue?.kind == .outputDeviceSwitch {
-                surfaceIssue = nil
-            }
-            reconcileOutputCompatibilityIssue()
-            return
-        }
-
-        // Solo belongs to the current output route. Restore its transient
-        // state before loading the next device's durable per-app settings.
-        restoreSolo()
-
+        guard uid != outputDeviceUID else { errorMessage = nil; return }
         let status = outputDevices.select(uid: uid)
         guard status == noErr else {
-            surfaceIssue = MixerSurfaceIssue(
-                kind: .outputDeviceSwitch,
-                title: "播放设备切换失败",
-                message: "系统保留在上一个输出设备（OSStatus \(status)）。"
-            )
-            Diagnostics.recovery.error(
-                "Failed to select output device \(uid, privacy: .public): \(status, privacy: .public)"
-            )
-            return
+            errorMessage = "无法切换输出设备（OSStatus \(status)）。"
+            Diagnostics.recovery.error("Failed to select output device \(uid, privacy: .public): \(status, privacy: .public)"); return
         }
-
-        // Reflect the synchronous HAL change immediately. The topology
-        // listener normally schedules the rebuild too, but explicitly
-        // enqueueing it here keeps manual selection reliable if the device
-        // notification is coalesced while the shared graph is active.
-        updateOutputDevices()
-        scheduleTopologyRebuild()
-        Diagnostics.recovery.notice(
-            "Selected output device \(uid, privacy: .public)"
-        )
+        updateOutputDevices(); scheduleTopologyRebuild(); errorMessage = nil
+        Diagnostics.recovery.notice("Selected output device \(uid, privacy: .public)")
     }
 
-    func dismissSurfaceIssue() {
-        guard surfaceIssue?.kind != .discovery else { return }
-        surfaceIssue = nil
-    }
-
-    func openAudioCaptureSettings() {
-        guard let url = URL(
-            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-        ) else {
-            return
-        }
-        NSWorkspace.shared.open(url)
-    }
+    func openAudioCaptureSettings() { if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(u) } }
 
     func saveCurrentScene() {
-        let channelControls = Dictionary(
-            uniqueKeysWithValues: visibleChannels.map { channel in
-                let control = control(for: channel)
-                return (
-                    channel.id,
-                    StoredDeviceControl(volume: control.volume, isMuted: control.isMuted)
-                )
-            }
-        )
-        guard !channelControls.isEmpty else { return }
-        scenes.append(
-            MixerScene(name: nextSceneName(), channelControls: channelControls)
-        )
-        sceneStore.save(scenes)
+        let ctrls = Dictionary(uniqueKeysWithValues: visibleChannels.map { ch -> (String, StoredDeviceControl) in
+            let c = control(for: ch)
+            return (ch.id, StoredDeviceControl(volume: preDuckVolumes[ch.id] ?? c.volume, isMuted: preSoloStates[ch.id]?.isMuted ?? c.isMuted))
+        })
+        guard !ctrls.isEmpty else { return }
+        let existing = Set(scenes.map(\.name)); var idx = 1; while existing.contains("场景 \(idx)") { idx += 1 }
+        scenes.append(MixerScene(name: "场景 \(idx)", channelControls: ctrls)); sceneStore.save(scenes)
     }
 
     func applyScene(_ scene: MixerScene) {
-        let channelsByID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
-        for (channelID, storedSceneControl) in scene.channelControls {
-            let sceneControl = storedSceneControl.normalized
-            var setting = storedSettings[channelID] ?? .native
-            setting.volume = sceneControl.volume
-            setting.isMuted = sceneControl.isMuted
-            setting.isEnabled = true
-            setting.isIgnored = false
-            setting.lastUsedAt = Date()
-            if let outputDeviceUID {
-                setting.deviceControls[outputDeviceUID] = sceneControl
-            }
-            storedSettings[channelID] = setting
-
-            guard let channel = channelsByID[channelID] else { continue }
-            var control = control(for: channel)
-            control.volume = sceneControl.volume
-            control.isMuted = sceneControl.isMuted
-            controls[channelID] = control
-            if let active = activeChannels[channelID] {
-                scheduleControlUpdate(channelID: channelID, worker: active.worker)
-            } else if channel.isRunningOutput {
-                activate(channel)
-            }
+        clearSolo(); cancelTemporaryDuck(restoreVolumes: false)
+        let byID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
+        for (cid, raw) in scene.channelControls {
+            let sc = raw.normalized; var s = storedSettings[cid] ?? .native
+            s.volume = sc.volume; s.isMuted = sc.isMuted; s.isEnabled = true; s.isIgnored = false; s.lastUsedAt = Date()
+            if let outputDeviceUID { s.deviceControls[outputDeviceUID] = sc }
+            storedSettings[cid] = s
+            guard let ch = byID[cid] else { continue }
+            var next = control(for: ch); next.volume = sc.volume; next.isMuted = sc.isMuted; controls[cid] = next
+            if activeChannels[cid] != nil { audioGraph.setControlSynchronously(channelID: cid, volume: next.volume, muted: next.isMuted) }
+            else if ch.isRunningOutput { activate(ch) }
         }
         saveSettingsImmediately()
     }
 
-    func deleteScene(_ scene: MixerScene) {
-        scenes.removeAll(where: { $0.id == scene.id })
-        sceneStore.save(scenes)
+    func deleteScene(_ scene: MixerScene) { scenes.removeAll { $0.id == scene.id }; sceneStore.save(scenes) }
+    func canRetry(_ channel: AppChannelSnapshot) -> Bool { pendingStarts[channel.id] == nil && rebuildTasks[channel.id] == nil }
+
+    func metricsSnapshotsSynchronously(forChannelIDs ids: Set<String>) -> [String: AudioChannelMetricsSnapshot] {
+        let active = ids.filter { activeChannels[$0] != nil }; return active.isEmpty ? [:] : audioGraph.metricsSnapshotsSynchronously(channelIDs: active)
     }
 
-    private func nextSceneName() -> String {
-        let existingNames = Set(scenes.map(\.name))
-        var index = 1
-        while existingNames.contains("场景 \(index)") {
-            index += 1
-        }
-        return "场景 \(index)"
+    func combinedOutputLevelSynchronously() -> Float {
+        let ids = activeChannels.keys.filter { controls[$0]?.isMuted != true }; guard !ids.isEmpty else { return 0 }
+        return min(max(audioGraph.metricsSnapshotsSynchronously(channelIDs: ids).values.reduce(Float.zero) { max($0, max($1.meterInputPeak, $1.meterOutputRMS)) }, 0), 1)
     }
 
-    func canRetry(_ channel: AppChannelSnapshot) -> Bool {
-        pendingStarts[channel.id] == nil && rebuildTasks[channel.id] == nil
-    }
-
-    func metricsSnapshot(for channel: AppChannelSnapshot) async -> AudioChannelMetricsSnapshot? {
-        await metricsSnapshot(forChannelID: channel.id)
-    }
-
-    func metricsSnapshot(forChannelID channelID: String) async -> AudioChannelMetricsSnapshot? {
-        guard let active = activeChannels[channelID] else { return nil }
-        return await active.worker.metrics()
-    }
-
-    func metricsSnapshots(
-        forChannelIDs channelIDs: Set<String>
-    ) async -> [String: AudioChannelMetricsSnapshot] {
-        let activeIDs = channelIDs.filter {
-            activeChannels[$0] != nil
-        }
-        guard !activeIDs.isEmpty else { return [:] }
-        return await audioGraph.metrics(
-            channelIDs: activeIDs.sorted()
-        )
-    }
-
-    func combinedOutputLevel() async -> Float {
-        let channelIDs = activeChannels.keys.sorted()
-        guard !channelIDs.isEmpty else { return 0 }
-        let snapshots = await audioGraph.metrics(
-            channelIDs: channelIDs
-        )
-        let level = snapshots.values.reduce(Float.zero) {
-            max($0, $1.meterOutputRMS)
-        }
-        return min(max(level, 0), 1)
-    }
+    func metricsSnapshot(for channel: AppChannelSnapshot) async -> AudioChannelMetricsSnapshot? { await metricsSnapshot(forChannelID: channel.id) }
+    func metricsSnapshot(forChannelID id: String) async -> AudioChannelMetricsSnapshot? { activeChannels[id] != nil ? audioGraph.metricsSnapshotSynchronously(channelID: id) : nil }
+    func metricsSnapshots(forChannelIDs ids: Set<String>) async -> [String: AudioChannelMetricsSnapshot] { metricsSnapshotsSynchronously(forChannelIDs: ids) }
+    func combinedOutputLevel() async -> Float { combinedOutputLevelSynchronously() }
 
     func refresh() {
         do {
-            let processes = try discovery.discoverProcesses()
-            let projectedChannels = AppChannelProjector.project(processes)
-            channels = projectedChannels
-            if surfaceIssue?.kind == .discovery {
-                surfaceIssue = nil
-            }
-            updateOutputDevices()
-            updateRecentUsage(for: projectedChannels)
-            initializeControls(for: projectedChannels)
-            if restoresStoredChannels {
-                reconcileActiveChannels(with: projectedChannels)
-            }
-            lastUpdatedAt = Date()
-            Diagnostics.discovery.info(
-                "Refreshed process list: \(processes.count, privacy: .public) processes, \(self.channels.count, privacy: .public) logical apps"
-            )
+            let processes = try discovery.discoverProcesses(), projected = AppChannelProjector.project(processes)
+            channels = projected; updateOutputDevices(); updateRecentUsage(for: projected); initializeControls(for: projected)
+            if restoresStoredChannels { reconcileActiveChannels(with: projected) }
+            lastUpdatedAt = Date(); errorMessage = nil
+            Diagnostics.discovery.info("Refreshed process list: \(processes.count, privacy: .public) processes, \(self.channels.count, privacy: .public) logical apps")
         } catch {
-            surfaceIssue = MixerSurfaceIssue(
-                kind: .discovery,
-                title: "读取音频应用失败",
-                message: error.localizedDescription
-            )
+            errorMessage = error.localizedDescription
             Diagnostics.discovery.error("Process discovery failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
     func setVolume(_ volume: Float, for channel: AppChannelSnapshot) {
-        restoreSoloIfNeeded(for: channel.id)
-        let clampedVolume = min(max(volume, 0), 1)
-        var control = control(for: channel)
-        control.volume = clampedVolume
-        if clampedVolume > 0, control.isMuted {
-            control.isMuted = false
+        guard volume.isFinite else { return }
+        let clamped = min(max(volume, 0), 1); var next = control(for: channel); next.volume = clamped
+        if clamped > 0, next.isMuted {
+            next.isMuted = false; if preSoloStates[channel.id] != nil { preSoloStates[channel.id] = PreSoloChannelState(volume: clamped, isMuted: false) }
         }
-        controls[channel.id] = control
-        persist(control, enabled: true, for: channel.id)
-
-        if let active = activeChannels[channel.id] {
-            scheduleControlUpdate(channelID: channel.id, worker: active.worker)
-        } else {
-            activate(channel)
-        }
+        preDuckVolumes.removeValue(forKey: channel.id); applyControlOrActivate(next, for: channel)
     }
 
     func beginVolumeInteraction(for channel: AppChannelSnapshot) {
-        let hadActiveInteraction =
-            interactionRefreshGate.hasActiveInteractions
-        interactionRefreshGate.begin(channelID: channel.id)
-        if !hadActiveInteraction {
-            visualRefreshCoordinator.suspend(
-                .nativeControlTracking
-            )
-        }
-        MixerPerformanceTrace.nativeControlTracking(
-            channelID: channel.id,
-            isTracking: true
-        )
-
-        if processRefreshTask != nil {
-            processRefreshTask?.cancel()
-            processRefreshTask = nil
-            interactionRefreshGate.deferProcessRefresh()
-        }
-        if topologyRebuildTask != nil {
-            topologyRebuildTask?.cancel()
-            topologyRebuildTask = nil
-            interactionRefreshGate.deferTopologyRefresh()
-        }
-    }
-
-    func toggleMute(for channel: AppChannelSnapshot) {
-        restoreSoloIfNeeded(for: channel.id)
-        var control = control(for: channel)
-        control.isMuted.toggle()
-        controls[channel.id] = control
-        persist(control, enabled: true, for: channel.id)
-
-        if let active = activeChannels[channel.id] {
-            scheduleControlUpdate(channelID: channel.id, worker: active.worker)
-        } else {
-            activate(channel)
-        }
-        recordProductSignal(.muteToggle)
+        let had = interactionRefreshGate.hasActiveInteractions; interactionRefreshGate.begin(channelID: channel.id)
+        if !had { visualRefreshCoordinator.suspend(.nativeControlTracking) }
+        MixerPerformanceTrace.nativeControlTracking(channelID: channel.id, isTracking: true)
+        if processRefreshTask != nil { processRefreshTask?.cancel(); processRefreshTask = nil; interactionRefreshGate.deferProcessRefresh() }
+        if topologyRebuildTask != nil { topologyRebuildTask?.cancel(); topologyRebuildTask = nil; interactionRefreshGate.deferTopologyRefresh() }
     }
 
     func volumeInteractionEnded(for channel: AppChannelSnapshot) {
-        if storedSettings[channel.id] != nil {
-            saveSettingsImmediately()
-        }
+        if storedSettings[channel.id] != nil { saveSettingsImmediately() }
+        let deferred = interactionRefreshGate.end(channelID: channel.id)
+        if !interactionRefreshGate.hasActiveInteractions { visualRefreshCoordinator.resume(.nativeControlTracking) }
+        MixerPerformanceTrace.nativeControlTracking(channelID: channel.id, isTracking: false)
+        switch deferred { case .none: break; case .process: scheduleProcessRefresh(); case .topology: scheduleTopologyRebuild() }
+    }
 
-        let deferredAction = interactionRefreshGate.end(
-            channelID: channel.id
-        )
-        if !interactionRefreshGate.hasActiveInteractions {
-            visualRefreshCoordinator.resume(
-                .nativeControlTracking
-            )
-        }
-        MixerPerformanceTrace.nativeControlTracking(
-            channelID: channel.id,
-            isTracking: false
-        )
+    func toggleMute(for channel: AppChannelSnapshot) {
+        var next = control(for: channel); next.isMuted.toggle()
+        if preSoloStates[channel.id] != nil { preSoloStates[channel.id] = PreSoloChannelState(volume: preDuckVolumes[channel.id] ?? next.volume, isMuted: next.isMuted) }
+        applyControlOrActivate(next, for: channel)
+    }
 
-        switch deferredAction {
-        case .none:
-            break
-        case .process:
-            scheduleProcessRefresh()
-        case .topology:
-            scheduleTopologyRebuild()
+    func toggleSolo(for channel: AppChannelSnapshot) {
+        if soloedChannelID == channel.id { clearSolo(); return }
+        if soloedChannelID != nil { restorePreSoloStates() }
+        let targetID = channel.id
+        var ids = Set(controls.keys); ids.formUnion(channels.map(\.id)); ids.formUnion(activeChannels.keys); ids.formUnion(pendingStarts.keys)
+        var captured: [String: PreSoloChannelState] = [:]
+        for id in ids where id == targetID || isControlledChannel(id) {
+            let cur = controls[id] ?? storedControlFallback(for: id); captured[id] = PreSoloChannelState(volume: cur.volume, isMuted: cur.isMuted)
         }
-        recordProductSignal(.volumeAdjustment)
+        preSoloStates = captured; soloedChannelID = targetID
+        var target = controls[targetID] ?? storedControlFallback(for: targetID)
+        if target.isMuted { target.isMuted = false; syncControl(id: targetID, control: target) }
+        for id in captured.keys where id != targetID {
+            var other = controls[id] ?? storedControlFallback(for: id); other.isMuted = true; syncControl(id: id, control: other)
+        }
+    }
+
+    func clearSolo() { if soloedChannelID != nil || !preSoloStates.isEmpty { restorePreSoloStates() } }
+
+    func duckActiveChannelsTemporarily(duration: TimeInterval) {
+        guard duration > 0 else { return }
+        let clamped = min(max(duration, 0.05), 30.0)
+        if !isDucking {
+            var ids = Set(controls.keys); ids.formUnion(activeChannels.keys); ids.formUnion(pendingStarts.keys); ids.formUnion(storedSettings.keys)
+            var captured: [String: Float] = [:]
+            for id in ids where isControlledChannel(id) {
+                let cur = controls[id] ?? storedControlFallback(for: id); captured[id] = cur.volume
+                var ducked = cur; ducked.volume = cur.volume * Self.duckAttenuationFactor; syncControl(id: id, control: ducked)
+            }
+            guard !captured.isEmpty else { return }; preDuckVolumes = captured; isDucking = true
+        }
+        duckRestoreTask?.cancel(); let ms = Int64(ceil(clamped * 1_000))
+        duckRestoreTask = Task { @MainActor [weak self] in do { try await Task.sleep(for: .milliseconds(ms)) } catch { return }; self?.restoreDuckedVolumes() }
     }
 
     func retry(_ channel: AppChannelSnapshot) {
-        restoreSoloIfNeeded(for: channel.id)
         guard canRetry(channel) else { return }
-        stopChannel(channel.id, gracefully: false, updateControl: false)
-        suspendedAutoRestoreIDs.remove(channel.id)
-        if var setting = storedSettings[channel.id] {
-            setting.isEnabled = true
-            storedSettings[channel.id] = setting
-            saveSettingsImmediately()
-        }
+        stopChannel(channel.id, gracefully: false, updateControl: false); suspendedAutoRestoreIDs.remove(channel.id)
+        if var s = storedSettings[channel.id] { s.isEnabled = true; storedSettings[channel.id] = s; saveSettingsImmediately() }
         activate(channel)
     }
 
     func restoreNative(_ channel: AppChannelSnapshot) {
-        restoreSoloIfNeeded(for: channel.id)
-        queuedActivations.removeValue(forKey: channel.id)
-        cancelControlUpdate(channel.id)
-        cancelPendingStart(channel.id, restoreNative: true)
-        cancelRebuild(channel.id)
-        stopChannel(channel.id, gracefully: true, updateControl: false)
-        controls[channel.id] = .native
-        var setting = storedSettings[channel.id] ?? .native
-        setting.volume = 1
-        setting.isMuted = false
-        setting.isEnabled = false
-        if let outputDeviceUID {
-            setting.deviceControls[outputDeviceUID] = StoredDeviceControl(
-                volume: 1,
-                isMuted: false
-            )
-        }
-        storedSettings[channel.id] = setting
-        saveSettingsImmediately()
-        recordProductSignal(.recovery)
+        clearChannelRuntimeState(channel.id, cancelRebuildTask: true); stopChannel(channel.id, gracefully: true, updateControl: false)
+        controls[channel.id] = .native; resetStoredSettingToNative(for: channel.id); saveSettingsImmediately()
     }
 
     func restoreAllNative() {
-        soloSession = nil
-        soloChannelID = nil
-        queuedActivations.removeAll()
-        cancelAllControlUpdates()
-        for channelID in Array(pendingStarts.keys) {
-            cancelPendingStart(channelID, restoreNative: true)
-        }
-        for channelID in Array(rebuildTasks.keys) {
-            cancelRebuild(channelID)
-        }
-        for channelID in Array(activeChannels.keys) {
-            stopChannel(channelID, gracefully: true, updateControl: false)
-        }
-        for channelID in storedSettings.keys {
-            var setting = storedSettings[channelID] ?? .native
-            setting.volume = 1
-            setting.isMuted = false
-            setting.isEnabled = false
-            if let outputDeviceUID {
-                setting.deviceControls[outputDeviceUID] = StoredDeviceControl(
-                    volume: 1,
-                    isMuted: false
-                )
-            }
-            storedSettings[channelID] = setting
-        }
-        for channel in channels {
-            controls[channel.id] = .native
-        }
-        saveSettingsImmediately()
-        recordProductSignal(.recovery)
-        Diagnostics.recovery.notice("Restored all channels to native audio")
+        cancelTemporaryDuck(restoreVolumes: false); soloedChannelID = nil; preSoloStates.removeAll(); queuedActivations.removeAll()
+        for id in Array(pendingStarts.keys) { cancelPendingStart(id, restoreNative: true) }
+        for id in Array(rebuildTasks.keys) { cancelRebuild(id) }
+        for id in Array(activeChannels.keys) { stopChannel(id, gracefully: true, updateControl: false) }
+        for id in storedSettings.keys { resetStoredSettingToNative(for: id) }
+        for ch in channels { controls[ch.id] = .native }
+        saveSettingsImmediately(); Diagnostics.recovery.notice("Restored all channels to native audio")
     }
 
-    /// Stops every tap for process shutdown without erasing the user's saved
-    /// per-application volume, mute, or auto-restore preferences.
     func stopAllAudioPreservingPreferences() {
-        restoreSolo()
-        queuedActivations.removeAll()
-        cancelAllControlUpdates()
+        cancelTemporaryDuck(restoreVolumes: true); clearSolo(); queuedActivations.removeAll()
+        processRefreshTask?.cancel(); processRefreshTask = nil; topologyRebuildTask?.cancel(); topologyRebuildTask = nil; topologyRebuildGeneration &+= 1
         saveSettingsImmediately()
-        for channelID in Array(pendingStarts.keys) {
-            cancelPendingStart(channelID, restoreNative: true)
-        }
-        for channelID in Array(rebuildTasks.keys) {
-            cancelRebuild(channelID)
-        }
-        for channelID in Array(activeChannels.keys) {
-            stopChannel(channelID, gracefully: true, updateControl: false)
-        }
-        Diagnostics.recovery.notice(
-            "Stopped all audio channels while preserving mixer preferences"
-        )
-    }
-
-    func prepareForSystemSleep() {
-        guard !isSystemSuspended else { return }
-        isSystemSuspended = true
-        processRefreshTask?.cancel()
-        processRefreshTask = nil
-        topologyRebuildTask?.cancel()
-        topologyRebuildTask = nil
-        visualRefreshCoordinator.suspend(.systemSleep)
-        stopAllAudioPreservingPreferences()
-        Diagnostics.recovery.notice(
-            "Prepared audio graph for system sleep"
-        )
-    }
-
-    func resumeAfterSystemWake() {
-        guard isSystemSuspended else { return }
-        isSystemSuspended = false
-        visualRefreshCoordinator.resume(.systemSleep)
-        refresh()
-        scheduleTopologyRebuild()
-        Diagnostics.recovery.notice(
-            "Scheduled audio graph recovery after system wake"
-        )
+        for id in Array(pendingStarts.keys) { cancelPendingStart(id, restoreNative: true) }
+        for id in Array(rebuildTasks.keys) { cancelRebuild(id) }
+        activeChannels.removeAll(); stoppingChannels.removeAll(); updateWatchdogTimer(); audioGraph.stopImmediatelySynchronously()
+        Diagnostics.recovery.notice("Stopped all audio channels while preserving mixer preferences")
     }
 
     func diagnosticsReport() -> String {
-        let channelLines = channels.map { channel in
-            let control = control(for: channel)
-            return [
-                channel.displayName,
-                channel.bundleID ?? channel.id,
-                channel.isRunningOutput ? "output=running" : "output=idle",
-                "volume=\(Int(control.volume * 100))",
-                "muted=\(control.isMuted)",
-                "health=\(control.health.diagnosticLabel)"
-            ].joined(separator: " | ")
-        }
-        return ([
-            "Voice Contro1 diagnostics",
-            "generated=\(Date().ISO8601Format())",
-            "outputDevice=\(outputDeviceName)",
-            "outputDeviceBattery=\(outputDeviceBattery?.detailLabel ?? "unavailable")",
-            "outputDeviceIndependentControl=\(outputDeviceControlSupport.isSupported)",
-            "audioCaptureAccess=\(audioCaptureAccessState)",
-            "systemSuspended=\(isSystemSuspended)",
-            "surfaceIssue=\(surfaceIssue.map { String(describing: $0.kind) } ?? "none")",
-            "activeChannels=\(activeChannels.count)",
-            "pendingStarts=\(pendingStarts.count)",
-            "visibleProcesses=\(channels.count)",
-            "soloActive=\(soloSession != nil)",
-            "localSignals.volumeAdjustments=\(productExperience.volumeAdjustmentCount)",
-            "localSignals.muteToggles=\(productExperience.muteToggleCount)",
-            "localSignals.soloSessions=\(productExperience.soloSessionCount)",
-            "localSignals.recoveries=\(productExperience.recoveryCount)",
-            "localSignals.independentControlStarts=\(productExperience.independentControlStartCount)",
-            "firstSuccessCompleted=\(productExperience.hasCompletedFirstSuccess)",
-            "---"
-        ] + channelLines).joined(separator: "\n")
+        (["Voice Contro1 diagnostics", "generated=\(Date().ISO8601Format())", "outputDevice=\(outputDeviceName)", "activeChannels=\(activeChannels.count)", "pendingStarts=\(pendingStarts.count)", "visibleProcesses=\(channels.count)", "---"]
+         + channels.map { ch in let c = control(for: ch); return "\(ch.displayName) | \(ch.bundleID ?? ch.id) | \(ch.isRunningOutput ? "output=running" : "output=idle") | volume=\(Int(c.volume * 100)) | muted=\(c.isMuted) | health=\(c.health.diagnosticLabel)" }).joined(separator: "\n")
     }
 
-    private func initializeControls(for channels: [AppChannelSnapshot]) {
-        for channel in channels where controls[channel.id] == nil {
-            let setting = storedSettings[channel.id] ?? .native
-            let deviceControl = setting.control(forDeviceUID: outputDeviceUID)
-            controls[channel.id] = MixerChannelControl(
-                volume: deviceControl.volume,
-                isMuted: deviceControl.isMuted,
-                peak: 0,
-                health: .native
-            )
-        }
+    private func applyControlOrActivate(_ next: MixerChannelControl, for channel: AppChannelSnapshot) {
+        controls[channel.id] = next; persist(next, enabled: true, for: channel.id)
+        if activeChannels[channel.id] != nil { audioGraph.setControlSynchronously(channelID: channel.id, volume: next.volume, muted: next.isMuted) }
+        else { activate(channel) }
     }
+
+    private func syncControl(id: String, control next: MixerChannelControl) {
+        controls[id] = next
+        if activeChannels[id] != nil { audioGraph.setControlSynchronously(channelID: id, volume: next.volume, muted: next.isMuted) }
+    }
+
+    private func initializeControls(for channels: [AppChannelSnapshot]) { for ch in channels where controls[ch.id] == nil { controls[ch.id] = storedControlFallback(for: ch.id) } }
 
     private func reconcileActiveChannels(with channels: [AppChannelSnapshot]) {
-        let channelsByID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
-        let activeIDs = Array(activeChannels.keys)
-
-        for channelID in activeIDs {
-            guard let current = channelsByID[channelID] else {
-                stopChannel(channelID, gracefully: true, updateControl: false)
-                continue
-            }
-            guard activeChannels[channelID]?.processObjectIDs != current.processObjectIDs else { continue }
-            rebuild(current, reason: "audio process set changed")
+        let byID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
+        for cid in Array(activeChannels.keys) {
+            guard let cur = byID[cid] else { stopChannel(cid, gracefully: true, updateControl: false); continue }
+            if activeChannels[cid]?.processObjectIDs != cur.processObjectIDs { rebuild(cur, reason: "audio process set changed") }
         }
-
-        for channel in channels where activeChannels[channel.id] == nil {
-            guard pendingStarts[channel.id] == nil, rebuildTasks[channel.id] == nil else { continue }
-            guard !suspendedAutoRestoreIDs.contains(channel.id) else { continue }
-            guard storedSettings[channel.id]?.isEnabled == true, channel.isRunningOutput else { continue }
-            activate(channel)
-        }
+        for ch in channels where activeChannels[ch.id] == nil && pendingStarts[ch.id] == nil && rebuildTasks[ch.id] == nil && !suspendedAutoRestoreIDs.contains(ch.id) && storedSettings[ch.id]?.isEnabled == true && ch.isRunningOutput { activate(ch) }
     }
 
     private func activate(_ channel: AppChannelSnapshot, recoveryAttempts: Int = 0) {
         guard !channel.processObjectIDs.isEmpty else { return }
-        guard !isSystemSuspended else { return }
-        guard outputDeviceControlSupport.isSupported else {
-            let reason = outputDeviceControlSupport.reason
-                ?? "当前输出设备暂不支持分应用音量控制。"
-            var control = control(for: channel)
-            control.peak = 0
-            control.health = .failed(
-                MixerChannelFailure(
-                    kind: .unsupportedOutput,
-                    message: "\(reason) 已保持系统原声。"
-                )
-            )
-            controls[channel.id] = control
-            disableAutoRestore(for: channel.id)
-            Diagnostics.engine.notice(
-                "Skipped unsupported output device for channel \(channel.id, privacy: .public)"
-            )
-            return
-        }
-        if stoppingChannels[channel.id] != nil {
-            queuedActivations[channel.id] = QueuedChannelActivation(
-                channel: channel,
-                recoveryAttempts: recoveryAttempts
-            )
-            return
-        }
-        guard activeChannels[channel.id] == nil,
-              pendingStarts[channel.id] == nil,
-              rebuildTasks[channel.id] == nil else { return }
-
-        var control = control(for: channel)
-        control.health = .starting
-        control.peak = 0
-        controls[channel.id] = control
-
-        let worker = AudioChannelWorker(graph: audioGraph, channelID: channel.id)
-        let pending = PendingChannelStart(worker: worker)
-        pendingStarts[channel.id] = pending
-        if audioCaptureAccessState != .available {
-            audioCaptureAccessState = .requesting
-        }
-
+        if stoppingChannels[channel.id] != nil { queuedActivations[channel.id] = QueuedChannelActivation(channel: channel, recoveryAttempts: recoveryAttempts); return }
+        guard activeChannels[channel.id] == nil, pendingStarts[channel.id] == nil, rebuildTasks[channel.id] == nil else { return }
+        var initial = control(for: channel); initial.health = .starting; initial.peak = 0; controls[channel.id] = initial
+        let pending = PendingChannelStart(); pendingStarts[channel.id] = pending
         pending.startTask = Task { [weak self, pending] in
+            guard let self else { return }
             do {
-                try await worker.start(
-                    channelID: channel.id,
-                    processObjectIDs: channel.processObjectIDs,
-                    volume: control.volume,
-                    muted: control.isMuted
-                )
-
-                if Task.isCancelled {
-                    await worker.stopImmediately()
-                    self?.finishCancelledStart(channelID: channel.id, token: pending.token)
-                    return
-                }
-
-                await self?.finishSuccessfulStart(
-                    channel: channel,
-                    token: pending.token,
-                    worker: worker,
-                    recoveryAttempts: recoveryAttempts
-                )
+                try await self.audioGraph.addChannel(channelID: channel.id, processObjectIDs: channel.processObjectIDs, volume: initial.volume, muted: initial.isMuted)
+                if Task.isCancelled { await self.audioGraph.removeChannel(channelID: channel.id, gracefully: false); self.finishCancelledStart(channelID: channel.id, token: pending.token); return }
+                await self.finishSuccessfulStart(channel: channel, token: pending.token, recoveryAttempts: recoveryAttempts)
             } catch {
-                await worker.stopImmediately()
-                self?.finishFailedStart(
-                    channelID: channel.id,
-                    token: pending.token,
-                    failure: MixerChannelFailure.from(error)
-                )
+                await self.audioGraph.removeChannel(channelID: channel.id, gracefully: false)
+                self.finishFailedStart(channelID: channel.id, token: pending.token, message: error.localizedDescription)
             }
         }
-
-        pending.timeoutTask = Task { [weak self, pending] in
-            do {
-                try await Task.sleep(for: Self.channelStartTimeout)
-            } catch {
-                return
-            }
-            self?.markStartTimedOut(channelID: channel.id, token: pending.token)
-        }
+        pending.timeoutTask = Task { [weak self, pending] in do { try await Task.sleep(for: Self.channelStartTimeout) } catch { return }; self?.markStartTimedOut(channelID: channel.id, token: pending.token) }
     }
 
-    private func finishSuccessfulStart(
-        channel: AppChannelSnapshot,
-        token: UUID,
-        worker: AudioChannelWorker,
-        recoveryAttempts: Int
-    ) async {
-        guard let pending = pendingStarts[channel.id], pending.token == token else {
-            Task { await worker.stopImmediately() }
-            return
-        }
-
+    private func finishSuccessfulStart(channel: AppChannelSnapshot, token: UUID, recoveryAttempts: Int) async {
+        guard let pending = pendingStarts[channel.id], pending.token == token else { await audioGraph.removeChannel(channelID: channel.id, gracefully: false); return }
         pending.timeoutTask?.cancel()
-        if pending.timedOut || pending.cancelled {
-            pending.startTask?.cancel()
-            Task {
-                await worker.stopImmediately()
-                finishCancelledStart(channelID: channel.id, token: token)
-            }
-            return
-        }
-
-        let latestControl = control(for: channel)
-        await worker.setControl(
-            volume: latestControl.volume,
-            muted: latestControl.isMuted
-        )
-        guard let currentPending = pendingStarts[channel.id],
-              currentPending.token == token,
-              !currentPending.timedOut,
-              !currentPending.cancelled else {
-            await worker.stopImmediately()
-            finishCancelledStart(channelID: channel.id, token: token)
-            return
-        }
-
-        pendingStarts.removeValue(forKey: channel.id)
-        activeChannels[channel.id] = ActiveChannel(
-            worker: worker,
-            processObjectIDs: channel.processObjectIDs,
-            recoveryAttempts: recoveryAttempts
-        )
-        var control = latestControl
-        control.health = .active
-        controls[channel.id] = control
-        audioCaptureAccessState = .available
-        suspendedAutoRestoreIDs.remove(channel.id)
-        persist(control, enabled: true, for: channel.id)
-        recordProductSignal(.independentControlStarted)
+        if pending.timedOut || pending.cancelled { pending.startTask?.cancel(); await audioGraph.removeChannel(channelID: channel.id, gracefully: false); finishCancelledStart(channelID: channel.id, token: token); return }
+        var latest = control(for: channel); audioGraph.setControlSynchronously(channelID: channel.id, volume: latest.volume, muted: latest.isMuted)
+        pendingStarts.removeValue(forKey: channel.id); activeChannels[channel.id] = ActiveChannel(processObjectIDs: channel.processObjectIDs, recoveryAttempts: recoveryAttempts)
+        latest.health = .active; controls[channel.id] = latest; suspendedAutoRestoreIDs.remove(channel.id); persist(latest, enabled: true, for: channel.id); updateWatchdogTimer()
         Diagnostics.engine.notice("Started audio channel: \(channel.id, privacy: .public)")
     }
 
-    private func finishFailedStart(
-        channelID: String,
-        token: UUID,
-        failure: MixerChannelFailure
-    ) {
-        guard let pending = pendingStarts[channelID], pending.token == token else { return }
-        restoreSoloIfNeeded(for: channelID)
-        pending.timeoutTask?.cancel()
-        pendingStarts.removeValue(forKey: channelID)
-
-        guard !pending.cancelled else { return }
-        var control = controls[channelID] ?? .native
-        control.peak = 0
-        if pending.timedOut {
-            control.health = .failed(.timeout(
-                message: "启动超时，已恢复原声，可重试。"
-            ))
-        } else {
-            control.health = .failed(failure)
-        }
-        if failure.kind == .permission {
-            audioCaptureAccessState = .needsReview
-        } else if audioCaptureAccessState == .requesting {
-            audioCaptureAccessState = .unknown
-        }
-        controls[channelID] = control
-        disableAutoRestore(for: channelID)
-        Diagnostics.engine.error(
-            "Failed to start audio channel \(channelID, privacy: .public): \(failure.message, privacy: .public)"
-        )
+    private func finishFailedStart(channelID: String, token: UUID, message: String) {
+        guard let p = pendingStarts[channelID], p.token == token else { return }
+        p.timeoutTask?.cancel(); pendingStarts.removeValue(forKey: channelID); guard !p.cancelled else { return }
+        var next = controls[channelID] ?? .native; next.peak = 0; next.health = p.timedOut ? .failed("启动超时，已恢复原声，可重试。") : .failed(message)
+        controls[channelID] = next; disableAutoRestore(for: channelID)
+        Diagnostics.engine.error("Failed to start audio channel \(channelID, privacy: .public): \(message, privacy: .public)")
     }
 
     private func finishCancelledStart(channelID: String, token: UUID) {
-        guard let pending = pendingStarts[channelID], pending.token == token else { return }
-        pending.timeoutTask?.cancel()
-        pendingStarts.removeValue(forKey: channelID)
-
-        guard pending.timedOut, !pending.cancelled else { return }
-        var control = controls[channelID] ?? .native
-        control.health = .failed(.timeout(
-            message: "启动超时，已恢复原声，可重试。"
-        ))
-        control.peak = 0
-        controls[channelID] = control
-        Diagnostics.recovery.notice(
-            "Late audio channel start cleaned up: \(channelID, privacy: .public)"
-        )
+        guard let p = pendingStarts[channelID], p.token == token else { return }
+        p.timeoutTask?.cancel(); pendingStarts.removeValue(forKey: channelID); guard p.timedOut, !p.cancelled else { return }
+        var next = controls[channelID] ?? .native; next.health = .failed("启动超时，已恢复原声，可重试。"); next.peak = 0; controls[channelID] = next
+        Diagnostics.recovery.notice("Late audio channel start cleaned up: \(channelID, privacy: .public)")
     }
 
     private func markStartTimedOut(channelID: String, token: UUID) {
-        guard let pending = pendingStarts[channelID], pending.token == token else { return }
-        pending.timedOut = true
-        pending.startTask?.cancel()
-
-        var control = controls[channelID] ?? .native
-        control.health = .failed(.timeout(
-            message: "启动超时，正在后台安全清理；原声保持不变。"
-        ))
-        if audioCaptureAccessState == .requesting {
-            audioCaptureAccessState = .unknown
-        }
-        control.peak = 0
-        controls[channelID] = control
-        disableAutoRestore(for: channelID)
-        Diagnostics.recovery.fault(
-            "Audio channel start timed out; cleanup queued: \(channelID, privacy: .public)"
-        )
+        guard let p = pendingStarts[channelID], p.token == token else { return }
+        p.timedOut = true; p.startTask?.cancel(); var next = controls[channelID] ?? .native
+        next.health = .failed("启动超时，正在后台安全清理；原声保持不变。"); next.peak = 0; controls[channelID] = next; disableAutoRestore(for: channelID)
+        Diagnostics.recovery.fault("Audio channel start timed out; cleanup queued: \(channelID, privacy: .public)")
     }
 
-    private func cancelPendingStart(_ channelID: String, restoreNative: Bool) {
-        guard let pending = pendingStarts[channelID] else { return }
-        pending.cancelled = true
-        pending.startTask?.cancel()
-        pending.timeoutTask?.cancel()
-        if audioCaptureAccessState == .requesting,
-           !pendingStarts.values.contains(where: { !$0.cancelled }) {
-            audioCaptureAccessState = .unknown
-        }
-        if restoreNative {
-            controls[channelID] = .native
-        }
+    private func cancelPendingStart(_ cid: String, restoreNative: Bool) {
+        guard let p = pendingStarts[cid] else { return }; p.cancelled = true; p.startTask?.cancel(); p.timeoutTask?.cancel()
+        if restoreNative { controls[cid] = .native }
     }
 
-    private func rebuild(
-        _ channel: AppChannelSnapshot,
-        reason: String,
-        recoveryAttempts: Int = 0
-    ) {
-        restoreSoloIfNeeded(for: channel.id)
+    private func rebuild(_ channel: AppChannelSnapshot, reason: String, recoveryAttempts: Int = 0) {
         guard pendingStarts[channel.id] == nil, rebuildTasks[channel.id] == nil else { return }
-        guard let active = activeChannels.removeValue(forKey: channel.id) else {
-            activate(channel, recoveryAttempts: recoveryAttempts)
-            return
-        }
-
-        var control = control(for: channel)
-        control.health = .recovering
-        control.peak = 0
-        controls[channel.id] = control
-        Diagnostics.recovery.notice(
-            "Rebuilding channel \(channel.id, privacy: .public): \(reason, privacy: .public)"
-        )
-
+        guard activeChannels.removeValue(forKey: channel.id) != nil else { activate(channel, recoveryAttempts: recoveryAttempts); return }
+        updateWatchdogTimer(); var next = control(for: channel); next.health = .recovering; next.peak = 0; controls[channel.id] = next
+        Diagnostics.recovery.notice("Rebuilding channel \(channel.id, privacy: .public): \(reason, privacy: .public)")
         rebuildTasks[channel.id] = Task { [weak self] in
-            await active.worker.stopImmediately()
-            guard !Task.isCancelled, let self else { return }
-            self.rebuildTasks.removeValue(forKey: channel.id)
-            self.activate(channel, recoveryAttempts: recoveryAttempts)
+            guard let self else { return }; await self.audioGraph.removeChannel(channelID: channel.id, gracefully: false)
+            guard !Task.isCancelled else { return }; self.rebuildTasks.removeValue(forKey: channel.id); self.activate(channel, recoveryAttempts: recoveryAttempts)
         }
     }
 
-    private func cancelRebuild(_ channelID: String) {
-        rebuildTasks.removeValue(forKey: channelID)?.cancel()
+    private func cancelRebuild(_ cid: String) { rebuildTasks.removeValue(forKey: cid)?.cancel() }
+
+    private func rebuildAllSynchronouslyQueued(reason: String) {
+        let targets = Set(activeChannels.keys); guard !targets.isEmpty else { return }
+        for cid in targets {
+            cancelPendingStart(cid, restoreNative: false); cancelRebuild(cid); activeChannels.removeValue(forKey: cid)
+            var next = controls[cid] ?? storedControlFallback(for: cid); next.health = .recovering; next.peak = 0; controls[cid] = next
+        }
+        updateWatchdogTimer(); Diagnostics.recovery.notice("Rebuilding \(targets.count, privacy: .public) channels: \(reason, privacy: .public)")
+        topologyRebuildGeneration &+= 1; let gen = topologyRebuildGeneration
+        topologyRebuildTask = Task { @MainActor [weak self] in
+            guard let self else { return }; await self.audioGraph.stopAllChannels()
+            guard !Task.isCancelled, self.topologyRebuildGeneration == gen else { return }; self.refresh()
+            for ch in self.channels where targets.contains(ch.id) && ch.isRunningOutput { self.activate(ch) }
+        }
     }
 
-    private func rebuildAll(reason: String) {
-        let activeIDs = Set(activeChannels.keys)
-        for channel in channels where activeIDs.contains(channel.id) {
-            rebuild(channel, reason: reason)
-        }
-    }
-
-    private func stopChannel(_ channelID: String, gracefully: Bool, updateControl: Bool) {
-        restoreSoloIfNeeded(for: channelID)
-        cancelControlUpdate(channelID)
-        guard let active = activeChannels.removeValue(forKey: channelID) else { return }
-        let pendingStop = PendingChannelStop()
-        stoppingChannels[channelID] = pendingStop
-        pendingStop.task = Task { [weak self, pendingStop] in
-            if gracefully {
-                await active.worker.stopGracefully()
-            } else {
-                await active.worker.stopImmediately()
-            }
-            guard !Task.isCancelled else { return }
-            self?.finishStop(channelID: channelID, token: pendingStop.token)
-        }
-        if updateControl, var control = controls[channelID] {
-            control.health = .native
-            control.peak = 0
-            controls[channelID] = control
-        }
+    private func stopChannel(_ cid: String, gracefully: Bool, updateControl: Bool) {
+        guard activeChannels.removeValue(forKey: cid) != nil else { return }; updateWatchdogTimer()
+        let stop = PendingChannelStop(); stoppingChannels[cid] = stop
+        stop.task = Task { [weak self, stop] in guard let self else { return }; await self.audioGraph.removeChannel(channelID: cid, gracefully: gracefully); if !Task.isCancelled { self.finishStop(channelID: cid, token: stop.token) } }
+        if updateControl, var next = controls[cid] { next.health = .native; next.peak = 0; controls[cid] = next }
     }
 
     private func finishStop(channelID: String, token: UUID) {
-        guard stoppingChannels[channelID]?.token == token else { return }
-        stoppingChannels.removeValue(forKey: channelID)
-        guard let queued = queuedActivations.removeValue(forKey: channelID) else {
-            return
-        }
-        activate(queued.channel, recoveryAttempts: queued.recoveryAttempts)
+        guard stoppingChannels[channelID]?.token == token else { return }; stoppingChannels.removeValue(forKey: channelID)
+        if let q = queuedActivations.removeValue(forKey: channelID) { activate(q.channel, recoveryAttempts: q.recoveryAttempts) }
     }
 
-    private func persist(_ control: MixerChannelControl, enabled: Bool, for channelID: String) {
-        var setting = storedSettings[channelID] ?? .native
-        setting.volume = control.volume
-        setting.isMuted = control.isMuted
-        setting.isEnabled = enabled
-        setting.isIgnored = false
-        setting.lastUsedAt = Date()
-        if let outputDeviceUID {
-            setting.deviceControls[outputDeviceUID] = StoredDeviceControl(
-                volume: control.volume,
-                isMuted: control.isMuted
-            )
-        }
-        storedSettings[channelID] = setting
-        scheduleSettingsSave()
+    private func clearChannelRuntimeState(_ cid: String, cancelRebuildTask: Bool) {
+        if soloedChannelID == cid { clearSolo() } else { preSoloStates.removeValue(forKey: cid) }
+        preDuckVolumes.removeValue(forKey: cid); queuedActivations.removeValue(forKey: cid)
+        cancelPendingStart(cid, restoreNative: true); if cancelRebuildTask { cancelRebuild(cid) }
     }
 
-    private func restoreSoloIfNeeded(for channelID: String) {
-        guard soloSession?.originalMuteStates[channelID] != nil else { return }
-        restoreSolo()
+    private func resetStoredSettingToNative(for cid: String) {
+        var s = storedSettings[cid] ?? .native; s.volume = 1; s.isMuted = false; s.isEnabled = false
+        if let outputDeviceUID { s.deviceControls[outputDeviceUID] = StoredDeviceControl(volume: 1, isMuted: false) }
+        storedSettings[cid] = s
     }
 
-    private func applyTransientMute(_ isMuted: Bool, channelID: String) {
-        guard var control = controls[channelID] else { return }
-        control.isMuted = isMuted
-        controls[channelID] = control
-        guard let active = activeChannels[channelID] else { return }
-        scheduleControlUpdate(channelID: channelID, worker: active.worker)
-    }
-
-    private func recordProductSignal(_ signal: LocalProductSignal) {
-        productExperience.record(signal)
-        productExperienceStore.save(productExperience)
+    private func persist(_ control: MixerChannelControl, enabled: Bool, for cid: String) {
+        let vol = preDuckVolumes[cid] ?? control.volume, muted = preSoloStates[cid]?.isMuted ?? control.isMuted
+        var s = storedSettings[cid] ?? .native; s.volume = vol; s.isMuted = muted; s.isEnabled = enabled; s.isIgnored = false; s.lastUsedAt = Date()
+        if let outputDeviceUID { s.deviceControls[outputDeviceUID] = StoredDeviceControl(volume: vol, isMuted: muted) }
+        storedSettings[cid] = s; scheduleSettingsSave()
     }
 
     private func updateOutputDevices() {
-        let previousUID = outputDeviceUID
-        let current = outputDevices.current()
-        currentOutputDevice = current
-        outputDeviceName = current?.name ?? "系统默认输出"
-        outputDeviceUID = current?.uid
-        outputDeviceKind = current?.kind ?? .speaker
-        outputDeviceControlSupport = current?.independentControlSupport
-            ?? .unavailable(reason: "无法读取当前输出设备能力。")
-        availableOutputDevices = outputDevices.available()
-        scheduleOutputDeviceBatteryRefresh(
-            for: current,
-            force: previousUID != current?.uid
-        )
-        reconcileOutputCompatibilityIssue()
-
-        guard previousUID != nil, previousUID != outputDeviceUID else { return }
-        for channel in channels {
-            guard let setting = storedSettings[channel.id] else { continue }
-            let deviceControl = setting.control(forDeviceUID: outputDeviceUID)
-            var control = controls[channel.id] ?? .native
-            control.volume = deviceControl.volume
-            control.isMuted = deviceControl.isMuted
-            controls[channel.id] = control
+        let prevUID = outputDeviceUID, cur = outputDevices.current()
+        outputDeviceName = cur?.name ?? "系统默认输出"; outputDeviceUID = cur?.uid; outputDeviceKind = cur?.kind ?? .speaker; availableOutputDevices = outputDevices.available()
+        guard prevUID != nil, prevUID != outputDeviceUID else { return }
+        clearSolo(); cancelTemporaryDuck(restoreVolumes: false)
+        for ch in channels {
+            guard let s = storedSettings[ch.id] else { continue }; let dc = s.control(forDeviceUID: outputDeviceUID)
+            var next = controls[ch.id] ?? .native; next.volume = dc.volume; next.isMuted = dc.isMuted; controls[ch.id] = next
         }
     }
 
-    private func reconcileOutputCompatibilityIssue() {
-        switch outputDeviceControlSupport {
-        case .supported:
-            if surfaceIssue?.kind == .outputCompatibility {
-                surfaceIssue = nil
-            }
-        case let .unavailable(reason):
-            guard surfaceIssue?.kind != .discovery,
-                  surfaceIssue?.kind != .outputDeviceSwitch else {
-                return
-            }
-            surfaceIssue = MixerSurfaceIssue(
-                kind: .outputCompatibility,
-                title: "当前设备仅支持系统原声",
-                message: reason
-            )
-        }
+    private func isControlledChannel(_ cid: String) -> Bool {
+        activeChannels[cid] != nil || pendingStarts[cid] != nil || rebuildTasks[cid] != nil || controls[cid]?.health.isControlled == true || storedSettings[cid]?.isEnabled == true
     }
 
-    private func scheduleOutputDeviceBatteryRefresh(
-        for device: HALAudioOutputDevice.Snapshot?,
-        force: Bool = false
-    ) {
-        guard let device, device.supportsAccessoryBattery else {
-            outputDeviceBatteryRefreshTask?.cancel()
-            outputDeviceBatteryRefreshTask = nil
-            lastOutputDeviceBatteryRefreshAt = nil
-            outputDeviceBattery = nil
-            return
-        }
+    private func storedControlFallback(for cid: String) -> MixerChannelControl {
+        let dc = (storedSettings[cid] ?? .native).control(forDeviceUID: outputDeviceUID)
+        return MixerChannelControl(volume: dc.volume, isMuted: dc.isMuted, peak: 0, health: .native)
+    }
 
-        let now = Date()
-        if !force {
-            guard outputDeviceBatteryRefreshTask == nil else { return }
-            if let lastOutputDeviceBatteryRefreshAt,
-               now.timeIntervalSince(lastOutputDeviceBatteryRefreshAt)
-                    < Self.outputDeviceBatteryRefreshInterval {
-                return
-            }
-        }
+    private func restorePreSoloStates() {
+        let snap = preSoloStates; preSoloStates.removeAll(); soloedChannelID = nil
+        for (id, saved) in snap { guard var cur = controls[id] else { continue }; cur.isMuted = saved.isMuted; syncControl(id: id, control: cur) }
+    }
 
-        outputDeviceBatteryRefreshTask?.cancel()
-        lastOutputDeviceBatteryRefreshAt = now
-        let provider = outputDeviceBatteryProvider
-        let expectedUID = device.uid
-        outputDeviceBatteryRefreshTask = Task { [weak self] in
-            let battery = await provider.battery(for: device)
-            guard !Task.isCancelled, let self,
-                  self.outputDeviceUID == expectedUID else {
-                return
-            }
-            self.outputDeviceBatteryRefreshTask = nil
-            self.outputDeviceBattery = battery
-        }
+    private func restoreDuckedVolumes() {
+        duckRestoreTask = nil; let snap = preDuckVolumes; preDuckVolumes.removeAll(); isDucking = false
+        for (id, vol) in snap { guard var cur = controls[id] else { continue }; cur.volume = vol; syncControl(id: id, control: cur) }
+    }
+
+    private func cancelTemporaryDuck(restoreVolumes: Bool) {
+        duckRestoreTask?.cancel(); duckRestoreTask = nil
+        if restoreVolumes { restoreDuckedVolumes() } else { preDuckVolumes.removeAll(); isDucking = false }
     }
 
     private func updateRecentUsage(for channels: [AppChannelSnapshot]) {
-        let now = Date()
-        var changed = false
-        for channel in channels where channel.isRunningOutput {
-            var setting = storedSettings[channel.id] ?? .native
-            if setting.lastUsedAt.map({ now.timeIntervalSince($0) >= 60 }) ?? true {
-                setting.lastUsedAt = now
-                storedSettings[channel.id] = setting
-                changed = true
-            }
+        let now = Date(); var changed = false
+        for ch in channels where ch.isRunningOutput {
+            var s = storedSettings[ch.id] ?? .native
+            if s.lastUsedAt.map({ now.timeIntervalSince($0) >= 60 }) ?? true { s.lastUsedAt = now; storedSettings[ch.id] = s; changed = true }
         }
-        if changed {
-            scheduleSettingsSave()
-        }
+        if changed { scheduleSettingsSave() }
     }
 
     private func scheduleSettingsSave() {
         settingsSaveTask?.cancel()
-        settingsSaveTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled, let self else { return }
-            self.settingsSaveTask = nil
-            self.settingsStore.save(self.storedSettings)
-        }
+        settingsSaveTask = Task { [weak self] in try? await Task.sleep(for: .milliseconds(350)); guard !Task.isCancelled, let self else { return }; self.settingsSaveTask = nil; self.settingsStore.save(self.persistableSettings()) }
     }
 
-    private func saveSettingsImmediately() {
-        settingsSaveTask?.cancel()
-        settingsSaveTask = nil
-        settingsStore.save(storedSettings)
-    }
-
-    private func scheduleControlUpdate(
-        channelID: String,
-        worker: AudioChannelWorker
-    ) {
-        let revision = (controlRevisions[channelID] ?? 0) &+ 1
-        controlRevisions[channelID] = revision
-        controlDispatchTasks.removeValue(forKey: channelID)?.cancel()
-        controlDispatchTasks[channelID] = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(16))
-            guard !Task.isCancelled,
-                  let self,
-                  self.controlRevisions[channelID] == revision,
-                  let control = self.controls[channelID] else {
-                return
-            }
-            await worker.setControl(
-                volume: control.volume,
-                muted: control.isMuted
-            )
-            guard self.controlRevisions[channelID] == revision else { return }
-            self.controlDispatchTasks.removeValue(forKey: channelID)
-        }
-    }
-
-    private func cancelControlUpdate(_ channelID: String) {
-        controlDispatchTasks.removeValue(forKey: channelID)?.cancel()
-        controlRevisions[channelID] = (controlRevisions[channelID] ?? 0) &+ 1
-    }
-
-    private func cancelAllControlUpdates() {
-        for task in controlDispatchTasks.values {
-            task.cancel()
-        }
-        controlDispatchTasks.removeAll()
-        for channelID in controlRevisions.keys {
-            controlRevisions[channelID] = (controlRevisions[channelID] ?? 0) &+ 1
-        }
-    }
-
-    private func disableAutoRestore(for channelID: String) {
-        suspendedAutoRestoreIDs.insert(channelID)
-    }
+    private func saveSettingsImmediately() { settingsSaveTask?.cancel(); settingsSaveTask = nil; settingsStore.save(persistableSettings()) }
+    private func persistableSettings() -> [String: StoredMixerSetting] { storedSettings.filter { !$0.key.hasPrefix("pid:") } }
+    private func disableAutoRestore(for cid: String) { suspendedAutoRestoreIDs.insert(cid) }
 
     private func startMonitoring() {
-        do {
-            try processMonitor.start { [weak self] in
-                Task { @MainActor in
-                    self?.scheduleProcessRefresh()
-                }
-            }
-        } catch {
-            Diagnostics.discovery.error("Process monitor unavailable: \(error.localizedDescription, privacy: .public)")
-        }
-
-        do {
-            try topologyMonitor.start { [weak self] in
-                Task { @MainActor in
-                    self?.scheduleTopologyRebuild()
-                }
-            }
-        } catch {
-            Diagnostics.recovery.error("Device monitor unavailable: \(error.localizedDescription, privacy: .public)")
-        }
+        do { try processMonitor.start { [weak self] in Task { @MainActor in self?.scheduleProcessRefresh() } } } catch { Diagnostics.discovery.error("Process monitor unavailable: \(error.localizedDescription, privacy: .public)") }
+        do { try topologyMonitor.start { [weak self] in Task { @MainActor in self?.scheduleTopologyRebuild() } } } catch { Diagnostics.recovery.error("Device monitor unavailable: \(error.localizedDescription, privacy: .public)") }
     }
 
     private func scheduleProcessRefresh() {
-        guard interactionRefreshGate.shouldRunProcessRefreshNow() else {
-            return
-        }
-        processRefreshTask?.cancel()
-        processRefreshTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled, let self else { return }
-            self.processRefreshTask = nil
-            guard self.interactionRefreshGate
-                .shouldRunProcessRefreshNow() else {
-                return
-            }
-            self.refresh()
-        }
+        guard interactionRefreshGate.shouldRunProcessRefreshNow() else { return }; processRefreshTask?.cancel()
+        processRefreshTask = Task { [weak self] in try? await Task.sleep(for: .milliseconds(80)); guard !Task.isCancelled, let self else { return }; self.processRefreshTask = nil; if self.interactionRefreshGate.shouldRunProcessRefreshNow() { self.refresh() } }
     }
 
     private func scheduleTopologyRebuild() {
-        guard interactionRefreshGate.shouldRunTopologyRefreshNow() else {
-            return
-        }
-        topologyRebuildTask?.cancel()
-        topologyRebuildTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, let self else { return }
-            self.topologyRebuildTask = nil
-            guard self.interactionRefreshGate
-                .shouldRunTopologyRefreshNow() else {
-                return
-            }
-            refresh()
-            rebuildAll(reason: "output topology changed")
-        }
+        guard interactionRefreshGate.shouldRunTopologyRefreshNow() else { return }; topologyRebuildTask?.cancel()
+        topologyRebuildTask = Task { [weak self] in try? await Task.sleep(for: .milliseconds(300)); guard !Task.isCancelled, let self else { return }; self.topologyRebuildTask = nil; if self.interactionRefreshGate.shouldRunTopologyRefreshNow() { self.refresh(); self.rebuildAllSynchronouslyQueued(reason: "output topology changed") } }
     }
 
-    private func startWatchdog() {
-        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                await self?.pollHealth()
-            }
-        }
-        watchdogTimer?.tolerance = 0.2
+    private func updateWatchdogTimer() {
+        guard startsMonitoring, !activeChannels.isEmpty else { watchdogTimer?.invalidate(); watchdogTimer = nil; return }
+        guard watchdogTimer?.isValid != true else { return }
+        let t = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in guard let self else { timer.invalidate(); return }; MainActor.assumeIsolated { self.pollHealth() } }
+        t.tolerance = 0.2; watchdogTimer = t
     }
 
-    private func pollHealth() async {
-        scheduleOutputDeviceBatteryRefresh(for: currentOutputDevice)
-        let channelsByID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
-        for (channelID, active) in activeChannels {
-            let metrics = await active.worker.metrics()
-            guard activeChannels[channelID] === active else { continue }
-
-            var control = controls[channelID] ?? .native
-            // Per-channel waveform views read the worker meter directly.
-            // Publishing the legacy `peak` field here rebuilt the entire
-            // mixer model once per second even though no current UI consumes
-            // it, including while the user was moving between controls.
-
-            guard channelsByID[channelID]?.isRunningOutput == true else {
-                active.stalledPollCount = 0
-                active.stablePollCount = 0
-                active.lastCallbackCount = metrics.callbackCount
-                active.lastValidFrameCount = metrics.validFrameCount
-                active.lastEmptyBufferCount = metrics.emptyBufferCount
-                continue
+    private func pollHealth() {
+        guard !activeChannels.isEmpty else { updateWatchdogTimer(); return }
+        let byID = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) }), snapshots = audioGraph.metricsSnapshotsSynchronously(channelIDs: activeChannels.keys)
+        for (cid, active) in activeChannels {
+            let m = snapshots[cid] ?? AudioChannelMetricsSnapshot(); var next = controls[cid] ?? .native
+            guard byID[cid]?.isRunningOutput == true else {
+                active.stalledPollCount = 0; active.stablePollCount = 0
+                active.lastCallbackCount = m.callbackCount; active.lastValidFrameCount = m.validFrameCount; active.lastEmptyBufferCount = m.emptyBufferCount; continue
             }
-
-            let callbackAdvanced = metrics.callbackCount > active.lastCallbackCount
-            let validAudioAdvanced = metrics.validFrameCount > active.lastValidFrameCount
-            let emptyBuffersAdvanced = metrics.emptyBufferCount > active.lastEmptyBufferCount
-
-            if !callbackAdvanced || (!validAudioAdvanced && emptyBuffersAdvanced) {
-                active.stalledPollCount += 1
-                active.stablePollCount = 0
-            } else {
-                active.stalledPollCount = 0
-                active.stablePollCount += 1
-                // A single callback after a rebuild is not enough evidence to
-                // erase the retry budget. Require 30 seconds of stable valid
-                // PCM before considering the route recovered.
-                if active.stablePollCount >= 30 {
-                    active.recoveryAttempts = 0
-                }
-            }
-            active.lastCallbackCount = metrics.callbackCount
-            active.lastValidFrameCount = metrics.validFrameCount
-            active.lastEmptyBufferCount = metrics.emptyBufferCount
-
-            guard active.stalledPollCount >= 3, let channel = channelsByID[channelID] else { continue }
+            let cbAdv = m.callbackCount > active.lastCallbackCount, valAdv = m.validFrameCount > active.lastValidFrameCount, empAdv = m.emptyBufferCount > active.lastEmptyBufferCount
+            if !cbAdv || (!valAdv && empAdv) { active.stalledPollCount += 1; active.stablePollCount = 0 }
+            else { active.stalledPollCount = 0; active.stablePollCount += 1; if active.stablePollCount >= 30 { active.recoveryAttempts = 0 } }
+            active.lastCallbackCount = m.callbackCount; active.lastValidFrameCount = m.validFrameCount; active.lastEmptyBufferCount = m.emptyBufferCount
+            guard active.stalledPollCount >= 3, let ch = byID[cid] else { continue }
             if active.recoveryAttempts >= 2 {
-                stopChannel(channelID, gracefully: false, updateControl: false)
-                control.health = .failed(.stalled(
-                    message: "音频回调持续停滞，已恢复原声。"
-                ))
-                control.peak = 0
-                controls[channelID] = control
-                disableAutoRestore(for: channelID)
-                Diagnostics.recovery.fault(
-                    "Channel \(channelID, privacy: .public) stalled repeatedly; native audio restored"
-                )
-                return
-            } else {
-                rebuild(
-                    channel,
-                    reason: "IOProc heartbeat stalled",
-                    recoveryAttempts: active.recoveryAttempts + 1
-                )
-                return
-            }
+                stopChannel(cid, gracefully: false, updateControl: false); next.health = .failed("音频回调持续停滞，已恢复原声。"); next.peak = 0; controls[cid] = next
+                disableAutoRestore(for: cid); Diagnostics.recovery.fault("Channel \(cid, privacy: .public) stalled repeatedly; native audio restored"); return
+            } else { rebuild(ch, reason: "IOProc heartbeat stalled", recoveryAttempts: active.recoveryAttempts + 1); return }
         }
     }
 }
 
 struct AudioChannelMetricsSnapshot: Sendable {
-    let callbackCount: UInt64
-    let lastCallbackHostTime: UInt64
-    let invalidSampleCount: UInt64
-    let validFrameCount: UInt64
-    let emptyBufferCount: UInt64
-    let lastValidHostTime: UInt64
-    let meterUpdateCount: UInt64
-    let inputPeak: Float
-    let outputPeak: Float
-    let inputRMS: Float
-    let outputRMS: Float
-    let meterInputPeak: Float
-    let meterOutputPeak: Float
-    let meterInputRMS: Float
-    let meterOutputRMS: Float
-}
-
-private actor SharedAudioGraph {
-    private let engine = NMAudioGraphEngine()
-
-    func addChannel(
-        channelID: String,
-        processObjectIDs: Set<UInt32>,
-        volume: Float,
-        muted: Bool
-    ) throws {
-        try engine.addChannel(
-            channelID: channelID,
-            processObjectIDs: processObjectIDs.sorted().map(NSNumber.init(value:)),
-            volume: volume,
-            muted: muted
-        )
-    }
-
-    func setControl(channelID: String, volume: Float, muted: Bool) {
-        engine.setControl(volume: volume, muted: muted, channelID: channelID)
-    }
-
-    func metrics(channelID: String) -> AudioChannelMetricsSnapshot {
-        snapshot(channelID: channelID)
-    }
-
-    func metrics(
-        channelIDs: [String]
-    ) -> [String: AudioChannelMetricsSnapshot] {
-        Dictionary(
-            uniqueKeysWithValues: channelIDs.map { channelID in
-                (channelID, snapshot(channelID: channelID))
-            }
-        )
-    }
-
-    private func snapshot(
-        channelID: String
-    ) -> AudioChannelMetricsSnapshot {
-        let metrics = engine.metrics(channelID: channelID)
-        return AudioChannelMetricsSnapshot(
-            callbackCount: metrics.callbackCount,
-            lastCallbackHostTime: metrics.lastCallbackHostTime,
-            invalidSampleCount: metrics.invalidSampleCount,
-            validFrameCount: metrics.validFrameCount,
-            emptyBufferCount: metrics.emptyBufferCount,
-            lastValidHostTime: metrics.lastValidHostTime,
-            meterUpdateCount: metrics.meterUpdateCount,
-            inputPeak: metrics.inputPeak,
-            outputPeak: metrics.outputPeak,
-            inputRMS: metrics.inputRMS,
-            outputRMS: metrics.outputRMS,
-            meterInputPeak: metrics.meterInputPeak,
-            meterOutputPeak: metrics.meterOutputPeak,
-            meterInputRMS: metrics.meterInputRMS,
-            meterOutputRMS: metrics.meterOutputRMS
-        )
-    }
-
-    func removeChannel(channelID: String, gracefully: Bool) {
-        engine.removeChannel(channelID: channelID, gracefully: gracefully)
-    }
-}
-
-private actor AudioChannelWorker {
-    private let graph: SharedAudioGraph
-    private let channelID: String
-
-    init(graph: SharedAudioGraph, channelID: String) {
-        self.graph = graph
-        self.channelID = channelID
-    }
-
-    func start(
-        channelID: String,
-        processObjectIDs: Set<UInt32>,
-        volume: Float,
-        muted: Bool
-    ) async throws {
-        guard channelID == self.channelID else { return }
-        try await graph.addChannel(
-            channelID: channelID,
-            processObjectIDs: processObjectIDs,
-            volume: volume,
-            muted: muted
-        )
-    }
-
-    func setControl(volume: Float, muted: Bool) async {
-        await graph.setControl(channelID: channelID, volume: volume, muted: muted)
-    }
-
-    func metrics() async -> AudioChannelMetricsSnapshot {
-        await graph.metrics(channelID: channelID)
-    }
-
-    func stopGracefully() async {
-        await graph.removeChannel(channelID: channelID, gracefully: true)
-    }
-
-    func stopImmediately() async {
-        await graph.removeChannel(channelID: channelID, gracefully: false)
-    }
-}
-
-@MainActor
-private final class PendingChannelStart {
-    let token = UUID()
-    let worker: AudioChannelWorker
-    var startTask: Task<Void, Never>?
-    var timeoutTask: Task<Void, Never>?
-    var timedOut = false
-    var cancelled = false
-
-    init(worker: AudioChannelWorker) {
-        self.worker = worker
-    }
-}
-
-@MainActor
-private final class PendingChannelStop {
-    let token = UUID()
-    var task: Task<Void, Never>?
-}
-
-private struct QueuedChannelActivation {
-    let channel: AppChannelSnapshot
-    let recoveryAttempts: Int
-}
-
-@MainActor
-private final class ActiveChannel {
-    let worker: AudioChannelWorker
-    var processObjectIDs: Set<UInt32>
-    var lastCallbackCount: UInt64 = 0
-    var lastValidFrameCount: UInt64 = 0
-    var lastEmptyBufferCount: UInt64 = 0
-    var stalledPollCount = 0
-    var stablePollCount = 0
-    var recoveryAttempts = 0
+    var callbackCount: UInt64, lastCallbackHostTime: UInt64, invalidSampleCount: UInt64, validFrameCount: UInt64, emptyBufferCount: UInt64, lastValidHostTime: UInt64, meterUpdateCount: UInt64
+    var inputPeak, outputPeak, inputRMS, outputRMS, meterInputPeak, meterOutputPeak, meterInputRMS, meterOutputRMS: Float
 
     init(
-        worker: AudioChannelWorker,
-        processObjectIDs: Set<UInt32>,
-        recoveryAttempts: Int = 0
+        callbackCount: UInt64 = 0, lastCallbackHostTime: UInt64 = 0, invalidSampleCount: UInt64 = 0, validFrameCount: UInt64 = 0,
+        emptyBufferCount: UInt64 = 0, lastValidHostTime: UInt64 = 0, meterUpdateCount: UInt64 = 0,
+        inputPeak: Float = 0, outputPeak: Float = 0, inputRMS: Float = 0, outputRMS: Float = 0,
+        meterInputPeak: Float = 0, meterOutputPeak: Float = 0, meterInputRMS: Float = 0, meterOutputRMS: Float = 0
     ) {
-        self.worker = worker
-        self.processObjectIDs = processObjectIDs
-        self.recoveryAttempts = recoveryAttempts
+        self.callbackCount = callbackCount; self.lastCallbackHostTime = lastCallbackHostTime; self.invalidSampleCount = invalidSampleCount
+        self.validFrameCount = validFrameCount; self.emptyBufferCount = emptyBufferCount; self.lastValidHostTime = lastValidHostTime
+        self.meterUpdateCount = meterUpdateCount; self.inputPeak = inputPeak; self.outputPeak = outputPeak; self.inputRMS = inputRMS
+        self.outputRMS = outputRMS; self.meterInputPeak = meterInputPeak; self.meterOutputPeak = meterOutputPeak; self.meterInputRMS = meterInputRMS; self.meterOutputRMS = meterOutputRMS
+    }
+
+    init(_ r: NMAudioChannelMetricsSnapshot) {
+        self.init(callbackCount: r.callbackCount, lastCallbackHostTime: r.lastCallbackHostTime, invalidSampleCount: r.invalidSampleCount, validFrameCount: r.validFrameCount, emptyBufferCount: r.emptyBufferCount, lastValidHostTime: r.lastValidHostTime, meterUpdateCount: r.meterUpdateCount, inputPeak: r.inputPeak, outputPeak: r.outputPeak, inputRMS: r.inputRMS, outputRMS: r.outputRMS, meterInputPeak: r.meterInputPeak, meterOutputPeak: r.meterOutputPeak, meterInputRMS: r.meterInputRMS, meterOutputRMS: r.meterOutputRMS)
     }
 }
 
-private extension MixerChannelHealth {
-    var isFailed: Bool {
-        if case .failed = self { return true }
-        return false
-    }
-
-    var diagnosticLabel: String {
-        switch self {
-        case .native: "native"
-        case .starting: "starting"
-        case .active: "active"
-        case .recovering: "recovering"
-        case let .failed(failure): "failed(\(failure.kind): \(failure.message))"
+private final class SharedAudioGraph: @unchecked Sendable {
+    private let lifecycleQueue = DispatchQueue(label: "com.cyleft.NotchMixer.audio-graph", qos: .userInitiated), engine = NMAudioGraphEngine()
+    func addChannel(channelID: String, processObjectIDs: Set<UInt32>, volume: Float, muted: Bool) async throws {
+        let sorted = processObjectIDs.sorted().map(NSNumber.init(value:))
+        try await withCheckedThrowingContinuation { cont in
+            lifecycleQueue.async { do { try self.engine.addChannel(channelID: channelID, processObjectIDs: sorted, volume: volume, muted: muted); cont.resume() } catch { cont.resume(throwing: error) } }
         }
     }
+    func removeChannel(channelID: String, gracefully: Bool) async { await withCheckedContinuation { cont in lifecycleQueue.async { self.engine.removeChannel(channelID: channelID, gracefully: gracefully); cont.resume() } } }
+    func stopAllChannels() async { await withCheckedContinuation { cont in lifecycleQueue.async { self.engine.stopImmediately(); cont.resume() } } }
+    func stopImmediatelySynchronously() { lifecycleQueue.sync { engine.stopImmediately() } }
+    func setControlSynchronously(channelID: String, volume: Float, muted: Bool) { engine.setControlSynchronously(volume: volume, muted: muted, channelID: channelID) }
+    func metricsSnapshotSynchronously(channelID: String) -> AudioChannelMetricsSnapshot { var r = NMAudioChannelMetricsSnapshot(); return engine.copyMetricsSnapshot(&r, forChannelID: channelID) ? AudioChannelMetricsSnapshot(r) : AudioChannelMetricsSnapshot() }
+    func metricsSnapshotsSynchronously<S: Sequence>(channelIDs: S) -> [String: AudioChannelMetricsSnapshot] where S.Element == String {
+        var out: [String: AudioChannelMetricsSnapshot] = [:], r = NMAudioChannelMetricsSnapshot()
+        for id in channelIDs { out[id] = engine.copyMetricsSnapshot(&r, forChannelID: id) ? AudioChannelMetricsSnapshot(r) : AudioChannelMetricsSnapshot() }
+        return out
+    }
+}
+
+@MainActor private final class PendingChannelStart { let token = UUID(); var startTask, timeoutTask: Task<Void, Never>?; var timedOut = false, cancelled = false }
+@MainActor private final class PendingChannelStop { let token = UUID(); var task: Task<Void, Never>? }
+private struct QueuedChannelActivation { let channel: AppChannelSnapshot; let recoveryAttempts: Int }
+private struct PreSoloChannelState { let volume: Float; let isMuted: Bool }
+@MainActor private final class ActiveChannel {
+    var processObjectIDs: Set<UInt32>, lastCallbackCount: UInt64 = 0, lastValidFrameCount: UInt64 = 0, lastEmptyBufferCount: UInt64 = 0
+    var stalledPollCount = 0, stablePollCount = 0, recoveryAttempts: Int
+    init(processObjectIDs: Set<UInt32>, recoveryAttempts: Int = 0) { self.processObjectIDs = processObjectIDs; self.recoveryAttempts = recoveryAttempts }
+}
+private extension MixerChannelHealth {
+    var isFailed: Bool { if case .failed = self { return true }; return false }
+    var diagnosticLabel: String { switch self { case .native: "native"; case .starting: "starting"; case .active: "active"; case .recovering: "recovering"; case let .failed(m): "failed(\(m))" } }
 }

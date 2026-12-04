@@ -7,52 +7,38 @@ struct AppIconView: View {
 
     var body: some View {
         Group {
-            if let icon = applicationIcon {
-                Image(nsImage: icon)
-                    .resizable()
-                    .scaledToFit()
+            if let bundleID = channel.bundleID, let icon = AppIconCache.shared.icon(for: bundleID) {
+                Image(nsImage: icon).resizable().scaledToFit()
             } else {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(.quaternary)
                     .overlay {
-                        Text(channel.displayName.prefix(1).uppercased())
-                            .font(.caption.weight(.semibold))
+                        Text(channel.displayName.prefix(1).uppercased()).font(.caption.weight(.semibold))
                     }
             }
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
-
-    private var applicationIcon: NSImage? {
-        guard let bundleID = channel.bundleID else { return nil }
-        return AppIconCache.shared.icon(for: bundleID)
-    }
 }
 
-/// App icons are immutable for the lifetime of this process. Resolving and
-/// decoding them from disk inside `View.body` used to contend with the island
-/// spring on the main thread whenever expanded content was mounted.
+/// App icons are immutable for the lifetime of this process.
 @MainActor
 final class AppIconCache {
     static let shared = AppIconCache()
-
     private let images = NSCache<NSString, NSImage>()
+    private var missingBundleIDs: Set<String> = []
 
     func prewarm(_ channels: [AppChannelSnapshot]) {
-        for bundleID in channels.compactMap(\.bundleID) {
-            _ = icon(for: bundleID)
-        }
+        for bundleID in channels.compactMap(\.bundleID) { _ = icon(for: bundleID) }
     }
 
     func icon(for bundleID: String) -> NSImage? {
         let key = bundleID as NSString
-        if let cached = images.object(forKey: key) {
-            return cached
-        }
-        guard let url = NSWorkspace.shared.urlForApplication(
-            withBundleIdentifier: bundleID
-        ) else {
+        if let cached = images.object(forKey: key) { return cached }
+        guard !missingBundleIDs.contains(bundleID) else { return nil }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            missingBundleIDs.insert(bundleID)
             return nil
         }
         let icon = NSWorkspace.shared.icon(forFile: url.path)

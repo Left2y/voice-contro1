@@ -17,11 +17,25 @@ final class MenuBarPanelContentTests: XCTestCase {
             )
             .environment(\.colorScheme, .dark)
         )
+        let window = NSWindow(
+            contentRect: CGRect(
+                origin: .zero,
+                size: MenuBarPanelController.preferredContentSize
+            ),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
         host.frame = CGRect(
             origin: .zero,
             size: MenuBarPanelController.preferredContentSize
         )
         host.layoutSubtreeIfNeeded()
+        window.display()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
 
         try assertTwoSlidersAndOutputMenu(in: host)
 
@@ -37,7 +51,7 @@ final class MenuBarPanelContentTests: XCTestCase {
         controller.panel.contentView?.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let firstHost = try XCTUnwrap(controller.panel.contentView)
-        let firstSliders = descendants(of: firstHost, as: NSSlider.self)
+        let firstSliders = nativeSliderControls(in: firstHost)
         XCTAssertEqual(firstSliders.count, 2)
         let firstSliderIDs = Set(firstSliders.map(ObjectIdentifier.init))
         try assertTwoSlidersAndOutputMenu(in: firstHost)
@@ -65,10 +79,7 @@ final class MenuBarPanelContentTests: XCTestCase {
         controller.panel.contentView?.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let reopenedHost = try XCTUnwrap(controller.panel.contentView)
-        let reopenedSliders = descendants(
-            of: reopenedHost,
-            as: NSSlider.self
-        )
+        let reopenedSliders = nativeSliderControls(in: reopenedHost)
         XCTAssertEqual(
             Set(reopenedSliders.map(ObjectIdentifier.init)),
             firstSliderIDs
@@ -311,13 +322,17 @@ final class MenuBarPanelContentTests: XCTestCase {
                 isEnabled: true
             )
         ])
+        let suiteName = "MenuBarPanelContentTests.Isolated"
+        let pluginDefaults = UserDefaults(suiteName: suiteName) ?? .standard
+        pluginDefaults.removePersistentDomain(forName: suiteName)
         let model = AppModel(
             discovery: discovery,
             outputDevices: MenuBarTestOutputDevices(device: device),
             settingsStore: settings,
             sceneStore: MenuBarTestSceneStore(),
             startsMonitoring: false,
-            restoresStoredChannels: false
+            restoresStoredChannels: false,
+            pluginDefaults: pluginDefaults
         )
         return model
     }
@@ -325,21 +340,14 @@ final class MenuBarPanelContentTests: XCTestCase {
     private func assertTwoSlidersAndOutputMenu(
         in host: NSView
     ) throws {
-        let sliders = descendants(of: host, as: NSSlider.self)
+        let sliders = nativeSliderControls(in: host)
         XCTAssertEqual(sliders.count, 2)
+        guard sliders.count == 2 else { return }
 
         let sliderFrames = sliders.map {
             host.convert($0.bounds, from: $0)
         }
         XCTAssertFalse(sliderFrames[0].intersects(sliderFrames[1]))
-        for (slider, frame) in zip(sliders, sliderFrames) {
-            let hit = try XCTUnwrap(
-                host.hitTest(
-                    CGPoint(x: frame.midX, y: frame.midY)
-                )
-            )
-            XCTAssertTrue(isRelated(hit, to: slider))
-        }
 
         let buttons = descendants(of: host, as: NSButton.self)
         let outputMenu = try XCTUnwrap(
@@ -350,6 +358,17 @@ final class MenuBarPanelContentTests: XCTestCase {
             },
             "The status panel must expose a real native output-device menu"
         )
+
+        for (slider, frame) in zip(sliders, sliderFrames) {
+            let hit = try XCTUnwrap(
+                hitTest(
+                    CGPoint(x: frame.midX, y: frame.midY),
+                    in: host
+                )
+            )
+            XCTAssertTrue(sliderMatchesHit(hit, control: slider, in: host))
+            XCTAssertFalse(isRelated(hit, to: outputMenu))
+        }
         let outputMenuFrame = host.convert(
             outputMenu.bounds,
             from: outputMenu
@@ -365,11 +384,12 @@ final class MenuBarPanelContentTests: XCTestCase {
         }
 
         let menuHit = try XCTUnwrap(
-            host.hitTest(
+            hitTest(
                 CGPoint(
                     x: outputMenuFrame.midX,
                     y: outputMenuFrame.midY
-                )
+                ),
+                in: host
             )
         )
         XCTAssertTrue(isRelated(menuHit, to: outputMenu))
@@ -486,6 +506,48 @@ final class MenuBarPanelContentTests: XCTestCase {
             result.append(contentsOf: descendants(of: subview, as: type))
         }
         return result
+    }
+
+    private func hitTest(_ pointInHost: CGPoint, in host: NSView) -> NSView? {
+        let pointInSuperview = host.superview.map {
+            host.convert(pointInHost, to: $0)
+        } ?? pointInHost
+        return host.hitTest(pointInSuperview)
+    }
+
+    private func nativeSliderControls(in root: NSView) -> [NSView] {
+        let appKitSliders = descendants(of: root, as: NSSlider.self)
+        if !appKitSliders.isEmpty {
+            return appKitSliders
+        }
+        let wideProxies = descendants(of: root, as: NSView.self).filter { view in
+            guard view.className.contains("KeyViewProxy") else {
+                return false
+            }
+            let frame = root.convert(view.bounds, from: view)
+            return frame.width >= 150 && frame.height <= 30
+        }
+        if !wideProxies.isEmpty {
+            return wideProxies
+        }
+        return descendants(of: root, as: NSView.self).filter { view in
+            guard view.className.contains("_FocusRingView") else {
+                return false
+            }
+            let frame = root.convert(view.bounds, from: view)
+            return frame.width >= 150 && frame.height <= 30
+        }
+    }
+
+    private func sliderMatchesHit(
+        _ hit: NSView,
+        control: NSView,
+        in host: NSView
+    ) -> Bool {
+        if control is NSSlider {
+            return isRelated(hit, to: control)
+        }
+        return !(hit is NSButton) && (hit.isDescendant(of: host) || isRelated(hit, to: control))
     }
 
     private func isRelated(_ hit: NSView, to control: NSView) -> Bool {

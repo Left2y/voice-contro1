@@ -250,7 +250,7 @@ Accessibility 和 Computer Use 不能替代这一步。
 - 静态分析：通过，无诊断。
 - 权限型硬件音频：单路增益/静音、60 秒耐久、双路独立控制共 3 通过、0 失败。
 - Universal Release：`arm64 + x86_64` 构建成功。
-- 最终安装包：`/Users/cyleft/Documents/macos音量控制bar/NotchMixer.app`，
+- 最终安装包：`/Applications/NotchMixer.app`，
   `0.5.0 (25)`；深度签名、稳定 `identifier "com.cyleft.NotchMixer"`
   Designated Requirement 均通过。
 - 最终安装包已重启并保持单实例运行；未发现启动级 error/fault。
@@ -279,11 +279,11 @@ Accessibility 和 Computer Use 不能替代这一步。
 - AddressSanitizer 完整套件：165 项执行、4 个环境型用例按设计跳过、
   0 失败、无内存诊断；静态分析通过。
 - Universal Release：`arm64 + x86_64` 构建成功；`git diff --check` 通过。
-- 最终安装包：`/Users/cyleft/Documents/macos音量控制bar/Voice Contro1.app`，
+- 最终安装包：`/Applications/Voice Contro1.app`，
   `0.5.0 (26)`；深度签名和稳定 `identifier "com.cyleft.NotchMixer"`
   Designated Requirement 均通过。
 - 可分发 ZIP：
-  `/Users/cyleft/Documents/macos音量控制bar/Voice Contro1-0.5.0-build26.zip`，
+  `<release-dir>/Voice Contro1-0.5.0-build26.zip`，
   SHA-256 为 `30af23bfc1cabbc726099ecf46c822fe1740d8380a987541f50f63deb840b591`。
 - 最终安装包已重启为单实例进程；Voice Contro1 自有日志 subsystem 未发现
   error/fault。原 `NotchMixer.app` 保留为可恢复旧包，build 25 的临时备份位于
@@ -362,7 +362,7 @@ Accessibility 和 Computer Use 不能替代这一步。
 - 一键导出脱敏诊断，不包含音频、应用内容或用户文件。
 - 崩溃后启动时明确说明是否已恢复原声。
 - 8 小时、24 小时 soak；CPU、内存、回调心跳和无声恢复留档。
-- Gitea 作为权威源码与版本标签源，发布包记录版本、build、签名和 SHA-256。
+- Git 仓库作为权威源码与版本标签源，发布包记录版本、build、签名和 SHA-256。
 - 评估 Sparkle 或等价更新方案；更新机制未通过签名与回滚测试前不默认开启。
 
 ### 7.4 v0.7 Beta 退出条件

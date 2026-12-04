@@ -1,77 +1,56 @@
 #include "MixerDSP.hpp"
 
+#include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
 
 namespace notchmixer {
 namespace {
 
-float sanitizeGain(float gain) noexcept {
-    if (!std::isfinite(gain)) {
-        return 1.0F;
-    }
-    return std::clamp(gain, 0.0F, 1.0F);
-}
+float sanitizeGain(float gain) noexcept { return std::isfinite(gain) ? std::clamp(gain, 0.0F, 1.0F) : 1.0F; }
 
 float limitSample(float sample) noexcept {
-    if (!std::isfinite(sample)) {
-        return 0.0F;
-    }
-    constexpr float knee = 0.9F;
-    constexpr float headroom = 1.0F - knee;
-    const auto magnitude = std::abs(sample);
-    if (magnitude <= knee) {
-        return sample;
-    }
-    const auto normalizedExcess = (magnitude - knee) / headroom;
-    const auto compressed = knee
-        + headroom * normalizedExcess / (1.0F + normalizedExcess);
-    return std::copysign(std::min(compressed, 1.0F), sample);
+    if (!std::isfinite(sample)) return 0.0F;
+    constexpr float knee = 0.9F, headroom = 1.0F - knee;
+    const float mag = std::abs(sample);
+    if (mag <= knee) return sample;
+    const float excess = (mag - knee) / headroom;
+    return std::copysign(std::min(knee + headroom * excess / (1.0F + excess), 1.0F), sample);
+}
+
+float rmsFrom(double energy, std::uint64_t sampleCount) noexcept {
+    return sampleCount > 0 ? static_cast<float>(std::sqrt(energy / sampleCount)) : 0.0F;
 }
 
 } // namespace
 
 void applySafetyLimiter(AudioBuffer& buffer) noexcept {
-    if (buffer.mData == nullptr || buffer.mDataByteSize == 0) {
-        return;
-    }
+    if (buffer.mData == nullptr || buffer.mDataByteSize < sizeof(float)) return;
     auto* samples = static_cast<float*>(buffer.mData);
     const auto sampleCount = buffer.mDataByteSize / sizeof(float);
-    for (std::uint32_t index = 0; index < sampleCount; ++index) {
-        samples[index] = limitSample(samples[index]);
-    }
+    float maxMag = 0.0F, sumSq = 0.0F;
+    vDSP_maxmgv(samples, 1, &maxMag, static_cast<vDSP_Length>(sampleCount));
+    vDSP_svesq(samples, 1, &sumSq, static_cast<vDSP_Length>(sampleCount));
+    if (std::isfinite(sumSq) && std::isfinite(maxMag) && maxMag <= 0.9F) return;
+    for (std::uint32_t i = 0; i < sampleCount; ++i) samples[i] = limitSample(samples[i]);
 }
 
-MixerDSP::MixerDSP(double sampleRate, float initialGain) noexcept {
-    reset(sampleRate, initialGain);
-}
+MixerDSP::MixerDSP(double sampleRate, float initialGain) noexcept { reset(sampleRate, initialGain); }
 
 void MixerDSP::reset(double sampleRate, float initialGain) noexcept {
-    const auto safeSampleRate = std::isfinite(sampleRate) && sampleRate > 0.0
-        ? sampleRate
-        : 48'000.0;
-    rampFrameCount_ = static_cast<std::uint32_t>(std::max(
-        1.0,
-        std::round(safeSampleRate * rampDurationSeconds)
-    ));
-    meterWindowFrameCount_ = static_cast<std::uint32_t>(std::max(
-        1.0,
-        std::round(safeSampleRate / 30.0)
-    ));
-    meterAccumulatedFrameCount_ = 0;
-    meterInputPeakAccumulator_ = 0.0F;
-    meterOutputPeakAccumulator_ = 0.0F;
-    meterInputEnergyAccumulator_ = 0.0;
-    meterOutputEnergyAccumulator_ = 0.0;
-    meterMeasuredSampleCount_ = 0;
+    const double safeRate = (std::isfinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48'000.0;
+    rampFrameCount_ = static_cast<std::uint32_t>(std::max(1.0, std::round(safeRate * rampDurationSeconds)));
+    meterWindowFrameCount_ = static_cast<std::uint32_t>(std::max(1.0, std::round(safeRate / 30.0)));
+    clearMeterAccumulators();
 
-    const auto safeGain = sanitizeGain(initialGain);
+    const float safeGain = sanitizeGain(initialGain);
     targetGain_.store(safeGain, std::memory_order_relaxed);
     activeTargetGain_ = safeGain;
     currentGain_ = safeGain;
+    gainStep_ = 0.0F;
     rampFramesRemaining_ = 0;
+
     callbackCount_.store(0, std::memory_order_relaxed);
     lastCallbackHostTime_.store(0, std::memory_order_relaxed);
     invalidSampleCount_.store(0, std::memory_order_relaxed);
@@ -90,168 +69,191 @@ void MixerDSP::reset(double sampleRate, float initialGain) noexcept {
     meterOutputRMS_.store(0.0F, std::memory_order_relaxed);
 }
 
-void MixerDSP::setTargetGain(float gain) noexcept {
-    targetGain_.store(sanitizeGain(gain), std::memory_order_relaxed);
+void MixerDSP::setTargetGain(float gain) noexcept { targetGain_.store(sanitizeGain(gain), std::memory_order_relaxed); }
+float MixerDSP::targetGain() const noexcept { return targetGain_.load(std::memory_order_relaxed); }
+
+void MixerDSP::syncRampTarget() noexcept {
+    const float requested = targetGain_.load(std::memory_order_relaxed);
+    if (requested == activeTargetGain_) return;
+    activeTargetGain_ = requested;
+    rampFramesRemaining_ = rampFrameCount_;
+    gainStep_ = rampFrameCount_ > 0 ? (activeTargetGain_ - currentGain_) / static_cast<float>(rampFrameCount_) : 0.0F;
 }
 
-float MixerDSP::targetGain() const noexcept {
-    return targetGain_.load(std::memory_order_relaxed);
-}
-
-void MixerDSP::process(
-    const AudioBufferList* input,
-    AudioBufferList* output,
-    UInt32 frameCount,
-    std::uint64_t hostTime
-) noexcept {
-    if (output == nullptr) {
-        return;
-    }
-
-    for (UInt32 index = 0; index < output->mNumberBuffers; ++index) {
-        auto& buffer = output->mBuffers[index];
-        if (buffer.mData != nullptr && buffer.mDataByteSize > 0) {
-            std::memset(buffer.mData, 0, buffer.mDataByteSize);
+void MixerDSP::process(const AudioBufferList* input, AudioBufferList* output, UInt32 frameCount, std::uint64_t hostTime) noexcept {
+    if (output == nullptr) return;
+    for (UInt32 i = 0; i < output->mNumberBuffers; ++i) {
+        if (output->mBuffers[i].mData != nullptr && output->mBuffers[i].mDataByteSize > 0) {
+            std::memset(output->mBuffers[i].mData, 0, output->mBuffers[i].mDataByteSize);
         }
     }
-
-    if (input == nullptr || frameCount == 0) {
-        inputPeak_.store(0.0F, std::memory_order_relaxed);
-        outputPeak_.store(0.0F, std::memory_order_relaxed);
-        inputRMS_.store(0.0F, std::memory_order_relaxed);
-        outputRMS_.store(0.0F, std::memory_order_relaxed);
-        meterAccumulatedFrameCount_ = 0;
-        meterInputPeakAccumulator_ = 0.0F;
-        meterOutputPeakAccumulator_ = 0.0F;
-        meterInputEnergyAccumulator_ = 0.0;
-        meterOutputEnergyAccumulator_ = 0.0;
-        meterMeasuredSampleCount_ = 0;
-        publishSilentMeterWindow();
+    if (input == nullptr || frameCount == 0 || output->mNumberBuffers == 0 || input->mNumberBuffers == 0) {
+        callbackCount_.fetch_add(1, std::memory_order_relaxed);
+        lastCallbackHostTime_.store(hostTime, std::memory_order_relaxed);
+        recordSilentCallback();
         return;
     }
 
-    const auto bufferCount = std::min(input->mNumberBuffers, output->mNumberBuffers);
-    for (UInt32 index = 0; index < bufferCount; ++index) {
-        mix(input->mBuffers[index], output->mBuffers[index], frameCount, hostTime);
-    }
-}
+    const UInt32 bufferCount = std::min(input->mNumberBuffers, output->mNumberBuffers);
+    if (bufferCount == 1) { mix(input->mBuffers[0], output->mBuffers[0], frameCount, hostTime); return; }
 
-void MixerDSP::mix(
-    const AudioBuffer& input,
-    AudioBuffer& output,
-    UInt32 frameCount,
-    std::uint64_t hostTime
-) noexcept {
     callbackCount_.fetch_add(1, std::memory_order_relaxed);
     lastCallbackHostTime_.store(hostTime, std::memory_order_relaxed);
-
-    if (frameCount == 0 || input.mData == nullptr || output.mData == nullptr) {
-        emptyBufferCount_.fetch_add(1, std::memory_order_relaxed);
-        inputPeak_.store(0.0F, std::memory_order_relaxed);
-        outputPeak_.store(0.0F, std::memory_order_relaxed);
-        inputRMS_.store(0.0F, std::memory_order_relaxed);
-        outputRMS_.store(0.0F, std::memory_order_relaxed);
-        meterAccumulatedFrameCount_ = 0;
-        meterInputPeakAccumulator_ = 0.0F;
-        meterOutputPeakAccumulator_ = 0.0F;
-        meterInputEnergyAccumulator_ = 0.0;
-        meterOutputEnergyAccumulator_ = 0.0;
-        meterMeasuredSampleCount_ = 0;
-        publishSilentMeterWindow();
-        return;
+    bool anyValid = false;
+    for (UInt32 i = 0; i < bufferCount; ++i) {
+        if (input->mBuffers[i].mData != nullptr && output->mBuffers[i].mData != nullptr) { anyValid = true; break; }
     }
+    if (!anyValid) { recordSilentCallback(); return; }
+
     validFrameCount_.fetch_add(frameCount, std::memory_order_relaxed);
     lastValidHostTime_.store(hostTime, std::memory_order_relaxed);
+    syncRampTarget();
 
-    const auto requestedTarget = targetGain_.load(std::memory_order_relaxed);
-    if (requestedTarget != activeTargetGain_) {
-        activeTargetGain_ = requestedTarget;
-        rampFramesRemaining_ = rampFrameCount_;
+    MixStats totalStats{};
+    const float startGain = currentGain_;
+    const std::uint32_t startRamp = rampFramesRemaining_;
+    float endGain = startGain;
+    std::uint32_t endRamp = startRamp;
+
+    for (UInt32 i = 0; i < bufferCount; ++i) {
+        float branchGain = startGain;
+        std::uint32_t branchRamp = startRamp;
+        mixSingleBuffer(input->mBuffers[i], output->mBuffers[i], frameCount, i + 1 == bufferCount, totalStats, branchGain, branchRamp);
+        endGain = branchGain;
+        endRamp = branchRamp;
     }
+    currentGain_ = endGain;
+    rampFramesRemaining_ = endRamp;
+    commitCallbackMetrics(totalStats);
+}
 
-    float inputPeak = 0.0F;
-    float outputPeak = 0.0F;
-    double inputEnergy = 0.0;
-    double outputEnergy = 0.0;
-    std::uint64_t measuredSampleCount = 0;
-    std::uint64_t invalidSamples = 0;
-    const auto channels = std::min(input.mNumberChannels, output.mNumberChannels);
-    const auto inputSamples = input.mDataByteSize / sizeof(float);
-    const auto outputSamples = output.mDataByteSize / sizeof(float);
+void MixerDSP::mix(const AudioBuffer& input, AudioBuffer& output, UInt32 frameCount, std::uint64_t hostTime) noexcept {
+    callbackCount_.fetch_add(1, std::memory_order_relaxed);
+    lastCallbackHostTime_.store(hostTime, std::memory_order_relaxed);
+    if (frameCount == 0 || input.mData == nullptr || output.mData == nullptr) { recordSilentCallback(); return; }
+    validFrameCount_.fetch_add(frameCount, std::memory_order_relaxed);
+    lastValidHostTime_.store(hostTime, std::memory_order_relaxed);
+    syncRampTarget();
+
+    MixStats stats{};
+    mixSingleBuffer(input, output, frameCount, true, stats, currentGain_, rampFramesRemaining_);
+    commitCallbackMetrics(stats);
+}
+
+void MixerDSP::mixScalarFrame(const float* source, float* destination, std::size_t baseIndex, UInt32 channels, float gain, bool accumulateMeters, MixStats& stats) noexcept {
+    float fInPeak = 0.0F, fOutPeak = 0.0F;
+    double fInEnergy = 0.0, fOutEnergy = 0.0;
+    for (UInt32 ch = 0; ch < channels; ++ch) {
+        const auto idx = baseIndex + ch;
+        float sample = source[idx];
+        if (!std::isfinite(sample)) { sample = 0.0F; ++stats.invalidSamples; }
+        const float processed = sample * gain;
+        destination[idx] += processed;
+        fInPeak = std::max(fInPeak, std::abs(sample));
+        fOutPeak = std::max(fOutPeak, std::abs(processed));
+        fInEnergy += static_cast<double>(sample) * sample;
+        fOutEnergy += static_cast<double>(processed) * processed;
+    }
+    stats.inputPeak = std::max(stats.inputPeak, fInPeak);
+    stats.outputPeak = std::max(stats.outputPeak, fOutPeak);
+    stats.inputEnergy += fInEnergy;
+    stats.outputEnergy += fOutEnergy;
+    stats.measuredSamples += channels;
+    if (accumulateMeters) accumulateMeterChunk(fInPeak, fOutPeak, fInEnergy, fOutEnergy, channels, 1);
+}
+
+void MixerDSP::mixSingleBuffer(const AudioBuffer& input, AudioBuffer& output, UInt32 frameCount, bool accumulateMeters, MixStats& stats, float& gainState, std::uint32_t& rampRemainingState) noexcept {
+    if (input.mData == nullptr || output.mData == nullptr) return;
+    const UInt32 channels = std::min(input.mNumberChannels, output.mNumberChannels);
+    if (channels == 0) return;
+
+    const auto maxFrames = static_cast<UInt32>(std::min(input.mDataByteSize / sizeof(float), output.mDataByteSize / sizeof(float)) / channels);
+    const UInt32 availableFrames = std::min(frameCount, maxFrames);
     const auto* source = static_cast<const float*>(input.mData);
     auto* destination = static_cast<float*>(output.mData);
 
-    for (UInt32 frame = 0; frame < frameCount; ++frame) {
-        if (rampFramesRemaining_ > 0) {
-            currentGain_ += (activeTargetGain_ - currentGain_)
-                / static_cast<float>(rampFramesRemaining_);
-            --rampFramesRemaining_;
-        } else {
-            currentGain_ = activeTargetGain_;
-        }
-
-        const auto baseIndex = static_cast<std::uint64_t>(frame) * channels;
-        if (baseIndex + channels > inputSamples || baseIndex + channels > outputSamples) {
-            continue;
-        }
-        float frameInputPeak = 0.0F;
-        float frameOutputPeak = 0.0F;
-        double frameInputEnergy = 0.0;
-        double frameOutputEnergy = 0.0;
-        std::uint64_t frameMeasuredSampleCount = 0;
-
-        for (UInt32 channel = 0; channel < channels; ++channel) {
-            const auto sampleIndex = baseIndex + channel;
-            auto sample = source[sampleIndex];
-            if (!std::isfinite(sample)) {
-                sample = 0.0F;
-                ++invalidSamples;
-            }
-            const auto processed = sample * currentGain_;
-            destination[sampleIndex] += processed;
-            inputPeak = std::max(inputPeak, std::abs(sample));
-            outputPeak = std::max(outputPeak, std::abs(processed));
-            frameInputPeak = std::max(frameInputPeak, std::abs(sample));
-            frameOutputPeak = std::max(frameOutputPeak, std::abs(processed));
-            const auto inputSquare = static_cast<double>(sample) * sample;
-            const auto outputSquare = static_cast<double>(processed) * processed;
-            inputEnergy += inputSquare;
-            outputEnergy += outputSquare;
-            frameInputEnergy += inputSquare;
-            frameOutputEnergy += outputSquare;
-            ++measuredSampleCount;
-            ++frameMeasuredSampleCount;
-        }
-
-        meterInputPeakAccumulator_ = std::max(
-            meterInputPeakAccumulator_,
-            frameInputPeak
-        );
-        meterOutputPeakAccumulator_ = std::max(
-            meterOutputPeakAccumulator_,
-            frameOutputPeak
-        );
-        meterInputEnergyAccumulator_ += frameInputEnergy;
-        meterOutputEnergyAccumulator_ += frameOutputEnergy;
-        meterMeasuredSampleCount_ += frameMeasuredSampleCount;
-        ++meterAccumulatedFrameCount_;
-        if (meterAccumulatedFrameCount_ >= meterWindowFrameCount_) {
-            publishMeterWindow();
-        }
+    UInt32 frameOffset = 0;
+    while (frameOffset < availableFrames && rampRemainingState > 0) {
+        if (rampRemainingState == 1) { gainState = activeTargetGain_; rampRemainingState = 0; }
+        else { gainState += gainStep_; --rampRemainingState; }
+        mixScalarFrame(source, destination, static_cast<std::size_t>(frameOffset) * channels, channels, gainState, accumulateMeters, stats);
+        ++frameOffset;
     }
+    if (frameOffset >= availableFrames) return;
+    gainState = activeTargetGain_;
 
-    invalidSampleCount_.fetch_add(invalidSamples, std::memory_order_relaxed);
-    inputPeak_.store(inputPeak, std::memory_order_relaxed);
-    outputPeak_.store(outputPeak, std::memory_order_relaxed);
-    const auto inputRMS = measuredSampleCount > 0
-        ? static_cast<float>(std::sqrt(inputEnergy / measuredSampleCount))
-        : 0.0F;
-    const auto outputRMS = measuredSampleCount > 0
-        ? static_cast<float>(std::sqrt(outputEnergy / measuredSampleCount))
-        : 0.0F;
-    inputRMS_.store(inputRMS, std::memory_order_relaxed);
-    outputRMS_.store(outputRMS, std::memory_order_relaxed);
+    while (frameOffset < availableFrames) {
+        const UInt32 remaining = availableFrames - frameOffset;
+        UInt32 chunkFrames = remaining;
+        if (accumulateMeters) {
+            const UInt32 cap = meterWindowFrameCount_ > meterAccumulatedFrameCount_ ? (meterWindowFrameCount_ - meterAccumulatedFrameCount_) : meterWindowFrameCount_;
+            chunkFrames = std::min(remaining, cap);
+        }
+        const auto sampleOffset = static_cast<std::size_t>(frameOffset) * channels;
+        const auto chunkSamples = static_cast<std::size_t>(chunkFrames) * channels;
+        const auto* src = source + sampleOffset;
+        auto* dst = destination + sampleOffset;
+        const auto length = static_cast<vDSP_Length>(chunkSamples);
 
+        float chunkInPeak = 0.0F, chunkSumSq = 0.0F;
+        vDSP_maxmgv(src, 1, &chunkInPeak, length);
+        vDSP_svesq(src, 1, &chunkSumSq, length);
+
+        if (std::isfinite(chunkSumSq) && std::isfinite(chunkInPeak)) {
+            if (gainState > 0.0F) vDSP_vsma(src, 1, &gainState, dst, 1, dst, 1, length);
+            const float chunkOutPeak = chunkInPeak * gainState;
+            const double chunkInEnergy = static_cast<double>(chunkSumSq);
+            const double gD = static_cast<double>(gainState), chunkOutEnergy = chunkInEnergy * gD * gD;
+            stats.inputPeak = std::max(stats.inputPeak, chunkInPeak);
+            stats.outputPeak = std::max(stats.outputPeak, chunkOutPeak);
+            stats.inputEnergy += chunkInEnergy;
+            stats.outputEnergy += chunkOutEnergy;
+            stats.measuredSamples += chunkSamples;
+            if (accumulateMeters) accumulateMeterChunk(chunkInPeak, chunkOutPeak, chunkInEnergy, chunkOutEnergy, chunkSamples, chunkFrames);
+        } else {
+            for (UInt32 lf = 0; lf < chunkFrames; ++lf) {
+                mixScalarFrame(src, dst, static_cast<std::size_t>(lf) * channels, channels, gainState, accumulateMeters, stats);
+            }
+        }
+        frameOffset += chunkFrames;
+    }
+}
+
+void MixerDSP::accumulateMeterChunk(float inputPeak, float outputPeak, double inputEnergy, double outputEnergy, std::uint64_t sampleCount, UInt32 frameCount) noexcept {
+    meterInputPeakAccumulator_ = std::max(meterInputPeakAccumulator_, inputPeak);
+    meterOutputPeakAccumulator_ = std::max(meterOutputPeakAccumulator_, outputPeak);
+    meterInputEnergyAccumulator_ += inputEnergy;
+    meterOutputEnergyAccumulator_ += outputEnergy;
+    meterMeasuredSampleCount_ += sampleCount;
+    meterAccumulatedFrameCount_ += frameCount;
+    if (meterAccumulatedFrameCount_ >= meterWindowFrameCount_) publishMeterWindow();
+}
+
+void MixerDSP::clearMeterAccumulators() noexcept {
+    meterAccumulatedFrameCount_ = 0;
+    meterInputPeakAccumulator_ = 0.0F;
+    meterOutputPeakAccumulator_ = 0.0F;
+    meterInputEnergyAccumulator_ = 0.0;
+    meterOutputEnergyAccumulator_ = 0.0;
+    meterMeasuredSampleCount_ = 0;
+}
+
+void MixerDSP::commitCallbackMetrics(const MixStats& stats) noexcept {
+    invalidSampleCount_.fetch_add(stats.invalidSamples, std::memory_order_relaxed);
+    inputPeak_.store(stats.inputPeak, std::memory_order_relaxed);
+    outputPeak_.store(stats.outputPeak, std::memory_order_relaxed);
+    inputRMS_.store(rmsFrom(stats.inputEnergy, stats.measuredSamples), std::memory_order_relaxed);
+    outputRMS_.store(rmsFrom(stats.outputEnergy, stats.measuredSamples), std::memory_order_relaxed);
+}
+
+void MixerDSP::recordSilentCallback() noexcept {
+    emptyBufferCount_.fetch_add(1, std::memory_order_relaxed);
+    inputPeak_.store(0.0F, std::memory_order_relaxed);
+    outputPeak_.store(0.0F, std::memory_order_relaxed);
+    inputRMS_.store(0.0F, std::memory_order_relaxed);
+    outputRMS_.store(0.0F, std::memory_order_relaxed);
+    clearMeterAccumulators();
+    publishMeterWindow();
 }
 
 MixerDSPMetrics MixerDSP::metrics() const noexcept {
@@ -267,59 +269,32 @@ MixerDSPMetrics MixerDSP::metrics() const noexcept {
     result.inputRMS = inputRMS_.load(std::memory_order_relaxed);
     result.outputRMS = outputRMS_.load(std::memory_order_relaxed);
 
-    std::uint64_t firstSequence = 0;
-    std::uint64_t secondSequence = 0;
+    std::uint64_t seq1 = 0, seq2 = 0;
     do {
-        firstSequence = meterSequence_.load(std::memory_order_acquire);
-        if ((firstSequence & 1U) != 0) {
-            continue;
-        }
+        seq1 = meterSequence_.load(std::memory_order_acquire);
+        if ((seq1 & 1U) != 0) continue;
         result.meterUpdateCount = meterUpdateCount_.load(std::memory_order_relaxed);
         result.meterInputPeak = meterInputPeak_.load(std::memory_order_relaxed);
         result.meterOutputPeak = meterOutputPeak_.load(std::memory_order_relaxed);
         result.meterInputRMS = meterInputRMS_.load(std::memory_order_relaxed);
         result.meterOutputRMS = meterOutputRMS_.load(std::memory_order_relaxed);
-        secondSequence = meterSequence_.load(std::memory_order_acquire);
-    } while (firstSequence != secondSequence || (secondSequence & 1U) != 0);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        seq2 = meterSequence_.load(std::memory_order_relaxed);
+    } while (seq1 != seq2 || (seq2 & 1U) != 0);
     return result;
 }
 
 void MixerDSP::publishMeterWindow() noexcept {
-    const auto meterInputRMS = meterMeasuredSampleCount_ > 0
-        ? static_cast<float>(std::sqrt(
-            meterInputEnergyAccumulator_ / meterMeasuredSampleCount_
-        ))
-        : 0.0F;
-    const auto meterOutputRMS = meterMeasuredSampleCount_ > 0
-        ? static_cast<float>(std::sqrt(
-            meterOutputEnergyAccumulator_ / meterMeasuredSampleCount_
-        ))
-        : 0.0F;
-
+    const float inRMS = rmsFrom(meterInputEnergyAccumulator_, meterMeasuredSampleCount_);
+    const float outRMS = rmsFrom(meterOutputEnergyAccumulator_, meterMeasuredSampleCount_);
     meterSequence_.fetch_add(1, std::memory_order_acq_rel);
     meterInputPeak_.store(meterInputPeakAccumulator_, std::memory_order_relaxed);
     meterOutputPeak_.store(meterOutputPeakAccumulator_, std::memory_order_relaxed);
-    meterInputRMS_.store(meterInputRMS, std::memory_order_relaxed);
-    meterOutputRMS_.store(meterOutputRMS, std::memory_order_relaxed);
+    meterInputRMS_.store(inRMS, std::memory_order_relaxed);
+    meterOutputRMS_.store(outRMS, std::memory_order_relaxed);
     meterUpdateCount_.fetch_add(1, std::memory_order_relaxed);
     meterSequence_.fetch_add(1, std::memory_order_release);
-
-    meterAccumulatedFrameCount_ = 0;
-    meterInputPeakAccumulator_ = 0.0F;
-    meterOutputPeakAccumulator_ = 0.0F;
-    meterInputEnergyAccumulator_ = 0.0;
-    meterOutputEnergyAccumulator_ = 0.0;
-    meterMeasuredSampleCount_ = 0;
-}
-
-void MixerDSP::publishSilentMeterWindow() noexcept {
-    meterSequence_.fetch_add(1, std::memory_order_acq_rel);
-    meterInputPeak_.store(0.0F, std::memory_order_relaxed);
-    meterOutputPeak_.store(0.0F, std::memory_order_relaxed);
-    meterInputRMS_.store(0.0F, std::memory_order_relaxed);
-    meterOutputRMS_.store(0.0F, std::memory_order_relaxed);
-    meterUpdateCount_.fetch_add(1, std::memory_order_relaxed);
-    meterSequence_.fetch_add(1, std::memory_order_release);
+    clearMeterAccumulators();
 }
 
 } // namespace notchmixer

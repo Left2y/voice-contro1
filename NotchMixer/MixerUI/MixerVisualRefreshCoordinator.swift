@@ -1,59 +1,28 @@
 import Foundation
 
-/// Reasons that temporarily stop cosmetic meter publications.
-///
-/// Audio processing and gain changes never depend on this state. The
-/// coordinator only pauses waveform history/scroll updates so AppKit can keep
-/// ownership of a window transition, native Slider sequence, or NSMenu tracking
-/// loop without SwiftUI rebuilding beneath it.
 enum MixerVisualRefreshSuspension: Hashable, Sendable {
     case surfaceTransition
     case nativeControlTracking
     case nativeMenuTracking
-    case systemSleep
 }
 
-/// One display clock and one batched meter read for every visible mixer row.
-///
-/// Previously every row installed its own 60 Hz Timer and launched its own
-/// main-actor Task. With five visible applications that produced five clocks,
-/// five independent polling paths, and up to 300 SwiftUI publications per
-/// second. This coordinator follows TokenTracker's visibility-aware animation
-/// policy: only visible rows register, all rows share a 30 Hz clock, and native
-/// interaction or window motion pauses cosmetic work as a single unit.
 @MainActor
 final class MixerVisualRefreshCoordinator {
     static let frameInterval: TimeInterval = 1.0 / 30.0
     static let meterPollInterval: TimeInterval = 1.0 / 30.0
     static let timerRunLoopMode: RunLoop.Mode = .default
 
-    private final class WeakMonitor {
-        weak var value: ChannelLevelMonitor?
-
-        init(_ value: ChannelLevelMonitor) {
-            self.value = value
-        }
-    }
-
-    private final class WeakCompactMonitor {
-        weak var value: AudioLevelMonitor?
-
-        init(_ value: AudioLevelMonitor) {
-            self.value = value
-        }
+    private final class WeakBox<Value: AnyObject> {
+        weak var value: Value?
+        init(_ value: Value) { self.value = value }
     }
 
     private weak var mixer: AppModel?
-    private var monitors: [ObjectIdentifier: WeakMonitor] = [:]
-    private var compactMonitors:
-        [ObjectIdentifier: WeakCompactMonitor] = [:]
-    private var suspensionCounts:
-        [MixerVisualRefreshSuspension: Int] = [:]
+    private var monitors: [ObjectIdentifier: WeakBox<ChannelLevelMonitor>] = [:]
+    private var compactMonitors: [ObjectIdentifier: WeakBox<AudioLevelMonitor>] = [:]
+    private var suspensionCounts: [MixerVisualRefreshSuspension: Int] = [:]
     private var timer: Timer?
-    private var meterTask: Task<Void, Never>?
-    private var compactMeterTask: Task<Void, Never>?
-    private var meterRevision: UInt64 = 0
-    private var compactMeterRevision: UInt64 = 0
+    private var activeTimerInterval: TimeInterval = 0
     private var lastTickUptime: TimeInterval?
     private var lastMeterPollUptime: TimeInterval = 0
     private var lastCompactMeterPollUptime: TimeInterval = 0
@@ -61,124 +30,71 @@ final class MixerVisualRefreshCoordinator {
     private(set) var deliveredFrameCount: UInt64 = 0
     private(set) var completedMeterBatchCount: UInt64 = 0
     private(set) var completedCompactMeterCount: UInt64 = 0
+    var onSuspensionChanged: (@MainActor (Bool) -> Void)?
 
-    init(mixer: AppModel) {
-        self.mixer = mixer
-    }
+    init(mixer: AppModel) { self.mixer = mixer }
 
-    var activeMonitorCount: Int {
-        liveMonitors().count
-    }
+    var activeMonitorCount: Int { liveMonitors().count }
+    var activeCompactMonitorCount: Int { liveCompactMonitors().count }
+    var isTimerRunning: Bool { timer?.isValid == true }
+    var isSuspended: Bool { suspensionCounts.values.contains(where: { $0 > 0 }) }
 
-    var activeCompactMonitorCount: Int {
-        liveCompactMonitors().count
-    }
-
-    var isTimerRunning: Bool {
-        timer?.isValid == true
-    }
-
-    var isSuspended: Bool {
-        suspensionCounts.values.contains(where: { $0 > 0 })
-    }
-
-    func suspensionCount(
-        for reason: MixerVisualRefreshSuspension
-    ) -> Int {
+    func suspensionCount(for reason: MixerVisualRefreshSuspension) -> Int {
         suspensionCounts[reason] ?? 0
     }
 
     func attach(_ monitor: ChannelLevelMonitor) {
-        let identifier = ObjectIdentifier(monitor)
-        guard monitors[identifier]?.value !== monitor else { return }
-        monitors[identifier] = WeakMonitor(monitor)
-
+        let id = ObjectIdentifier(monitor)
+        guard monitors[id]?.value !== monitor else { return }
+        monitors[id] = WeakBox(monitor)
         let now = ProcessInfo.processInfo.systemUptime
-        if lastTickUptime == nil {
-            lastTickUptime = now
-        }
-        if lastMeterPollUptime == 0 {
-            lastMeterPollUptime = now - Self.meterPollInterval
-        }
+        if lastTickUptime == nil { lastTickUptime = now }
+        if lastMeterPollUptime == 0 { lastMeterPollUptime = now - Self.meterPollInterval }
         updateTimer()
-        if !isSuspended {
-            tick(at: now)
-        }
+        if !isSuspended { tick(at: now) }
     }
 
     func detach(_ monitor: ChannelLevelMonitor) {
         monitors.removeValue(forKey: ObjectIdentifier(monitor))
-        pruneReleasedMonitors()
-        if !hasLiveMonitors {
-            stopTimer(cancelPendingMeter: true)
-            resetClock()
-        } else {
-            updateTimer()
-        }
+        finishDetach()
     }
 
     func attach(_ monitor: AudioLevelMonitor) {
-        let identifier = ObjectIdentifier(monitor)
-        guard compactMonitors[identifier]?.value !== monitor else {
-            return
-        }
-        compactMonitors[identifier] = WeakCompactMonitor(monitor)
+        let id = ObjectIdentifier(monitor)
+        guard compactMonitors[id]?.value !== monitor else { return }
+        compactMonitors[id] = WeakBox(monitor)
         monitor.setRefreshPaused(isSuspended)
-
         let now = ProcessInfo.processInfo.systemUptime
-        if lastTickUptime == nil {
-            lastTickUptime = now
-        }
-        if lastCompactMeterPollUptime == 0 {
-            lastCompactMeterPollUptime =
-                now - AudioLevelMonitor.sampleInterval
-        }
+        if lastTickUptime == nil { lastTickUptime = now }
+        if lastCompactMeterPollUptime == 0 { lastCompactMeterPollUptime = now - AudioLevelMonitor.sampleInterval }
         updateTimer()
-        if !isSuspended {
-            tick(at: now)
-        }
+        if !isSuspended { tick(at: now) }
     }
 
     func detach(_ monitor: AudioLevelMonitor) {
-        compactMonitors.removeValue(
-            forKey: ObjectIdentifier(monitor)
-        )
+        compactMonitors.removeValue(forKey: ObjectIdentifier(monitor))
         monitor.setRefreshPaused(true)
-        pruneReleasedMonitors()
-        if !hasLiveMonitors {
-            stopTimer(cancelPendingMeter: true)
-            resetClock()
-        } else {
-            updateTimer()
-        }
+        finishDetach()
     }
 
     func suspend(_ reason: MixerVisualRefreshSuspension) {
+        let wasSuspended = isSuspended
         suspensionCounts[reason, default: 0] += 1
-        for monitor in liveCompactMonitors() {
-            monitor.setRefreshPaused(true)
-        }
-        stopTimer(cancelPendingMeter: true)
+        liveCompactMonitors().forEach { $0.setRefreshPaused(true) }
+        stopTimer()
+        if !wasSuspended { onSuspensionChanged?(true) }
     }
 
     func resume(_ reason: MixerVisualRefreshSuspension) {
-        guard let count = suspensionCounts[reason], count > 0 else {
-            return
-        }
-        if count == 1 {
-            suspensionCounts.removeValue(forKey: reason)
-        } else {
-            suspensionCounts[reason] = count - 1
-        }
+        guard let count = suspensionCounts[reason], count > 0 else { return }
+        if count == 1 { suspensionCounts.removeValue(forKey: reason) } else { suspensionCounts[reason] = count - 1 }
         guard !isSuspended else { return }
         lastTickUptime = ProcessInfo.processInfo.systemUptime
-        for monitor in liveCompactMonitors() {
-            monitor.setRefreshPaused(false)
-        }
+        liveCompactMonitors().forEach { $0.setRefreshPaused(false) }
         updateTimer()
+        onSuspensionChanged?(false)
     }
 
-    /// Deterministic tick used by the shared Timer and performance tests.
     func tick(at uptime: TimeInterval) {
         guard !isSuspended else { return }
         let live = liveMonitors()
@@ -188,209 +104,125 @@ final class MixerVisualRefreshCoordinator {
             return
         }
 
-        let elapsed = min(
-            max(uptime - (lastTickUptime ?? uptime), 0),
-            0.1
-        )
+        let elapsed = min(max(uptime - (lastTickUptime ?? uptime), 0), 0.1)
         lastTickUptime = uptime
         deliveredFrameCount &+= 1
 
         if !live.isEmpty {
-            for monitor in live {
-                monitor.advanceScroll(elapsed: elapsed)
-            }
-
-            if uptime - lastMeterPollUptime
-                >= Self.meterPollInterval {
+            for monitor in live { monitor.advanceScroll(elapsed: elapsed) }
+            if uptime - lastMeterPollUptime >= Self.meterPollInterval {
                 lastMeterPollUptime = uptime
-                sampleMeters(for: live)
+                sampleMeters(for: live, at: uptime)
             }
         }
 
-        if !compact.isEmpty,
-           uptime - lastCompactMeterPollUptime
-                >= AudioLevelMonitor.sampleInterval {
+        if !compact.isEmpty, uptime - lastCompactMeterPollUptime >= AudioLevelMonitor.sampleInterval {
             lastCompactMeterPollUptime = uptime
-            sampleCompactMeter()
+            sampleCompactMeter(for: compact)
         }
     }
 
-    private func sampleMeters(
-        for live: [ChannelLevelMonitor]
-    ) {
-        guard meterTask == nil, let mixer else { return }
+    private func finishDetach() {
+        pruneIfNeeded()
+        if monitors.isEmpty && compactMonitors.isEmpty {
+            stopTimer()
+            lastTickUptime = nil
+            lastMeterPollUptime = 0
+            lastCompactMeterPollUptime = 0
+        } else {
+            updateTimer()
+        }
+    }
+
+    private func sampleMeters(for live: [ChannelLevelMonitor], at sampleTime: TimeInterval) {
+        guard let mixer else { return }
         let channelIDs = Set(live.map(\.channelID))
         guard !channelIDs.isEmpty else { return }
-
-        meterRevision &+= 1
-        let revision = meterRevision
-        let signpost = MixerPerformanceTrace
-            .beginVisualMeterBatch(
-                kind: "routes",
-                channelCount: channelIDs.count
-            )
-        meterTask = Task { @MainActor [weak self, weak mixer] in
-            guard let self else {
-                MixerPerformanceTrace.endVisualMeterBatch(
-                    signpost,
-                    completed: false
-                )
-                return
-            }
-            guard let mixer, !Task.isCancelled else {
-                self.meterTask = nil
-                MixerPerformanceTrace.endVisualMeterBatch(
-                    signpost,
-                    completed: false
-                )
-                return
-            }
-            let snapshots = await mixer.metricsSnapshots(
-                forChannelIDs: channelIDs
-            )
-            guard !Task.isCancelled,
-                  self.meterRevision == revision,
-                  !self.isSuspended else {
-                if self.meterRevision == revision {
-                    self.meterTask = nil
-                }
-                MixerPerformanceTrace.endVisualMeterBatch(
-                    signpost,
-                    completed: false
-                )
-                return
-            }
-
-            self.meterTask = nil
-            self.completedMeterBatchCount &+= 1
-            let sampleTime = ProcessInfo.processInfo.systemUptime
-            for monitor in self.liveMonitors() {
-                guard channelIDs.contains(monitor.channelID),
-                      let snapshot = snapshots[monitor.channelID] else {
-                    continue
-                }
+        let signpost = MixerPerformanceTrace.beginVisualMeterBatch(kind: "routes", channelCount: channelIDs.count)
+        let snapshots = mixer.metricsSnapshotsSynchronously(forChannelIDs: channelIDs)
+        completedMeterBatchCount &+= 1
+        for monitor in live {
+            if let snapshot = snapshots[monitor.channelID] {
                 monitor.ingest(snapshot, at: sampleTime)
             }
-            MixerPerformanceTrace.endVisualMeterBatch(
-                signpost,
-                completed: true
-            )
         }
+        MixerPerformanceTrace.endVisualMeterBatch(signpost, completed: true)
     }
 
-    private func sampleCompactMeter() {
-        guard compactMeterTask == nil, let mixer else { return }
+    private func sampleCompactMeter(for compact: [AudioLevelMonitor]) {
+        guard let mixer else { return }
+        let signpost = MixerPerformanceTrace.beginVisualMeterBatch(kind: "compact", channelCount: 1)
+        let peak = mixer.combinedOutputLevelSynchronously()
+        completedCompactMeterCount &+= 1
+        for monitor in compact { monitor.ingest(peak: peak) }
+        MixerPerformanceTrace.endVisualMeterBatch(signpost, completed: true)
+    }
 
-        compactMeterRevision &+= 1
-        let revision = compactMeterRevision
-        let signpost = MixerPerformanceTrace
-            .beginVisualMeterBatch(
-                kind: "compact",
-                channelCount: 1
-            )
-        compactMeterTask = Task {
-            @MainActor [weak self, weak mixer] in
-            guard let self else {
-                MixerPerformanceTrace.endVisualMeterBatch(
-                    signpost,
-                    completed: false
-                )
-                return
+    func injectPreviewMeters(
+        _ snapshots: [String: AudioChannelMetricsSnapshot],
+        compactPeak: Float,
+        at sampleTime: TimeInterval
+    ) {
+        for monitor in liveMonitors() {
+            if let snapshot = snapshots[monitor.channelID] {
+                monitor.ingest(snapshot, at: sampleTime)
             }
-            guard let mixer, !Task.isCancelled else {
-                self.compactMeterTask = nil
-                MixerPerformanceTrace.endVisualMeterBatch(
-                    signpost,
-                    completed: false
-                )
-                return
-            }
-            let peak = await mixer.combinedOutputLevel()
-            guard !Task.isCancelled,
-                  self.compactMeterRevision == revision,
-                  !self.isSuspended else {
-                if self.compactMeterRevision == revision {
-                    self.compactMeterTask = nil
-                }
-                MixerPerformanceTrace.endVisualMeterBatch(
-                    signpost,
-                    completed: false
-                )
-                return
-            }
-
-            self.compactMeterTask = nil
-            self.completedCompactMeterCount &+= 1
-            for monitor in self.liveCompactMonitors() {
-                monitor.ingest(peak: peak)
-            }
-            MixerPerformanceTrace.endVisualMeterBatch(
-                signpost,
-                completed: true
-            )
+        }
+        for monitor in liveCompactMonitors() {
+            monitor.ingest(peak: compactPeak)
         }
     }
 
     private func updateTimer() {
-        pruneReleasedMonitors()
-        guard hasLiveMonitors, !isSuspended else {
-            stopTimer(cancelPendingMeter: isSuspended)
+        pruneIfNeeded()
+        guard !(monitors.isEmpty && compactMonitors.isEmpty), !isSuspended else {
+            stopTimer()
             return
         }
-        guard timer == nil else { return }
+        let desiredInterval = monitors.isEmpty ? AudioLevelMonitor.sampleInterval : Self.frameInterval
+        if timer?.isValid == true && abs(activeTimerInterval - desiredInterval) < 0.0001 { return }
 
-        let timer = Timer(
-            timeInterval: Self.frameInterval,
-            repeats: true
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.tick(
-                    at: ProcessInfo.processInfo.systemUptime
-                )
-            }
+        timer?.invalidate()
+        activeTimerInterval = desiredInterval
+        let timer = Timer(timeInterval: desiredInterval, repeats: true) { [weak self] t in
+            guard self != nil else { t.invalidate(); return }
+            MainActor.assumeIsolated { self?.tick(at: ProcessInfo.processInfo.systemUptime) }
         }
-        timer.tolerance = 0.003
+        timer.tolerance = min(desiredInterval * 0.1, 0.004)
         RunLoop.main.add(timer, forMode: Self.timerRunLoopMode)
         self.timer = timer
     }
 
-    private func stopTimer(cancelPendingMeter: Bool) {
+    private func stopTimer() {
         timer?.invalidate()
         timer = nil
-        if cancelPendingMeter {
-            meterRevision &+= 1
-            meterTask?.cancel()
-            meterTask = nil
-            compactMeterRevision &+= 1
-            compactMeterTask?.cancel()
-            compactMeterTask = nil
-        }
+        activeTimerInterval = 0
     }
 
     private func liveMonitors() -> [ChannelLevelMonitor] {
-        pruneReleasedMonitors()
-        return monitors.values.compactMap(\.value)
+        var result: [ChannelLevelMonitor] = []
+        result.reserveCapacity(monitors.count)
+        var stale: [ObjectIdentifier] = []
+        for (id, box) in monitors {
+            if let value = box.value { result.append(value) } else { stale.append(id) }
+        }
+        for id in stale { monitors.removeValue(forKey: id) }
+        return result
     }
 
     private func liveCompactMonitors() -> [AudioLevelMonitor] {
-        pruneReleasedMonitors()
-        return compactMonitors.values.compactMap(\.value)
-    }
-
-    private var hasLiveMonitors: Bool {
-        !monitors.isEmpty || !compactMonitors.isEmpty
-    }
-
-    private func pruneReleasedMonitors() {
-        monitors = monitors.filter { $0.value.value != nil }
-        compactMonitors = compactMonitors.filter {
-            $0.value.value != nil
+        var result: [AudioLevelMonitor] = []
+        result.reserveCapacity(compactMonitors.count)
+        var stale: [ObjectIdentifier] = []
+        for (id, box) in compactMonitors {
+            if let value = box.value { result.append(value) } else { stale.append(id) }
         }
+        for id in stale { compactMonitors.removeValue(forKey: id) }
+        return result
     }
 
-    private func resetClock() {
-        lastTickUptime = nil
-        lastMeterPollUptime = 0
-        lastCompactMeterPollUptime = 0
+    private func pruneIfNeeded() {
+        monitors = monitors.filter { $0.value.value != nil }
+        compactMonitors = compactMonitors.filter { $0.value.value != nil }
     }
 }

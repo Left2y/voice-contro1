@@ -65,7 +65,7 @@
 
 审阅前后的 720 × 560 实机截图保存在：
 
-`/Users/cyleft/.codex/visualizations/2026/07/21/019f8567-1951-7a43-8b55-594ab92788d4/notch-mixer-ux-audit-2026-07-22`
+`<local-visualizations>/notch-mixer-ux-audit-2026-07-22`
 
 其中 `01`–`05` 为审阅前操作流，`11`–`16` 为优化后操作流。
 

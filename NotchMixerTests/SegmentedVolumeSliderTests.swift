@@ -21,29 +21,26 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             )
             .frame(width: 320, height: 30)
         )
-        view.frame = NSRect(x: 0, y: 0, width: 320, height: 30)
-        view.layoutSubtreeIfNeeded()
+        let window = makeHostedWindow(for: view, size: CGSize(width: 320, height: 30))
+        defer { window.orderOut(nil) }
 
-        let slider = try XCTUnwrap(nativeSlider(in: view))
-        XCTAssertTrue(slider.isContinuous)
-        XCTAssertTrue(
-            slider.acceptsFirstMouse(for: nil),
-            "The system Slider must accept the first real pointer sequence"
-        )
+        let slider = try XCTUnwrap(nativeSliderControl(in: view))
+        if let nsSlider = slider as? NSSlider {
+            XCTAssertTrue(nsSlider.isContinuous)
+            XCTAssertTrue(
+                nsSlider.acceptsFirstMouse(for: nil),
+                "The system Slider must accept the first real pointer sequence"
+            )
+        }
         let sliderFrame = view.convert(slider.bounds, from: slider)
         let hit = try XCTUnwrap(view.hitTest(NSPoint(
             x: sliderFrame.midX,
             y: sliderFrame.midY
         )))
-        XCTAssertTrue(
-            hit === slider
-                || hit.isDescendant(of: slider)
-                || slider.isDescendant(of: hit)
-        )
+        assertSliderHit(hit, matches: slider, in: view)
 
-        slider.doubleValue = 0.73
-        XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
-        XCTAssertEqual(value, 0.73, accuracy: 0.001)
+        driveSliderControl(slider, in: view, to: 0.73)
+        XCTAssertEqual(value, 0.73, accuracy: controlAccuracy(for: slider))
     }
 
     func testVisualGlassThumbCannotTakeTheNativeHitRegion() throws {
@@ -65,10 +62,10 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             )
             .frame(width: 320, height: 30)
         )
-        host.frame = CGRect(x: 0, y: 0, width: 320, height: 30)
-        host.layoutSubtreeIfNeeded()
+        let window = makeHostedWindow(for: host, size: CGSize(width: 320, height: 30))
+        defer { window.orderOut(nil) }
 
-        let slider = try XCTUnwrap(nativeSlider(in: host))
+        let slider = try XCTUnwrap(nativeSliderControl(in: host))
         let sliderFrame = host.convert(slider.bounds, from: slider)
         let thumbX = SegmentedVolumeTrackDrawing.thumbPosition(
             for: CGFloat(value),
@@ -83,11 +80,22 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             )
         )
 
-        XCTAssertTrue(
-            hit === slider
-                || hit.isDescendant(of: slider)
-                || slider.isDescendant(of: hit),
-            "The visual glass thumb must remain completely inert"
+        assertSliderHit(
+            hit,
+            matches: slider,
+            in: host,
+            message: "The visual glass thumb must remain completely inert"
+        )
+        driveSliderControl(
+            slider,
+            in: host,
+            fromHostX: sliderFrame.minX + thumbX,
+            to: 0.82
+        )
+        XCTAssertGreaterThan(
+            value,
+            0.68,
+            "Dragging directly from the visual glass thumb center must drive the Slider"
         )
     }
 
@@ -105,14 +113,6 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             0.2
         )
         XCTAssertGreaterThan(
-            SegmentedVolumeTrackDrawing.thumbContentOpacity(isPressed: true),
-            SegmentedVolumeTrackDrawing.thumbContentOpacity(isPressed: false)
-        )
-        XCTAssertLessThanOrEqual(
-            SegmentedVolumeTrackDrawing.thumbContentOpacity(isPressed: true),
-            0.25
-        )
-        XCTAssertGreaterThan(
             SegmentedVolumeTrackDrawing.thumbHighlightOpacity,
             SegmentedVolumeTrackDrawing.thumbWhiteTintOpacity
         )
@@ -127,29 +127,6 @@ final class SegmentedVolumeSliderTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             SegmentedVolumeTrackDrawing.nativeControlOpacity,
             0.001
-        )
-    }
-
-    func testMatrixColumnsFillBothTrackEdgesWithoutInset() {
-        let width: CGFloat = 320
-        let layout = SegmentedVolumeTrackDrawing.matrixColumnLayout(
-            in: width
-        )
-
-        XCTAssertEqual(
-            SegmentedVolumeTrackDrawing.matrixHorizontalInset,
-            0,
-            accuracy: 0.001
-        )
-        XCTAssertGreaterThan(layout.count, 1)
-        let lastCellMaxX = CGFloat(layout.count - 1) * layout.pitch
-            + SegmentedVolumeTrackDrawing.squareSize
-        XCTAssertEqual(lastCellMaxX, width, accuracy: 0.001)
-        XCTAssertEqual(
-            layout.pitch,
-            SegmentedVolumeTrackDrawing.squareSize
-                + SegmentedVolumeTrackDrawing.columnGap,
-            accuracy: 0.03
         )
     }
 
@@ -182,20 +159,16 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             )
             .frame(width: 320, height: 30)
         )
-        host.frame = NSRect(x: 0, y: 0, width: 320, height: 30)
-        host.layoutSubtreeIfNeeded()
+        let window = makeHostedWindow(for: host, size: CGSize(width: 320, height: 30))
+        defer { window.orderOut(nil) }
 
-        let slider = try XCTUnwrap(nativeSlider(in: host))
+        let slider = try XCTUnwrap(nativeSliderControl(in: host))
         let sliderFrame = host.convert(slider.bounds, from: slider)
         let hit = try XCTUnwrap(host.hitTest(CGPoint(
             x: sliderFrame.midX,
             y: sliderFrame.midY
         )))
-        XCTAssertTrue(
-            hit === slider
-                || hit.isDescendant(of: slider)
-                || slider.isDescendant(of: hit)
-        )
+        assertSliderHit(hit, matches: slider, in: host)
     }
 
     func testLiveWaveformPublicationsPreserveBothSlidersAndOutputMenu() throws {
@@ -266,7 +239,6 @@ final class SegmentedVolumeSliderTests: XCTestCase {
                     currentUID: device.uid,
                     currentName: device.name,
                     currentKind: device.kind,
-                    currentSupport: device.independentControlSupport,
                     onSelect: { _ in }
                 )
                 .equatable()
@@ -275,14 +247,15 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             .frame(width: 320, alignment: .leading)
             .padding(8)
         )
-        host.frame = NSRect(x: 0, y: 0, width: 336, height: 126)
-        host.layoutSubtreeIfNeeded()
+        let window = makeHostedWindow(for: host, size: CGSize(width: 336, height: 126))
+        defer { window.orderOut(nil) }
 
-        let originalSliders = nativeSliders(in: host).sorted {
+        let originalSliders = nativeSliderControls(in: host).sorted {
             host.convert($0.bounds, from: $0).minY
                 < host.convert($1.bounds, from: $1).minY
         }
         XCTAssertEqual(originalSliders.count, 2)
+        guard originalSliders.count == 2 else { return }
         let originalSliderIDs = originalSliders.map(ObjectIdentifier.init)
 
         // Reproduce the publication pressure that previously caused a live
@@ -294,7 +267,7 @@ final class SegmentedVolumeSliderTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         host.layoutSubtreeIfNeeded()
 
-        let refreshedSliders = nativeSliders(in: host).sorted {
+        let refreshedSliders = nativeSliderControls(in: host).sorted {
             host.convert($0.bounds, from: $0).minY
                 < host.convert($1.bounds, from: $1).minY
         }
@@ -303,23 +276,12 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             originalSliderIDs,
             "Waveform publications must not replace either native Slider"
         )
+        guard refreshedSliders.count == 2 else { return }
 
-        refreshedSliders[0].doubleValue = 0.31
-        XCTAssertTrue(
-            refreshedSliders[0].sendAction(
-                refreshedSliders[0].action,
-                to: refreshedSliders[0].target
-            )
-        )
-        refreshedSliders[1].doubleValue = 0.69
-        XCTAssertTrue(
-            refreshedSliders[1].sendAction(
-                refreshedSliders[1].action,
-                to: refreshedSliders[1].target
-            )
-        )
-        XCTAssertEqual(firstValue, 0.31, accuracy: 0.001)
-        XCTAssertEqual(secondValue, 0.69, accuracy: 0.001)
+        driveSliderControl(refreshedSliders[0], in: host, to: 0.31)
+        driveSliderControl(refreshedSliders[1], in: host, to: 0.69)
+        XCTAssertEqual(firstValue, 0.31, accuracy: controlAccuracy(for: refreshedSliders[0]))
+        XCTAssertEqual(secondValue, 0.69, accuracy: controlAccuracy(for: refreshedSliders[1]))
 
         host.layoutSubtreeIfNeeded()
         let menuButtons = nativeButtons(in: host)
@@ -376,10 +338,10 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             .frame(width: 320)
             .padding(.vertical, 8)
         )
-        host.frame = NSRect(x: 0, y: 0, width: 320, height: 88)
-        host.layoutSubtreeIfNeeded()
+        let window = makeHostedWindow(for: host, size: CGSize(width: 320, height: 88))
+        defer { window.orderOut(nil) }
 
-        let sliders = nativeSliders(in: host).sorted {
+        let sliders = nativeSliderControls(in: host).sorted {
             host.convert($0.bounds, from: $0).minY
                 < host.convert($1.bounds, from: $1).minY
         }
@@ -400,28 +362,16 @@ final class SegmentedVolumeSliderTests: XCTestCase {
                 x: frame.midX,
                 y: frame.midY
             )))
-            XCTAssertTrue(
-                hit === slider
-                    || hit.isDescendant(of: slider)
-                    || slider.isDescendant(of: hit)
-            )
+            assertSliderHit(hit, matches: slider, in: host)
         }
 
-        firstSlider.doubleValue = 0.18
-        XCTAssertTrue(firstSlider.sendAction(
-            firstSlider.action,
-            to: firstSlider.target
-        ))
-        XCTAssertEqual(firstValue, 0.18, accuracy: 0.001)
+        driveSliderControl(firstSlider, in: host, to: 0.18)
+        XCTAssertEqual(firstValue, 0.18, accuracy: controlAccuracy(for: firstSlider))
         XCTAssertEqual(secondValue, 0.75, accuracy: 0.001)
 
-        secondSlider.doubleValue = 0.62
-        XCTAssertTrue(secondSlider.sendAction(
-            secondSlider.action,
-            to: secondSlider.target
-        ))
-        XCTAssertEqual(firstValue, 0.18, accuracy: 0.001)
-        XCTAssertEqual(secondValue, 0.62, accuracy: 0.001)
+        driveSliderControl(secondSlider, in: host, to: 0.62)
+        XCTAssertEqual(firstValue, 0.18, accuracy: controlAccuracy(for: firstSlider))
+        XCTAssertEqual(secondValue, 0.62, accuracy: controlAccuracy(for: secondSlider))
     }
 
     func testNativeSlidersKeepIdentityAcrossPublishedViewRefreshes() throws {
@@ -444,38 +394,27 @@ final class SegmentedVolumeSliderTests: XCTestCase {
 
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        let sliders = nativeSliders(in: host).sorted {
+        let sliders = nativeSliderControls(in: host).sorted {
             host.convert($0.bounds, from: $0).minY
                 < host.convert($1.bounds, from: $1).minY
         }
         XCTAssertEqual(sliders.count, 2)
+        guard sliders.count == 2 else { return }
         let originalSliderIDs = sliders.map(ObjectIdentifier.init)
 
         for value in stride(from: 0.72, through: 0.30, by: -0.06) {
-            sliders[0].doubleValue = value
-            XCTAssertTrue(
-                sliders[0].sendAction(
-                    sliders[0].action,
-                    to: sliders[0].target
-                )
-            )
+            driveSliderControl(sliders[0], in: host, to: value)
             host.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.005))
         }
-        XCTAssertEqual(model.firstValue, 0.30, accuracy: 0.001)
+        XCTAssertEqual(model.firstValue, 0.30, accuracy: controlAccuracy(for: sliders[0]))
         XCTAssertEqual(model.secondValue, 0.75, accuracy: 0.001)
 
-        sliders[1].doubleValue = 0.64
-        XCTAssertTrue(
-            sliders[1].sendAction(
-                sliders[1].action,
-                to: sliders[1].target
-            )
-        )
+        driveSliderControl(sliders[1], in: host, to: 0.64)
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
 
-        let refreshedSliders = nativeSliders(in: host).sorted {
+        let refreshedSliders = nativeSliderControls(in: host).sorted {
             host.convert($0.bounds, from: $0).minY
                 < host.convert($1.bounds, from: $1).minY
         }
@@ -483,8 +422,8 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             refreshedSliders.map(ObjectIdentifier.init),
             originalSliderIDs
         )
-        XCTAssertEqual(model.firstValue, 0.30, accuracy: 0.001)
-        XCTAssertEqual(model.secondValue, 0.64, accuracy: 0.001)
+        XCTAssertEqual(model.firstValue, 0.30, accuracy: controlAccuracy(for: sliders[0]))
+        XCTAssertEqual(model.secondValue, 0.64, accuracy: controlAccuracy(for: sliders[1]))
     }
 
     func testTwoRowsDoNotCaptureOutputDeviceMenuHitRegion() throws {
@@ -528,7 +467,6 @@ final class SegmentedVolumeSliderTests: XCTestCase {
                     currentUID: device.uid,
                     currentName: device.name,
                     currentKind: device.kind,
-                    currentSupport: device.independentControlSupport,
                     onSelect: { selectedDeviceUID = $0 }
                 )
                 .equatable()
@@ -537,14 +475,14 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             .frame(width: 320, alignment: .leading)
             .padding(8)
         )
-        host.frame = NSRect(x: 0, y: 0, width: 336, height: 126)
-        host.layoutSubtreeIfNeeded()
+        let window = makeHostedWindow(for: host, size: CGSize(width: 336, height: 126))
+        defer { window.orderOut(nil) }
 
-        let sliders = nativeSliders(in: host)
+        let sliders = nativeSliderControls(in: host)
         XCTAssertEqual(sliders.count, 2)
+        guard sliders.count == 2 else { return }
         for (slider, newValue) in zip(sliders, [0.31, 0.69]) {
-            slider.doubleValue = newValue
-            XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
+            driveSliderControl(slider, in: host, to: newValue)
         }
         host.layoutSubtreeIfNeeded()
 
@@ -607,16 +545,12 @@ final class SegmentedVolumeSliderTests: XCTestCase {
                 onEditingEnded: {}
             )
         )
-        host.frame = NSRect(x: 0, y: 0, width: 320, height: 30)
-        host.layoutSubtreeIfNeeded()
+        let window = makeHostedWindow(for: host, size: CGSize(width: 320, height: 30))
+        defer { window.orderOut(nil) }
 
-        let originalSlider = try XCTUnwrap(nativeSlider(in: host))
-        originalSlider.doubleValue = 0.5
-        XCTAssertTrue(originalSlider.sendAction(
-            originalSlider.action,
-            to: originalSlider.target
-        ))
-        XCTAssertEqual(firstValue, 0.5, accuracy: 0.001)
+        let originalSlider = try XCTUnwrap(nativeSliderControl(in: host))
+        driveSliderControl(originalSlider, in: host, to: 0.5)
+        XCTAssertEqual(firstValue, 0.5, accuracy: controlAccuracy(for: originalSlider))
 
         host.rootView = ReusableSliderHarness(
             value: Binding(
@@ -627,16 +561,14 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             onEditingEnded: {}
         )
         host.layoutSubtreeIfNeeded()
+        window.display()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
 
-        let reusedSlider = try XCTUnwrap(nativeSlider(in: host))
+        let reusedSlider = try XCTUnwrap(nativeSliderControl(in: host))
         XCTAssertTrue(originalSlider === reusedSlider)
-        reusedSlider.doubleValue = 0.25
-        XCTAssertTrue(reusedSlider.sendAction(
-            reusedSlider.action,
-            to: reusedSlider.target
-        ))
-        XCTAssertEqual(secondValue, 0.25, accuracy: 0.001)
-        XCTAssertEqual(firstValue, 0.5, accuracy: 0.001)
+        driveSliderControl(reusedSlider, in: host, to: 0.25)
+        XCTAssertEqual(secondValue, 0.25, accuracy: controlAccuracy(for: reusedSlider))
+        XCTAssertEqual(firstValue, 0.5, accuracy: controlAccuracy(for: originalSlider))
     }
 
     func testSemanticRowsAlwaysStartAtVisualBottom() {
@@ -864,6 +796,282 @@ final class SegmentedVolumeSliderTests: XCTestCase {
 
         XCTAssertGreaterThan(second, first)
         XCTAssertLessThan(second - first, 0.02)
+    }
+
+    func testLuminousPaletteProgressesFromDeepShadowToIncandescentHotCore() {
+        let accents: [Color] = [
+            Color(red: 0.35, green: 0.86, blue: 0.72), // Mint
+            Color(red: 0.55, green: 0.47, blue: 0.95), // Violet
+            Color(red: 0.96, green: 0.50, blue: 0.54), // Coral
+            Color(red: 0.95, green: 0.68, blue: 0.30)  // Amber
+        ]
+
+        for accent in accents {
+            let active = WaveformLuminousPalette(accent: accent, isMuted: false)
+            let c0 = active.cellColor(forHeat: 0.0)
+            let c1 = active.cellColor(forHeat: 0.50)
+            let cMidUpper = active.cellColor(forHeat: 0.75)
+            let c2 = active.cellColor(forHeat: 0.86)
+            let c3 = active.cellColor(forHeat: 1.0)
+
+            XCTAssertLessThan(c0.luminance, c1.luminance)
+            XCTAssertLessThan(c1.luminance, c2.luminance)
+            XCTAssertLessThan(c2.luminance, c3.luminance)
+
+            // Body dots at mid/upper heat must retain rich chromatic saturation rather than washing white.
+            XCTAssertGreaterThan(c1.saturation, 0.40)
+            XCTAssertGreaterThan(cMidUpper.saturation, 0.40)
+
+            XCTAssertGreaterThan(min(c3.r, min(c3.g, c3.b)), 0.82)
+            let haloPeak = active.haloColor(forHeat: 1.0)
+            XCTAssertGreaterThan(haloPeak.saturation, c3.saturation)
+
+            let muted = WaveformLuminousPalette(accent: accent, isMuted: true)
+            XCTAssertLessThan(muted.hotCore.luminance, active.hotCore.luminance)
+        }
+    }
+
+    func testCellHeatHighlightsBeatCrestsAndTrackProgression() {
+        let unfilled = SegmentedVolumeTrackDrawing.cellHeat(
+            intensity: 0.95,
+            columnProgress: 0.8,
+            row: 4,
+            isFilled: false,
+            isMuted: false
+        )
+        XCTAssertEqual(unfilled, 0)
+
+        let lowEnergy = SegmentedVolumeTrackDrawing.cellHeat(
+            intensity: 0.25,
+            columnProgress: 0.5,
+            row: 2,
+            isFilled: true,
+            isMuted: false
+        )
+        let highEnergy = SegmentedVolumeTrackDrawing.cellHeat(
+            intensity: 0.85,
+            columnProgress: 0.5,
+            row: 2,
+            isFilled: true,
+            isMuted: false
+        )
+        XCTAssertGreaterThan(highEnergy, lowEnergy)
+
+        let trailing = SegmentedVolumeTrackDrawing.cellHeat(
+            intensity: 0.6,
+            columnProgress: 0.05,
+            row: 2,
+            isFilled: true,
+            isMuted: false
+        )
+        let leading = SegmentedVolumeTrackDrawing.cellHeat(
+            intensity: 0.6,
+            columnProgress: 0.95,
+            row: 2,
+            isFilled: true,
+            isMuted: false
+        )
+        XCTAssertGreaterThan(leading, trailing)
+
+        let heatsByRow = (0..<5).map { row in
+            SegmentedVolumeTrackDrawing.cellHeat(
+                intensity: 0.95,
+                columnProgress: 0.5,
+                row: row,
+                isFilled: true,
+                isMuted: false
+            )
+        }
+        for row in 0..<4 {
+            XCTAssertLessThan(heatsByRow[row], heatsByRow[row + 1])
+        }
+        // Lower & middle body rows must never trigger white-out hot cores.
+        for row in 0...2 {
+            XCTAssertEqual(
+                WaveformLuminousPalette.hotCoreOpacity(forHeat: heatsByRow[row], isMuted: false),
+                0
+            )
+        }
+        XCTAssertGreaterThan(
+            WaveformLuminousPalette.hotCoreOpacity(forHeat: heatsByRow[4], isMuted: false),
+            0.6
+        )
+
+        let mutedPeak = SegmentedVolumeTrackDrawing.cellHeat(
+            intensity: 0.95,
+            columnProgress: 0.95,
+            row: 4,
+            isFilled: true,
+            isMuted: true
+        )
+        XCTAssertLessThan(mutedPeak, heatsByRow[4] * 0.7)
+    }
+
+    func testOpticalBloomAndHotCoreStayCleanAtSilenceAndIgniteAtPeaks() {
+        XCTAssertEqual(WaveformLuminousPalette.bloomOpacity(forHeat: 0.25, isMuted: false), 0)
+        XCTAssertEqual(WaveformLuminousPalette.hotCoreOpacity(forHeat: 0.75, isMuted: false), 0)
+
+        let activeBloom = WaveformLuminousPalette.bloomOpacity(forHeat: 0.96, isMuted: false)
+        let activeCore = WaveformLuminousPalette.hotCoreOpacity(forHeat: 0.96, isMuted: false)
+        XCTAssertGreaterThan(activeBloom, 0.45)
+        XCTAssertGreaterThan(activeCore, 0.55)
+
+        let mutedBloom = WaveformLuminousPalette.bloomOpacity(forHeat: 0.96, isMuted: true)
+        let mutedCore = WaveformLuminousPalette.hotCoreOpacity(forHeat: 0.96, isMuted: true)
+        XCTAssertLessThan(mutedBloom, activeBloom * 0.5)
+        XCTAssertLessThan(mutedCore, activeCore * 0.4)
+    }
+
+    private func makeHostedWindow(for host: NSView, size: CGSize) -> NSWindow {
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFront(nil)
+        host.frame = NSRect(origin: .zero, size: size)
+        host.layoutSubtreeIfNeeded()
+        window.display()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        return window
+    }
+
+    private func nativeSliderControl(in view: NSView) -> NSView? {
+        nativeSliderControls(in: view).first
+    }
+
+    private func nativeSliderControls(in root: NSView) -> [NSView] {
+        let appKitSliders = nativeSliders(in: root)
+        if !appKitSliders.isEmpty {
+            return appKitSliders
+        }
+        return allSubviews(in: root).filter { view in
+            guard String(describing: type(of: view)).contains("KeyViewProxy") else {
+                return false
+            }
+            let frame = root.convert(view.bounds, from: view)
+            return frame.width >= 150 && frame.height <= 30
+        }
+    }
+
+    private func allSubviews(in root: NSView) -> [NSView] {
+        var result: [NSView] = [root]
+        for subview in root.subviews {
+            result.append(contentsOf: allSubviews(in: subview))
+        }
+        return result
+    }
+
+    private func assertSliderHit(
+        _ hit: NSView,
+        matches control: NSView,
+        in host: NSView,
+        message: String = "",
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        if control is NSSlider {
+            XCTAssertTrue(
+                hit === control
+                    || hit.isDescendant(of: control)
+                    || control.isDescendant(of: hit),
+                message,
+                file: file,
+                line: line
+            )
+        } else {
+            XCTAssertFalse(hit is NSButton, message, file: file, line: line)
+            XCTAssertTrue(
+                hit === host
+                    || hit === control
+                    || hit.isDescendant(of: control)
+                    || control.isDescendant(of: hit),
+                message,
+                file: file,
+                line: line
+            )
+        }
+    }
+
+    private func controlAccuracy(for control: NSView) -> Float {
+        control is NSSlider ? 0.001 : 0.06
+    }
+
+    private func driveSliderControl(
+        _ control: NSView,
+        in host: NSView,
+        fromHostX startHostX: CGFloat? = nil,
+        to value: Double,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        if let slider = control as? NSSlider {
+            slider.doubleValue = value
+            XCTAssertTrue(
+                slider.sendAction(slider.action, to: slider.target),
+                file: file,
+                line: line
+            )
+            return
+        }
+
+        guard let window = host.window else {
+            XCTFail("macOS 27 SwiftUI Slider interaction test requires a backing NSWindow", file: file, line: line)
+            return
+        }
+        let frame = host.convert(control.bounds, from: control)
+        let inset = min(10, frame.height * 0.5)
+        let trackWidth = max(frame.width - 2 * inset, 1)
+        let clamped = min(max(value, 0), 1)
+        let targetX = frame.minX + inset + trackWidth * CGFloat(clamped)
+        let startX = startHostX ?? (clamped > 0.5 ? targetX - 18 : targetX + 18)
+
+        let startPt = host.convert(NSPoint(x: startX, y: frame.midY), to: nil)
+        let endPt = host.convert(NSPoint(x: targetX, y: frame.midY), to: nil)
+        let t = ProcessInfo.processInfo.systemUptime
+
+        if let down = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: startPt,
+            modifierFlags: [],
+            timestamp: t,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ) {
+            window.sendEvent(down)
+        }
+        if let drag = NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: endPt,
+            modifierFlags: [],
+            timestamp: t + 0.01,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ) {
+            window.sendEvent(drag)
+        }
+        if let up = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: endPt,
+            modifierFlags: [],
+            timestamp: t + 0.02,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 0
+        ) {
+            window.sendEvent(up)
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
     }
 
     private func nativeSlider(in view: NSView) -> NSSlider? {

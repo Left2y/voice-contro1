@@ -8,26 +8,22 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
     let model: AppModel
     private var islandController: NotchIslandWindowController?
     private var menuBarController: MenuBarPanelController?
-    private var trustCenterController: TrustCenterWindowController?
     private var revealRequestObserver: NSObjectProtocol?
-    private var systemLifecycleObservers: [NSObjectProtocol] = []
-    private var wakeRecoveryTask: Task<Void, Never>?
     private var globalHotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
     private let existingInstance: NSRunningApplication?
     private let ownsAudioSession: Bool
-    private static let revealRequestNotification = Notification.Name(
-        "com.cyleft.NotchMixer.revealMixer"
-    )
+    private static let revealRequestNotification = Notification.Name("com.cyleft.NotchMixer.revealMixer")
 
     override init() {
-        let isRunningTests = NotchMixerRuntime.isRunningTests
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         let existingInstance = isRunningTests ? nil : Self.runningInstance()
         self.existingInstance = existingInstance
         ownsAudioSession = !isRunningTests && existingInstance == nil
         model = AppModel(
             startsMonitoring: !isRunningTests && existingInstance == nil,
-            restoresStoredChannels: !isRunningTests && existingInstance == nil
+            restoresStoredChannels: !isRunningTests && existingInstance == nil,
+            registersDefaultPlugins: false
         )
         super.init()
         Self.current = self
@@ -46,20 +42,38 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         NSApp.setActivationPolicy(.accessory)
+        registerBuiltInPlugins()
         islandController = NotchIslandWindowController(mixer: model)
         menuBarController = MenuBarPanelController(model: model)
         if let islandController, let menuBarController {
-            islandController.onWillExpand = { [weak menuBarController] in
-                menuBarController?.hide()
-            }
-            menuBarController.onWillShow = { [weak islandController] in
-                islandController?.collapse()
-            }
+            islandController.onWillExpand = { [weak menuBarController] in menuBarController?.hide() }
+            menuBarController.onWillShow = { [weak islandController] in islandController?.collapse() }
         }
         observeRevealRequests()
-        observeSystemLifecycle()
         registerGlobalHotKey()
         islandController?.show()
+    }
+
+    func registerBuiltInPlugins() {
+        for plugin in Self.makeBuiltInPlugins(for: model) {
+            model.pluginRegistry.register(plugin)
+        }
+    }
+
+    static func makeBuiltInPlugins(
+        for model: AppModel,
+        userDefaults: UserDefaults = .standard
+    ) -> [any IslandPlugin] {
+        [
+            AudioMixerPlugin(model: model),
+            AICodingPlugin(defaults: userDefaults),
+            SystemMonitorPlugin(defaults: userDefaults),
+            QuickSwitchesPlugin(
+                defaults: userDefaults,
+                onOpenSettings: { @MainActor [weak model] in model?.pluginRegistry.isShowingSettings = true }
+            ),
+            SmartCleanerPlugin(defaults: userDefaults)
+        ]
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -67,34 +81,32 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
             DistributedNotificationCenter.default().removeObserver(revealRequestObserver)
             self.revealRequestObserver = nil
         }
-        wakeRecoveryTask?.cancel()
-        wakeRecoveryTask = nil
-        for observer in systemLifecycleObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-        }
-        systemLifecycleObservers.removeAll()
         menuBarController?.invalidate()
         menuBarController = nil
         islandController?.invalidate()
         islandController = nil
-        trustCenterController?.invalidate()
-        trustCenterController = nil
+        model.pluginRegistry.disableAllForTermination()
         unregisterGlobalHotKey()
         if ownsAudioSession {
             model.stopAllAudioPreservingPreferences()
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        false
-    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    func applicationShouldHandleReopen(
-        _ sender: NSApplication,
-        hasVisibleWindows flag: Bool
-    ) -> Bool {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         revealMixer()
         return true
+    }
+
+    func toggleMixerShortcut() {
+        if islandController?.isExpandedOrPeeking == true {
+            islandController?.collapse()
+        } else if menuBarController?.isVisible == true {
+            menuBarController?.hide()
+        } else {
+            revealMixer()
+        }
     }
 
     private func observeRevealRequests() {
@@ -103,9 +115,7 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.revealMixer()
-            }
+            Task { @MainActor in self?.revealMixer() }
         }
     }
 
@@ -116,59 +126,13 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func showTrustCenter() {
-        menuBarController?.hide()
-        islandController?.collapse()
-        if trustCenterController == nil {
-            trustCenterController = TrustCenterWindowController(model: model)
-        }
-        trustCenterController?.show()
-    }
-
-    private func observeSystemLifecycle() {
-        let center = NSWorkspace.shared.notificationCenter
-        let sleepObserver = center.addObserver(
-            forName: NSWorkspace.willSleepNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.wakeRecoveryTask?.cancel()
-                self.wakeRecoveryTask = nil
-                self.model.prepareForSystemSleep()
-            }
-        }
-        let wakeObserver = center.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.wakeRecoveryTask?.cancel()
-                self.wakeRecoveryTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(750))
-                    guard !Task.isCancelled, let self else { return }
-                    self.wakeRecoveryTask = nil
-                    self.model.resumeAfterSystemWake()
-                }
-            }
-        }
-        systemLifecycleObservers = [sleepObserver, wakeObserver]
-    }
-
-    /// Carbon hot keys provide a global shortcut without asking for
-    /// Accessibility or Input Monitoring permission.
     private func registerGlobalHotKey() {
         guard globalHotKey == nil, hotKeyHandler == nil else { return }
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
-        let context = UnsafeMutableRawPointer(
-            Unmanaged.passUnretained(self).toOpaque()
-        )
+        let context = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
         let installStatus = InstallEventHandler(
             GetApplicationEventTarget(),
             Self.hotKeyCallback,
@@ -181,39 +145,26 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
             hotKeyHandler = nil
             return
         }
-
-        let hotKeyID = EventHotKeyID(
-            signature: OSType(0x4E_4D_58_52), // "NMXR"
-            id: 1
-        )
-        let registerStatus = RegisterEventHotKey(
+        let hotKeyID = EventHotKeyID(signature: OSType(0x4E_4D_58_52), id: 1)
+        if RegisterEventHotKey(
             UInt32(kVK_ANSI_M),
             UInt32(cmdKey | shiftKey),
             hotKeyID,
             GetApplicationEventTarget(),
             0,
             &globalHotKey
-        )
-        if registerStatus != noErr {
+        ) != noErr {
             unregisterGlobalHotKey()
         }
     }
 
     private func unregisterGlobalHotKey() {
-        if let globalHotKey {
-            UnregisterEventHotKey(globalHotKey)
-            self.globalHotKey = nil
-        }
-        if let hotKeyHandler {
-            RemoveEventHandler(hotKeyHandler)
-            self.hotKeyHandler = nil
-        }
+        if let globalHotKey { UnregisterEventHotKey(globalHotKey); self.globalHotKey = nil }
+        if let hotKeyHandler { RemoveEventHandler(hotKeyHandler); self.hotKeyHandler = nil }
     }
 
     private static let hotKeyCallback: EventHandlerUPP = { _, event, context in
-        guard let event, let context else {
-            return OSStatus(eventNotHandledErr)
-        }
+        guard let event, let context else { return OSStatus(eventNotHandledErr) }
         var hotKeyID = EventHotKeyID()
         let status = GetEventParameter(
             event,
@@ -224,15 +175,9 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
             nil,
             &hotKeyID
         )
-        guard status == noErr, hotKeyID.id == 1 else {
-            return OSStatus(eventNotHandledErr)
-        }
-        let delegate = Unmanaged<NotchMixerAppDelegate>
-            .fromOpaque(context)
-            .takeUnretainedValue()
-        Task { @MainActor in
-            delegate.revealMixer()
-        }
+        guard status == noErr, hotKeyID.id == 1 else { return OSStatus(eventNotHandledErr) }
+        let delegate = Unmanaged<NotchMixerAppDelegate>.fromOpaque(context).takeUnretainedValue()
+        Task { @MainActor in delegate.toggleMixerShortcut() }
         return noErr
     }
 

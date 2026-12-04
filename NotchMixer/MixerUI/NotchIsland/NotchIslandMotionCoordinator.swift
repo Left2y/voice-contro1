@@ -2,9 +2,21 @@ import AppKit
 import QuartzCore
 
 enum NotchIslandMotionPolicy {
+    enum TransitionKind: Sendable {
+        case expand, peek, collapse, tabMorph
+    }
+
     static let duration: TimeInterval = 0.24
-    static let timingControlPoints:
-        (Float, Float, Float, Float) = (0.22, 0.78, 0.24, 1)
+    static let timingControlPoints: (Float, Float, Float, Float) = (0.16, 1.0, 0.30, 1.0)
+
+    static func controlPoints(for kind: TransitionKind) -> (Float, Float, Float, Float) {
+        switch kind {
+        case .expand: timingControlPoints
+        case .peek: (0.20, 0.96, 0.26, 1.0)
+        case .collapse: (0.22, 1.0, 0.32, 1.0)
+        case .tabMorph: (0.18, 0.96, 0.26, 1.0)
+        }
+    }
 
     static func shouldAnimate(
         requested: Bool,
@@ -19,221 +31,168 @@ enum NotchIslandMotionPolicy {
     }
 
     static var timingFunction: CAMediaTimingFunction {
-        CAMediaTimingFunction(
-            controlPoints: timingControlPoints.0,
-            timingControlPoints.1,
-            timingControlPoints.2,
-            timingControlPoints.3
-        )
+        timingFunction(for: .expand)
     }
 
-    /// Evaluates the same cubic curve used by the previous AppKit implicit
-    /// animation. A display-linked frame driver needs the curve as a numeric
-    /// progress value so both companion windows receive the exact same frame
-    /// on every refresh.
-    static func easedProgress(_ linearProgress: CGFloat) -> CGFloat {
-        let progress = min(max(linearProgress, 0), 1)
-        guard progress > 0, progress < 1 else { return progress }
+    static func timingFunction(for kind: TransitionKind) -> CAMediaTimingFunction {
+        let p = controlPoints(for: kind)
+        return CAMediaTimingFunction(controlPoints: p.0, p.1, p.2, p.3)
+    }
 
-        let x1 = CGFloat(timingControlPoints.0)
-        let y1 = CGFloat(timingControlPoints.1)
-        let x2 = CGFloat(timingControlPoints.2)
-        let y2 = CGFloat(timingControlPoints.3)
-        var lower: CGFloat = 0
-        var upper: CGFloat = 1
-        var parameter = progress
+    /// Evaluates the cubic Bezier Y value for normalized progress `t` in `[0, 1]`.
+    static func evaluate(progress: Double, kind: TransitionKind) -> CGFloat {
+        let clamped = min(max(progress, 0), 1)
+        guard clamped > 0 else { return 0 }
+        guard clamped < 1 else { return 1 }
 
-        // Solving x(t) by bisection is deterministic and more than precise
-        // enough for a sub-quarter-second window transition.
-        for _ in 0..<14 {
-            let x = cubicCoordinate(
-                parameter,
-                firstControl: x1,
-                secondControl: x2
-            )
-            if x < progress {
-                lower = parameter
-            } else {
-                upper = parameter
-            }
-            parameter = (lower + upper) / 2
+        let p = controlPoints(for: kind)
+        let x1 = Double(p.0), y1 = Double(p.1), x2 = Double(p.2), y2 = Double(p.3)
+
+        func sampleX(_ s: Double) -> Double {
+            let u = 1 - s
+            return 3 * u * u * s * x1 + 3 * u * s * s * x2 + s * s * s
+        }
+        func sampleY(_ s: Double) -> Double {
+            let u = 1 - s
+            return 3 * u * u * s * y1 + 3 * u * s * s * y2 + s * s * s
+        }
+        func sampleDX(_ s: Double) -> Double {
+            let u = 1 - s
+            return 3 * u * u * x1 + 6 * u * s * (x2 - x1) + 3 * s * s * (1 - x2)
         }
 
-        return cubicCoordinate(
-            parameter,
-            firstControl: y1,
-            secondControl: y2
-        )
-    }
+        var s = clamped
+        for _ in 0..<5 {
+            let err = sampleX(s) - clamped
+            if abs(err) < 1e-5 { return CGFloat(sampleY(s)) }
+            let dx = sampleDX(s)
+            if abs(dx) < 1e-6 { break }
+            s = min(max(s - err / dx, 0), 1)
+        }
 
-    private static func cubicCoordinate(
-        _ parameter: CGFloat,
-        firstControl: CGFloat,
-        secondControl: CGFloat
-    ) -> CGFloat {
-        let inverse = 1 - parameter
-        return 3 * inverse * inverse * parameter * firstControl
-            + 3 * inverse * parameter * parameter * secondControl
-            + parameter * parameter * parameter
-    }
-}
-
-enum NotchIslandMotionGeometry {
-    /// Interpolates size while preserving the interpolated top edge and centre.
-    /// `NotchIslandWindowPlacement.frame` then applies the same integer/half-
-    /// point alignment used by every stable mode, preventing a transition
-    /// frame from wandering by half a point.
-    static func chromeFrame(
-        from start: CGRect,
-        to target: CGRect,
-        progress: CGFloat
-    ) -> CGRect {
-        let amount = min(max(progress, 0), 1)
-        let center = interpolate(
-            start.midX,
-            target.midX,
-            amount
-        )
-        let top = interpolate(
-            start.maxY,
-            target.maxY,
-            amount
-        )
-        let size = CGSize(
-            width: interpolate(
-                start.width,
-                target.width,
-                amount
-            ),
-            height: interpolate(
-                start.height,
-                target.height,
-                amount
-            )
-        )
-        return NotchIslandWindowPlacement.frame(
-            notchCenterX: center,
-            screenTop: top,
-            windowSize: size
-        )
-    }
-
-    private static func interpolate(
-        _ start: CGFloat,
-        _ target: CGFloat,
-        _ progress: CGFloat
-    ) -> CGFloat {
-        start + (target - start) * progress
+        var lo = 0.0, hi = 1.0
+        s = clamped
+        for _ in 0..<12 {
+            let x = sampleX(s)
+            if abs(x - clamped) < 1e-5 { break }
+            if x < clamped { lo = s } else { hi = s }
+            s = (lo + hi) * 0.5
+        }
+        return CGFloat(min(max(sampleY(s), 0), 1))
     }
 }
 
-/// Drives the visual and input windows from one display-synchronised progress
-/// value. `NSWindow.animator()` gives each window its own compositor resize;
-/// recordings showed the opaque input window reaching its target height while
-/// the shell was still halfway open. Explicit per-refresh frames keep the
-/// input rectangle inside the shell for the complete transition and retain
-/// AppKit windows as the sole geometry source.
+/// Drives 60–120 Hz synchronized size transitions across paired AppKit windows
+/// (`chromeWindow` + `contentWindow`) inside one atomic `CATransaction` per VSync.
 @MainActor
-final class NotchIslandFrameAnimator: NSObject {
-    typealias Completion = @MainActor @Sendable (Bool) -> Void
-
-    private weak var chromeWindow: NSWindow?
-    private weak var contentWindow: NSWindow?
+final class DualWindowFrameAnimator: NSObject {
     private var displayLink: CADisplayLink?
-    private var startFrame = CGRect.zero
-    private var targetFrame = CGRect.zero
-    private var startTimestamp: CFTimeInterval = 0
-    private var duration: TimeInterval = 0
-    private var completion: Completion?
-
+    private var fallbackTimer: Timer?
+    private var startSize = CGSize.zero
+    private var targetSize = CGSize.zero
+    private var duration: TimeInterval = NotchIslandMotionPolicy.duration
+    private var kind: NotchIslandMotionPolicy.TransitionKind = .expand
+    private var startedAt: CFTimeInterval?
+    private var onStep: ((CGSize) -> Void)?
+    private var completion: ((Bool) -> Void)?
     private(set) var isAnimating = false
 
-    func animate(
-        chromeWindow: NSWindow,
-        contentWindow: NSWindow,
-        to targetFrame: CGRect,
-        duration: TimeInterval,
-        completion: Completion? = nil
+    func start(
+        hostWindow: NSWindow,
+        from initialSize: CGSize,
+        to destinationSize: CGSize,
+        duration: TimeInterval = NotchIslandMotionPolicy.duration,
+        kind: NotchIslandMotionPolicy.TransitionKind,
+        onStep: @escaping (CGSize) -> Void,
+        completion: ((Bool) -> Void)?
     ) {
-        cancel()
+        cancel(notifyIncomplete: true)
 
-        self.chromeWindow = chromeWindow
-        self.contentWindow = contentWindow
-        startFrame = chromeWindow.frame
-        self.targetFrame = targetFrame
-        self.duration = max(duration, 0)
+        self.startSize = initialSize
+        self.targetSize = destinationSize
+        self.duration = max(duration, 0.001)
+        self.kind = kind
+        self.startedAt = nil
+        self.onStep = onStep
         self.completion = completion
+        self.isAnimating = true
 
-        guard startFrame != targetFrame, self.duration > 0 else {
-            apply(chromeFrame: targetFrame)
-            finish(completed: true)
+        onStep(initialSize)
+
+        let link = hostWindow.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+
+        let guardTimer = Timer(
+            timeInterval: self.duration + 0.12,
+            repeats: false
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.finishIfNeeded()
+            }
+        }
+        RunLoop.main.add(guardTimer, forMode: .common)
+        self.fallbackTimer = guardTimer
+    }
+
+    func cancel(notifyIncomplete: Bool = true) {
+        let pendingCompletion = completion
+        let wasActive = isAnimating
+        tearDownDrivers()
+        if notifyIncomplete, wasActive {
+            pendingCompletion?(false)
+        }
+    }
+
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        guard let startedAt else {
+            // Anchor after the initial frame-0 layout/warmup so heavy setup cannot
+            // cause VSync tick #1 to jump straight to 100%.
+            self.startedAt = now
+            return
+        }
+        advance(at: now, startedAt: startedAt)
+    }
+
+    private func finishIfNeeded() {
+        guard isAnimating else { return }
+        let anchor = startedAt ?? (CACurrentMediaTime() - duration)
+        advance(at: anchor + duration, startedAt: anchor)
+    }
+
+    private func advance(at now: CFTimeInterval, startedAt: CFTimeInterval) {
+        guard isAnimating else { return }
+        let raw = min(max((now - startedAt) / duration, 0), 1)
+        if raw >= 1 {
+            let finalStep = onStep
+            let done = completion
+            let finalSize = targetSize
+            tearDownDrivers()
+            finalStep?(finalSize)
+            done?(true)
             return
         }
 
-        startTimestamp = CACurrentMediaTime()
-        let displayLink = chromeWindow.displayLink(
-            target: self,
-            selector: #selector(displayLinkDidFire(_:))
+        let eased = NotchIslandMotionPolicy.evaluate(progress: raw, kind: kind)
+        let stepSize = CGSize(
+            width: startSize.width + (targetSize.width - startSize.width) * eased,
+            height: startSize.height + (targetSize.height - startSize.height) * eased
         )
-        self.displayLink = displayLink
-        isAnimating = true
-        displayLink.add(to: .main, forMode: .common)
+
+        onStep?(stepSize)
     }
 
-    func cancel() {
-        guard isAnimating || completion != nil else { return }
-        finish(completed: false)
-    }
-
-    @objc private func displayLinkDidFire(_ displayLink: CADisplayLink) {
-        let sampleTime = max(
-            displayLink.targetTimestamp,
-            CACurrentMediaTime()
-        )
-        let linearProgress = CGFloat(
-            min(max((sampleTime - startTimestamp) / duration, 0), 1)
-        )
-        let easedProgress = NotchIslandMotionPolicy.easedProgress(
-            linearProgress
-        )
-        let frame = NotchIslandMotionGeometry.chromeFrame(
-            from: startFrame,
-            to: targetFrame,
-            progress: easedProgress
-        )
-        apply(chromeFrame: frame)
-
-        if linearProgress >= 1 {
-            // Apply the exact target after the quantised intermediate frames.
-            apply(chromeFrame: targetFrame)
-            finish(completed: true)
-        }
-    }
-
-    private func apply(chromeFrame: CGRect) {
-        guard let chromeWindow, let contentWindow else { return }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0
-            context.allowsImplicitAnimation = false
-            chromeWindow.setFrame(chromeFrame, display: true)
-            contentWindow.setFrame(
-                NotchIslandWindowPlacement.contentFrame(
-                    inside: chromeWindow.frame
-                ),
-                display: true
-            )
-        }
-    }
-
-    private func finish(completed: Bool) {
+    private func tearDownDrivers() {
         displayLink?.invalidate()
         displayLink = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+        startedAt = nil
+        onStep = nil
+        completion = nil
         isAnimating = false
-        chromeWindow = nil
-        contentWindow = nil
-        let completion = self.completion
-        self.completion = nil
-        completion?(completed)
     }
 }
 
