@@ -733,6 +733,27 @@ final class NotchIslandWindowPlacementTests: XCTestCase {
             NotchIslandPrimaryClickPolicy.shouldExpand(mode: .expanded)
         )
     }
+
+    @MainActor
+    func testNotchShapeConsistsOfSingleClosedSubpathAndFitsTwoToThreeChannels() {
+        let path = NotchIslandShape().path(in: CGRect(x: 0, y: 0, width: 482, height: 372))
+        var moveCount = 0
+        var closeCount = 0
+        path.cgPath.applyWithBlock { elementPtr in
+            switch elementPtr.pointee.type {
+            case .moveToPoint: moveCount += 1
+            case .closeSubpath: closeCount += 1
+            default: break
+            }
+        }
+        XCTAssertEqual(moveCount, 1, "Notch silhouette must be one continuous closed path without spliced subpaths")
+        XCTAssertEqual(closeCount, 1, "Notch silhouette must close once cleanly")
+
+        XCTAssertGreaterThanOrEqual(AudioMixerPlugin.notchBodyHeight(channelCount: 1), 292)
+        XCTAssertGreaterThanOrEqual(AudioMixerPlugin.notchBodyHeight(channelCount: 2), 372)
+        XCTAssertGreaterThanOrEqual(AudioMixerPlugin.notchBodyHeight(channelCount: 3), 452)
+        XCTAssertEqual(AudioMixerPlugin.notchBodyHeight(channelCount: 20), 660)
+    }
 }
 
 final class MixerSurfaceRouteTests: XCTestCase {
@@ -801,11 +822,11 @@ final class MenuBarPanelPlacementTests: XCTestCase {
         )
         XCTAssertEqual(
             MenuBarPanelController.contentSize(forChannelCount: 2),
-            CGSize(width: 438, height: 406)
+            CGSize(width: 438, height: 426)
         )
         XCTAssertEqual(
             MenuBarPanelController.contentSize(forChannelCount: 3),
-            CGSize(width: 438, height: 504)
+            CGSize(width: 438, height: 524)
         )
         XCTAssertEqual(
             MenuBarPanelController.contentSize(forChannelCount: 4),
@@ -1782,5 +1803,458 @@ final class AppAccentPaletteTests: XCTestCase {
             processIDs: [],
             isRunningOutput: true
         )
+    }
+}
+
+@MainActor
+final class MotionEngineOptimizationTests: XCTestCase {
+    func testCriticallyDampedSpringConvergesMonotonicallyAndPreservesMomentumOnReversal() {
+        let omega = NotchIslandMotionPolicy.springOmega(for: .expand, duration: NotchIslandMotionPolicy.duration)
+        let dt: TimeInterval = 1.0 / 120.0
+
+        // 1. From rest (0 -> 400): monotonic, zero overshoot, settles within 0.28s.
+        var state = CriticallyDampedSpring.State(value: 0, velocity: 0)
+        var previousValue: CGFloat = -1
+        for _ in 0..<34 {
+            state = CriticallyDampedSpring.step(
+                current: state.value,
+                target: 400,
+                velocity: state.velocity,
+                omega: omega,
+                dt: dt
+            )
+            XCTAssertGreaterThanOrEqual(state.value, previousValue)
+            XCTAssertLessThanOrEqual(state.value, 400.001)
+            previousValue = state.value
+        }
+        XCTAssertEqual(state.value, 400, accuracy: 0.35)
+
+        // 2. Interruption reversal: build positive outward velocity (0 -> 200), then reverse target to 0.
+        var moving = CriticallyDampedSpring.State(value: 0, velocity: 0)
+        for _ in 0..<6 {
+            moving = CriticallyDampedSpring.step(
+                current: moving.value,
+                target: 200,
+                velocity: moving.velocity,
+                omega: omega,
+                dt: dt
+            )
+        }
+        XCTAssertGreaterThan(moving.velocity, 500)
+        let valueAtInterruption = moving.value
+
+        // First step after reversal must carry outward momentum smoothly rather than snapping backward.
+        let nextAfterReversal = CriticallyDampedSpring.step(
+            current: moving.value,
+            target: 0,
+            velocity: moving.velocity,
+            omega: omega,
+            dt: dt
+        )
+        XCTAssertGreaterThan(nextAfterReversal.value, valueAtInterruption)
+        XCTAssertLessThan(nextAfterReversal.velocity, moving.velocity)
+
+        var settled = nextAfterReversal
+        for _ in 0..<45 {
+            settled = CriticallyDampedSpring.step(
+                current: settled.value,
+                target: 0,
+                velocity: settled.velocity,
+                omega: omega,
+                dt: dt
+            )
+        }
+        XCTAssertEqual(settled.value, 0, accuracy: 0.25)
+    }
+
+    func testDualWindowFrameAnimatorAdvancesOnFirstTickAndPreservesVelocityAcrossInterruption() {
+        let hostWindow = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 240, height: 32),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        defer { hostWindow.orderOut(nil) }
+
+        let animator = DualWindowFrameAnimator()
+        var firstSteps: [CGSize] = []
+        var firstCompleted: Bool?
+
+        animator.start(
+            hostWindow: hostWindow,
+            from: CGSize(width: 240, height: 32),
+            to: CGSize(width: 482, height: 420),
+            duration: 0.24,
+            kind: .expand,
+            onStep: { firstSteps.append($0) },
+            completion: { firstCompleted = $0 }
+        )
+        animator.stepForTesting(dt: 1.0 / 120.0)
+        animator.stepForTesting(dt: 1.0 / 120.0)
+        animator.stepForTesting(dt: 1.0 / 120.0)
+        animator.stepForTesting(dt: 1.0 / 120.0)
+
+        XCTAssertGreaterThanOrEqual(firstSteps.count, 5)
+        XCTAssertGreaterThan(firstSteps[1].width, 240)
+        XCTAssertGreaterThan(firstSteps[1].height, 32)
+        let velocityBeforeInterruption = animator.currentVelocity
+        XCTAssertGreaterThan(velocityBeforeInterruption.width, 100)
+        XCTAssertGreaterThan(velocityBeforeInterruption.height, 100)
+
+        var secondSteps: [CGSize] = []
+        var secondCompleted: Bool?
+        let currentSize = firstSteps.last ?? CGSize(width: 240, height: 32)
+        animator.start(
+            hostWindow: hostWindow,
+            from: currentSize,
+            to: CGSize(width: 614, height: 480),
+            duration: 0.24,
+            kind: .tabMorph,
+            onStep: { secondSteps.append($0) },
+            completion: { secondCompleted = $0 }
+        )
+
+        XCTAssertEqual(firstCompleted, false)
+        XCTAssertEqual(animator.currentVelocity.width, velocityBeforeInterruption.width, accuracy: 0.001)
+        XCTAssertEqual(animator.currentVelocity.height, velocityBeforeInterruption.height, accuracy: 0.001)
+
+        for _ in 0..<45 where animator.isAnimating {
+            animator.stepForTesting(dt: 1.0 / 120.0)
+        }
+        XCTAssertFalse(animator.isAnimating)
+        XCTAssertEqual(secondCompleted, true)
+        XCTAssertEqual(secondSteps.last, CGSize(width: 614, height: 480))
+    }
+
+    func testChromeOverlayUsesZeroCPUBackingStoreAndPreservesTransparentCorners() throws {
+        let notchSize = CGSize(width: 482, height: 420)
+        let notchChrome = NotchIslandChromeNSView(frame: CGRect(origin: .zero, size: notchSize))
+        notchChrome.notchHeight = 38
+        XCTAssertEqual(MixerChromeSilhouetteNSView.notchGlassAlpha(forHeight: 38, notchHeight: 38), 0, accuracy: 0.0001)
+        let notchWindow = NSWindow(
+            contentRect: CGRect(origin: .zero, size: notchSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        notchWindow.isOpaque = false
+        notchWindow.backgroundColor = .clear
+        notchWindow.contentView = notchChrome
+        notchWindow.orderFront(nil)
+        defer { notchWindow.orderOut(nil) }
+        notchChrome.layoutSubtreeIfNeeded()
+        notchWindow.display()
+
+        let overlay = try XCTUnwrap(notchChrome.subviews.compactMap { $0 as? ChromeOverlayNSView }.first)
+        XCTAssertTrue(notchChrome.wantsUpdateLayer)
+        XCTAssertTrue(overlay.wantsUpdateLayer)
+        XCTAssertNil(overlay.layer?.contents, "GPU layer pipeline must not allocate a software CGContext bitmap")
+        XCTAssertGreaterThanOrEqual(overlay.layer?.sublayers?.count ?? 0, 2)
+
+        let notchRep = try XCTUnwrap(notchChrome.bitmapImageRepForCachingDisplay(in: notchChrome.bounds))
+        notchChrome.cacheDisplay(in: notchChrome.bounds, to: notchRep)
+        let topCenterAlpha = pixelAlpha(in: notchRep, point: CGPoint(x: notchSize.width / 2, y: 2), viewSize: notchSize)
+        let topFlareAlpha = pixelAlpha(in: notchRep, point: CGPoint(x: 6, y: 1), viewSize: notchSize)
+        let leftMarginAlpha = pixelAlpha(in: notchRep, point: CGPoint(x: 1, y: 24), viewSize: notchSize)
+        let bottomCornerAlpha = pixelAlpha(in: notchRep, point: CGPoint(x: 6, y: notchSize.height - 1), viewSize: notchSize)
+        XCTAssertGreaterThan(topCenterAlpha, 0.85)
+        XCTAssertGreaterThan(topFlareAlpha, 0.80)
+        XCTAssertEqual(leftMarginAlpha, 0, accuracy: 0.02)
+        XCTAssertEqual(bottomCornerAlpha, 0, accuracy: 0.02)
+
+        let overlayRep = try XCTUnwrap(overlay.bitmapImageRepForCachingDisplay(in: overlay.bounds))
+        overlay.cacheDisplay(in: overlay.bounds, to: overlayRep)
+        let overlayBezelAlpha = pixelAlpha(in: overlayRep, point: CGPoint(x: notchSize.width / 2, y: 2), viewSize: notchSize)
+        let overlayNotchBottomAlpha = pixelAlpha(in: overlayRep, point: CGPoint(x: notchSize.width / 2, y: 38), viewSize: notchSize)
+        let overlayTabBarBlackAlpha = pixelAlpha(in: overlayRep, point: CGPoint(x: notchSize.width / 2, y: 54), viewSize: notchSize)
+        let overlayMeltAlpha = pixelAlpha(in: overlayRep, point: CGPoint(x: notchSize.width / 2, y: 108), viewSize: notchSize)
+        let overlayLowerMidAlpha = pixelAlpha(in: overlayRep, point: CGPoint(x: notchSize.width / 2, y: 240), viewSize: notchSize)
+        let overlayBottomAlpha = pixelAlpha(in: overlayRep, point: CGPoint(x: notchSize.width / 2, y: 380), viewSize: notchSize)
+        XCTAssertGreaterThan(overlayBezelAlpha, 0.95)
+        XCTAssertGreaterThan(overlayNotchBottomAlpha, 0.95, "38pt physical notch must remain 100% hidden in pure black")
+        XCTAssertGreaterThan(overlayTabBarBlackAlpha, 0.95, "Upper black zone covering tab bar must remain pure black")
+        XCTAssertGreaterThan(overlayMeltAlpha, 0.20)
+        XCTAssertLessThan(overlayMeltAlpha, 0.85)
+        XCTAssertGreaterThanOrEqual(overlayLowerMidAlpha, 0.06)
+        XCTAssertLessThanOrEqual(overlayLowerMidAlpha, 0.16, "Lower-mid notch overlay should clear down to subtle dark tint")
+        XCTAssertGreaterThanOrEqual(overlayBottomAlpha, 0.06)
+        XCTAssertLessThanOrEqual(overlayBottomAlpha, 0.16, "Bottom notch overlay should preserve subtle dark tint over clear Liquid Glass")
+
+        let menuSize = CGSize(width: 490, height: 406)
+        let menuChrome = MenuBarPanelChromeNSView(frame: CGRect(origin: .zero, size: menuSize))
+        let menuWindow = NSWindow(
+            contentRect: CGRect(origin: .zero, size: menuSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        menuWindow.isOpaque = false
+        menuWindow.backgroundColor = .clear
+        menuWindow.contentView = menuChrome
+        menuWindow.orderFront(nil)
+        defer { menuWindow.orderOut(nil) }
+        menuChrome.layoutSubtreeIfNeeded()
+        menuWindow.display()
+
+        let menuRep = try XCTUnwrap(menuChrome.bitmapImageRepForCachingDisplay(in: menuChrome.bounds))
+        menuChrome.cacheDisplay(in: menuChrome.bounds, to: menuRep)
+        let menuCenterAlpha = pixelAlpha(in: menuRep, point: CGPoint(x: menuSize.width / 2, y: menuSize.height / 2), viewSize: menuSize)
+        let menuTopCornerAlpha = pixelAlpha(in: menuRep, point: CGPoint(x: 1, y: 1), viewSize: menuSize)
+        let menuBottomCornerAlpha = pixelAlpha(in: menuRep, point: CGPoint(x: 1, y: menuSize.height - 2), viewSize: menuSize)
+        XCTAssertGreaterThan(menuCenterAlpha, 0.25)
+        XCTAssertEqual(menuTopCornerAlpha, 0, accuracy: 0.02)
+        XCTAssertEqual(menuBottomCornerAlpha, 0, accuracy: 0.02)
+
+        if #available(macOS 26.0, *) {
+            let menuOverlay = try XCTUnwrap(menuChrome.subviews.compactMap { $0 as? ChromeOverlayNSView }.first)
+            let menuOverlayRep = try XCTUnwrap(menuOverlay.bitmapImageRepForCachingDisplay(in: menuOverlay.bounds))
+            menuOverlay.cacheDisplay(in: menuOverlay.bounds, to: menuOverlayRep)
+            let menuOverlayTopAlpha = pixelAlpha(in: menuOverlayRep, point: CGPoint(x: menuSize.width / 2, y: 8), viewSize: menuSize)
+            let menuOverlayBottomAlpha = pixelAlpha(in: menuOverlayRep, point: CGPoint(x: menuSize.width / 2, y: 240), viewSize: menuSize)
+            XCTAssertGreaterThan(menuOverlayTopAlpha, 0.08)
+            XCTAssertLessThan(menuOverlayTopAlpha, 0.24)
+            XCTAssertLessThanOrEqual(menuOverlayBottomAlpha, 0.16, "Menu Bar lower overlay should settle to subtle dark tint")
+
+            #if compiler(>=6.2)
+            let notchGlass = try XCTUnwrap(notchChrome.subviews.compactMap { $0 as? NSGlassEffectView }.first)
+            XCTAssertEqual(notchGlass.style, .clear)
+            XCTAssertNil(notchGlass.tintColor)
+            XCTAssertEqual(notchGlass.appearance?.name, .darkAqua)
+            XCTAssertLessThan(notchGlass.frame.minY, 0, "Notch NSGlassEffectView must overshoot top bezel to hide top corner curvature")
+            XCTAssertFalse(notchGlass.isHidden)
+
+            let menuGlass = try XCTUnwrap(menuChrome.subviews.compactMap { $0 as? NSGlassEffectView }.first)
+            XCTAssertEqual(menuGlass.style, .clear)
+            XCTAssertNil(menuGlass.tintColor)
+            XCTAssertEqual(menuGlass.appearance?.name, .darkAqua)
+            XCTAssertFalse(menuGlass.isHidden)
+
+            notchChrome.glassConfig = MixerGlassAppearanceConfig(
+                usesLiquidGlass: true,
+                nativeStyle: .clear,
+                appearanceMode: .dark,
+                tintPreset: .none,
+                blurAmount: 0.40,
+                clarity: 0.62,
+                darkTint: 0.10
+            )
+            notchChrome.layoutSubtreeIfNeeded()
+            notchWindow.display()
+            XCTAssertGreaterThan(notchChrome.regularBlendGlassAlphaForTesting, 0.50)
+            XCTAssertEqual(notchChrome.frostBackdropAlphaForTesting, 0, accuracy: 0.001)
+
+            notchChrome.glassConfig = MixerGlassAppearanceConfig(
+                usesLiquidGlass: true,
+                nativeStyle: .clear,
+                appearanceMode: .dark,
+                tintPreset: .none,
+                blurAmount: 0.90,
+                clarity: 0.62,
+                darkTint: 0.10
+            )
+            notchChrome.layoutSubtreeIfNeeded()
+            notchWindow.display()
+            XCTAssertEqual(notchChrome.regularBlendGlassAlphaForTesting, 1.0, accuracy: 0.001)
+            XCTAssertGreaterThan(notchChrome.frostBackdropAlphaForTesting, 0.50)
+            let highBlurRep = try XCTUnwrap(notchChrome.bitmapImageRepForCachingDisplay(in: notchChrome.bounds))
+            notchChrome.cacheDisplay(in: notchChrome.bounds, to: highBlurRep)
+            XCTAssertEqual(pixelAlpha(in: highBlurRep, point: CGPoint(x: 1, y: 24), viewSize: notchSize), 0, accuracy: 0.02)
+            XCTAssertEqual(pixelAlpha(in: highBlurRep, point: CGPoint(x: 6, y: notchSize.height - 1), viewSize: notchSize), 0, accuracy: 0.02)
+
+            notchChrome.glassConfig = MixerGlassAppearanceConfig(
+                usesLiquidGlass: true,
+                nativeStyle: .regular,
+                appearanceMode: .light,
+                tintPreset: .mint,
+                blurAmount: 0.50,
+                clarity: 0.62,
+                darkTint: 0.10
+            )
+            notchChrome.layoutSubtreeIfNeeded()
+            notchWindow.display()
+            XCTAssertTrue(notchChrome.primaryGlassStyleIsRegularForTesting)
+            XCTAssertEqual(notchChrome.activeTintColorForTesting, MixerGlassTintPreset.mint.nsTintColor)
+            XCTAssertEqual(notchWindow.appearance?.name, .aqua)
+            XCTAssertEqual(notchGlass.appearance?.name, .aqua)
+            XCTAssertEqual(notchChrome.regularBlendGlassAlphaForTesting, 0, accuracy: 0.001)
+            XCTAssertGreaterThan(notchChrome.frostBackdropAlphaForTesting, 0.30)
+            let lightRegularRep = try XCTUnwrap(notchChrome.bitmapImageRepForCachingDisplay(in: notchChrome.bounds))
+            notchChrome.cacheDisplay(in: notchChrome.bounds, to: lightRegularRep)
+            XCTAssertEqual(pixelAlpha(in: lightRegularRep, point: CGPoint(x: 1, y: 24), viewSize: notchSize), 0, accuracy: 0.02)
+            XCTAssertEqual(pixelAlpha(in: lightRegularRep, point: CGPoint(x: 6, y: notchSize.height - 1), viewSize: notchSize), 0, accuracy: 0.02)
+
+            notchChrome.glassConfig = MixerGlassAppearanceConfig(usesLiquidGlass: false, clarity: 0.62, darkTint: 0.10)
+            notchChrome.layoutSubtreeIfNeeded()
+            notchWindow.display()
+            XCTAssertTrue(notchGlass.isHidden, "Classic solid mode must hide NSGlassEffectView backdrop")
+            XCTAssertEqual(notchWindow.appearance?.name, .darkAqua)
+            let classicOverlayRep = try XCTUnwrap(overlay.bitmapImageRepForCachingDisplay(in: overlay.bounds))
+            overlay.cacheDisplay(in: overlay.bounds, to: classicOverlayRep)
+            let classicBottomAlpha = pixelAlpha(in: classicOverlayRep, point: CGPoint(x: notchSize.width / 2, y: 380), viewSize: notchSize)
+            XCTAssertGreaterThan(classicBottomAlpha, 0.90, "Classic solid mode must render opaque obsidian shell")
+            #endif
+        }
+
+        let pairContentWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let pairChromeWindow = MixerChromeWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 100),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        MixerSurfaceWindowKit.configureWindowPair(
+            contentWindow: pairContentWindow,
+            chromeWindow: pairChromeWindow,
+            contentBackground: MixerSurfaceWindowKit.interactiveBackingColor,
+            collectionBehavior: [.canJoinAllSpaces],
+            chromeHasShadow: false
+        )
+        XCTAssertEqual(pairContentWindow.appearance?.name, .darkAqua)
+        XCTAssertEqual(pairChromeWindow.appearance?.name, .darkAqua)
+        XCTAssertFalse(pairChromeWindow.canBecomeKey)
+        XCTAssertFalse(pairChromeWindow.canBecomeMain)
+        let hasKeySelector = NSSelectorFromString("hasKeyAppearance")
+        XCTAssertTrue((pairChromeWindow as NSObject).responds(to: hasKeySelector))
+        if let imp = class_getMethodImplementation(MixerChromeWindow.self, hasKeySelector) {
+            let fn = unsafeBitCast(imp, to: (@convention(c) (AnyObject, Selector) -> ObjCBool).self)
+            XCTAssertTrue(fn(pairChromeWindow, hasKeySelector).boolValue)
+        }
+    }
+
+    private func pixelAlpha(in rep: NSBitmapImageRep, point: CGPoint, viewSize: CGSize) -> CGFloat {
+        let scaleX = CGFloat(rep.pixelsWide) / max(viewSize.width, 1)
+        let scaleY = CGFloat(rep.pixelsHigh) / max(viewSize.height, 1)
+        let px = min(max(Int((point.x * scaleX).rounded()), 0), max(rep.pixelsWide - 1, 0))
+        let py = min(max(Int((point.y * scaleY).rounded()), 0), max(rep.pixelsHigh - 1, 0))
+        return rep.colorAt(x: px, y: py)?.alphaComponent ?? 0
+    }
+
+    func testHostingViewSkipsScrollerSubtreeWalksDuringWindowMorphAndRunsOnceOnSettle() {
+        let host = MixerSurfaceHostingView(
+            rootView: ScrollView {
+                VStack {
+                    ForEach(0..<10, id: \.self) { Text("Row \($0)").frame(height: 30) }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        let window = NSWindow(
+            contentRect: CGRect(origin: .zero, size: CGSize(width: 300, height: 120)),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        host.frame = CGRect(origin: .zero, size: CGSize(width: 300, height: 120))
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+
+        let baselineCount = host.scrollerSuppressionRunCount
+        host.isWindowMorphing = true
+        for step in 1...24 {
+            host.frame = CGRect(
+                origin: .zero,
+                size: CGSize(width: 300 + CGFloat(step * 6), height: 120 + CGFloat(step * 12))
+            )
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.002))
+        }
+        XCTAssertEqual(
+            host.scrollerSuppressionRunCount,
+            baselineCount,
+            "Active 120Hz window morphs must not walk the NSView subtree per frame"
+        )
+
+        host.isWindowMorphing = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        XCTAssertEqual(
+            host.scrollerSuppressionRunCount,
+            baselineCount + 1,
+            "Exactly one deferred scroller suppression pass should run after settle"
+        )
+    }
+
+    func testNotchPrimaryMouseDownStartsMorphSynchronouslyWithStableTargetContentSize() throws {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            throw XCTSkip("No NSScreen available")
+        }
+        let geometry = NotchScreenGeometry(
+            notchWidth: 200,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+        let expectedCenter = screen.frame.midX
+        let model = AppModel(startsMonitoring: false, restoresStoredChannels: false)
+        let controller = NotchIslandWindowController(
+            mixer: model,
+            targetScreenProvider: { screen },
+            geometryResolver: { _ in geometry },
+            notchCenterResolver: { _ in expectedCenter },
+            reduceMotionProvider: { false }
+        )
+        defer { controller.invalidate() }
+
+        controller.show()
+        let expectedTargetChrome = NotchIslandWindowPlacement.frame(
+            notchCenterX: expectedCenter,
+            screenTop: screen.frame.maxY,
+            windowSize: controller.presentation.size(for: .expanded)
+        )
+        let expectedTargetContentSize = NotchIslandWindowPlacement.contentFrame(inside: expectedTargetChrome).size
+
+        controller.window.onPrimaryMouseDown?()
+
+        XCTAssertEqual(controller.presentation.mode, .expanded)
+        XCTAssertTrue(controller.transitionCoordinator.phase.isTransitioning)
+        XCTAssertTrue(controller.presentation.isMorphing)
+        XCTAssertEqual(controller.presentation.targetContentSize, expectedTargetContentSize)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.40))
+
+        XCTAssertEqual(controller.transitionCoordinator.phase, .stable(.expanded))
+        XCTAssertFalse(controller.presentation.isMorphing)
+        XCTAssertNil(controller.presentation.targetContentSize)
+        XCTAssertEqual(controller.window.frame.size, expectedTargetContentSize)
+    }
+
+    func testMenuBarTabMorphLocksTargetContentSizeUntilSettle() throws {
+        let suiteName = "MotionEngineOptimizationTests.MenuBar.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false,
+            pluginDefaults: defaults,
+            registersDefaultPlugins: false
+        )
+        for plugin in NotchMixerAppDelegate.makeBuiltInPlugins(for: model, userDefaults: defaults) {
+            model.pluginRegistry.register(plugin)
+        }
+        defer { model.pluginRegistry.disableAllForTermination() }
+
+        let controller = MenuBarPanelController(model: model, reduceMotionProvider: { false })
+        defer { controller.invalidate() }
+
+        controller.show()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.22))
+        XCTAssertFalse(controller.isMorphing)
+        XCTAssertNil(controller.targetContentSizeForTesting)
+
+        model.pluginRegistry.selectTab(SystemMonitorPlugin.pluginID)
+        XCTAssertTrue(controller.isMorphing)
+        XCTAssertEqual(controller.targetContentSizeForTesting?.width, PluginPanelLayoutSpec.wideWidth)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.40))
+        XCTAssertFalse(controller.isMorphing)
+        XCTAssertNil(controller.targetContentSizeForTesting)
+        XCTAssertEqual(controller.panel.frame.width, PluginPanelLayoutSpec.wideWidth)
     }
 }

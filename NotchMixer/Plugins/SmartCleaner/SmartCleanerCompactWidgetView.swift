@@ -53,7 +53,7 @@ struct SmartCleanerCompactPeekView: View {
     }
 }
 
-private struct SmartCleanerJunkTankCanvas: View, @MainActor Animatable {
+fileprivate struct SmartCleanerJunkTankCanvas: View {
     var fillFraction: Double; let hasScanned: Bool; let tint: Color
 
     var animatableData: Double {
@@ -80,3 +80,9 @@ private struct SmartCleanerJunkTankCanvas: View, @MainActor Animatable {
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }
+
+#if compiler(>=6.2)
+extension SmartCleanerJunkTankCanvas: @MainActor Animatable {}
+#else
+extension SmartCleanerJunkTankCanvas: @preconcurrency Animatable {}
+#endif

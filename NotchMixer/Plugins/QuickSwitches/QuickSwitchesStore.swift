@@ -129,17 +129,24 @@ final class QuickSwitchesStore: ObservableObject {
     let keepAwake: KeepAwakeController, microphoneMute: MicrophoneMuteController, screenClean: ScreenCleanOverlayController, trackpadRatchet: TrackpadRatchetController
 
     private let systemToggles: any SystemToggling, preferencesStore: any QuickSwitchesPreferencesStoring
+    private let transitionSettleDelay: Duration
     private var preferences: QuickSwitchesPreferences, cancellables: Set<AnyCancellable> = []
     private let observerBag = ObserverTokenBag()
     private var countdownDisplayTimer: Timer?, activeTasks: [String: Task<Void, Never>] = [:]
+    private var lastSystemRefreshAt: Date?
+    private var needsSystemRefreshOnResume = false
+    private var usesLiveSystemBackends: Bool { (systemToggles is SystemToggleService) || microphoneMute.usesLiveHALBackend }
 
     init(
         keepAwake: KeepAwakeController? = nil, microphoneMute: MicrophoneMuteController? = nil,
         systemToggles: any SystemToggling = SystemToggleService(), screenClean: ScreenCleanOverlayController? = nil,
-        trackpadRatchet: TrackpadRatchetController? = nil, preferencesStore: any QuickSwitchesPreferencesStoring = UserDefaultsQuickSwitchesPreferencesStore()
+        trackpadRatchet: TrackpadRatchetController? = nil, preferencesStore: any QuickSwitchesPreferencesStoring = UserDefaultsQuickSwitchesPreferencesStore(),
+        transitionSettleDelay: Duration? = nil
     ) {
         let loaded = preferencesStore.load()
         self.preferences = loaded; self.preferencesStore = preferencesStore; self.systemToggles = systemToggles
+        let isTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.transitionSettleDelay = transitionSettleDelay ?? (isTest ? .zero : .milliseconds(260))
         if let keepAwake { keepAwake.applyDefaultConfiguration(assertionType: loaded.keepAwakeAssertionType, defaultDuration: loaded.keepAwakeDuration); self.keepAwake = keepAwake }
         else { self.keepAwake = KeepAwakeController(assertionType: loaded.keepAwakeAssertionType, defaultDuration: loaded.keepAwakeDuration) }
         self.microphoneMute = microphoneMute ?? MicrophoneMuteController()
@@ -164,31 +171,105 @@ final class QuickSwitchesStore: ObservableObject {
 
     func onEnable() {
         guard !isEnabled else { return }; isEnabled = true; microphoneMute.start(); trackpadRatchet.setHostActive(true)
-        installSystemObservers(); reconcileAIAgentKeepAwake(); refreshSystemStates(); updateCountdownDisplayTimer()
+        installSystemObservers(); reconcileAIAgentKeepAwake()
+        if usesLiveSystemBackends {
+            scheduleSystemStatesRefresh(afterSettle: false, includeMicrophone: false)
+        } else {
+            refreshSystemStates()
+        }
+        updateCountdownDisplayTimer()
     }
 
     func onDisable() {
-        isEnabled = false; stopCountdownDisplayTimer(); activeTasks.values.forEach { $0.cancel() }; activeTasks.removeAll()
+        isEnabled = false; needsSystemRefreshOnResume = false; stopCountdownDisplayTimer()
+        activeTasks.values.forEach { $0.cancel() }; activeTasks.removeAll()
         observerBag.removeAll(); microphoneMute.stop(); keepAwake.cleanup(); screenClean.dismiss(); trackpadRatchet.stop()
         runningShortcutName = nil; isBusySwitch = nil
     }
 
     func setSurfaceVisibility(isVisible: Bool, isSelectedTab: Bool) {
         self.isSurfaceVisible = isVisible; self.isSelectedTab = isSelectedTab
-        if isVisible && isSelectedTab { refreshSystemStates() }; updateCountdownDisplayTimer()
+        if isVisible && isSelectedTab {
+            if usesLiveSystemBackends {
+                if isInteractionSuspended {
+                    needsSystemRefreshOnResume = true
+                } else if let last = lastSystemRefreshAt, Date().timeIntervalSince(last) < 1.5 {
+                    needsSystemRefreshOnResume = false
+                } else {
+                    needsSystemRefreshOnResume = false
+                    scheduleSystemStatesRefresh(afterSettle: true, includeMicrophone: true)
+                }
+            } else {
+                refreshSystemStates()
+            }
+        } else {
+            needsSystemRefreshOnResume = false
+            activeTasks["system.refresh"]?.cancel()
+            activeTasks.removeValue(forKey: "system.refresh")
+        }
+        updateCountdownDisplayTimer()
     }
 
     func setInteractionSuspended(_ suspended: Bool) {
         trackpadRatchet.setLocalInteractionSuspended(suspended)
         guard isInteractionSuspended != suspended else { return }
-        isInteractionSuspended = suspended; updateCountdownDisplayTimer()
+        isInteractionSuspended = suspended
+        if !suspended, isEnabled, isSurfaceVisible, isSelectedTab, needsSystemRefreshOnResume {
+            needsSystemRefreshOnResume = false
+            scheduleSystemStatesRefresh(afterSettle: false, includeMicrophone: true)
+        }
+        updateCountdownDisplayTimer()
     }
 
     func onAIActiveSessionCountChanged(_ count: Int) { aiActiveSessionCount = max(0, count); reconcileAIAgentKeepAwake() }
 
     func refreshSystemStates() {
-        isDesktopIconsVisible = systemToggles.isDesktopIconsVisible(); isFinderHiddenFilesVisible = systemToggles.isFinderHiddenFilesVisible()
-        isDarkModeEnabled = systemToggles.isDarkModeEnabled(); isLowPowerModeEnabled = systemToggles.isLowPowerModeEnabled(); microphoneMute.refresh()
+        applySystemToggleStates(
+            desktopIcons: systemToggles.isDesktopIconsVisible(),
+            hiddenFiles: systemToggles.isFinderHiddenFilesVisible(),
+            darkMode: systemToggles.isDarkModeEnabled(),
+            lowPower: systemToggles.isLowPowerModeEnabled()
+        )
+        microphoneMute.refresh()
+        lastSystemRefreshAt = Date()
+    }
+
+    func scheduleSystemStatesRefresh(afterSettle: Bool = false, includeMicrophone: Bool = true) {
+        guard isEnabled else { return }
+        let toggles = systemToggles
+        let settleDelay = afterSettle ? transitionSettleDelay : .zero
+        launchTask(key: "system.refresh") { [weak self] in
+            if settleDelay > .zero {
+                try? await Task.sleep(for: settleDelay)
+            }
+            guard !Task.isCancelled, let self, self.isEnabled, !self.isInteractionSuspended else { return }
+            let sampled = await Task.detached(priority: .utility) {
+                (
+                    desktopIcons: toggles.isDesktopIconsVisible(),
+                    hiddenFiles: toggles.isFinderHiddenFilesVisible(),
+                    darkMode: toggles.isDarkModeEnabled(),
+                    lowPower: toggles.isLowPowerModeEnabled()
+                )
+            }.value
+            guard !Task.isCancelled, self.isEnabled else { return }
+            self.applySystemToggleStates(
+                desktopIcons: sampled.desktopIcons,
+                hiddenFiles: sampled.hiddenFiles,
+                darkMode: sampled.darkMode,
+                lowPower: sampled.lowPower
+            )
+            if includeMicrophone {
+                await self.microphoneMute.refreshAsync()
+            }
+            self.lastSystemRefreshAt = Date()
+        }
+    }
+
+    private func applySystemToggleStates(desktopIcons: Bool, hiddenFiles: Bool, darkMode: Bool, lowPower: Bool) {
+        if isDesktopIconsVisible != desktopIcons { isDesktopIconsVisible = desktopIcons }
+        if isFinderHiddenFilesVisible != hiddenFiles { isFinderHiddenFilesVisible = hiddenFiles }
+        if isDarkModeEnabled != darkMode { isDarkModeEnabled = darkMode }
+        if isLowPowerModeEnabled != lowPower { isLowPowerModeEnabled = lowPower }
     }
 
     func isSwitchVisible(_ id: QuickSwitchID) -> Bool { visibleSwitches.contains(id) }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 import SwiftUI
 
@@ -78,18 +79,20 @@ final class NotchIslandWindowController {
     private let geometryResolver: @MainActor (NSScreen?) -> NotchScreenGeometry
     private let notchCenterResolver: @MainActor (NSScreen) -> CGFloat
     private let reduceMotionProvider: @MainActor () -> Bool
+    private let isApplicationActiveProvider: @MainActor () -> Bool
     private let menuTracker = MixerSurfaceMenuTracker()
     private let frameAnimator = DualWindowFrameAnimator()
 
     private var localKeyMonitor: Any?
     private var notificationObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private var focusDismissalTask: Task<Void, Never>?
-    private var modeChangeRevision: UInt64 = 0
-    private var tabLayoutScheduleRevision: UInt64 = 0
+    private var preCommitObserver: CFRunLoopObserver?
+    private var pendingModeChange: NotchIslandPresentation.Mode?
+    private var hasPendingTabLayoutSchedule = false
     private var tabSelectionListenerToken: UUID?
+    private var appearanceSubscriptions: Set<AnyCancellable> = []
     private var tabTransitionRevision: UInt64 = 0
     private var hasActiveTabTransitionSuspension = false
-    private var hasPendingTabLayoutSync = false
     private var isSessionLocked = false
     private var isShown = false
 
@@ -98,7 +101,8 @@ final class NotchIslandWindowController {
         targetScreenProvider: @escaping @MainActor () -> NSScreen? = { NotchDisplaySelector.targetScreen() },
         geometryResolver: @escaping @MainActor (NSScreen?) -> NotchScreenGeometry = { NotchScreenGeometry.detect(on: $0) },
         notchCenterResolver: @escaping @MainActor (NSScreen) -> CGFloat = { NotchDisplayAnchor.horizontalCenter(on: $0) },
-        reduceMotionProvider: @escaping @MainActor () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+        reduceMotionProvider: @escaping @MainActor () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
+        isApplicationActiveProvider: @escaping @MainActor () -> Bool = { NSApp.isActive }
     ) {
         self.mixer = mixer
         self.visualRefreshCoordinator = mixer.visualRefreshCoordinator
@@ -106,6 +110,7 @@ final class NotchIslandWindowController {
         self.geometryResolver = geometryResolver
         self.notchCenterResolver = notchCenterResolver
         self.reduceMotionProvider = reduceMotionProvider
+        self.isApplicationActiveProvider = isApplicationActiveProvider
 
         presentation = NotchIslandPresentation(geometry: geometryResolver(targetScreenProvider()))
         presentation.updateChannelCount(mixer.visibleChannels.count)
@@ -123,7 +128,10 @@ final class NotchIslandWindowController {
             collectionBehavior: [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle],
             chromeHasShadow: false
         )
-        chromeWindow.contentView = NotchIslandChromeNSView()
+        let chromeView = NotchIslandChromeNSView()
+        chromeView.notchHeight = presentation.geometry.notchHeight
+        chromeView.glassConfig = mixer.pluginRegistry.glassAppearanceConfig
+        chromeWindow.contentView = chromeView
         host = NotchIslandHostingView(rootView: NotchIslandView(mixer: mixer, presentation: presentation), presentation: presentation)
         host.autoresizingMask = [.width, .height]
         window.contentView = host
@@ -141,7 +149,38 @@ final class NotchIslandWindowController {
             guard let self, let mixer else { return }
             let layout = Self.currentTabLayout(for: mixer)
             self.presentation.selectExpandedTab(tabID: layout.tabID, preferredWidth: layout.bodyWidth, preferredHeight: layout.bodyHeight)
+            self.host.scheduleScrollerSuppressionIfNeeded()
         }
+        installAppearanceSync(registry: mixer.pluginRegistry)
+    }
+
+    private func installAppearanceSync(registry: PluginRegistry) {
+        registry.$glassAppearanceConfig
+            .sink { [weak self] config in
+                guard let self, let chrome = self.chromeWindow.contentView as? MixerChromeSilhouetteNSView else { return }
+                chrome.glassConfig = config
+            }
+            .store(in: &appearanceSubscriptions)
+
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    (self?.chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.refreshAppearance()
+                }
+            }
+            .store(in: &appearanceSubscriptions)
+
+        DistributedNotificationCenter.default()
+            .publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    (self?.chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.refreshAppearance()
+                }
+            }
+            .store(in: &appearanceSubscriptions)
     }
 
     var isExpandedOrPeeking: Bool { isShown && presentation.mode != .compact }
@@ -160,6 +199,7 @@ final class NotchIslandWindowController {
         if presentation.mode != .expanded {
             onWillExpand?()
             presentation.expand()
+            flushPendingTransitions()
         } else {
             _ = applyWindowFrame(size: presentation.size(for: .expanded), animated: false)
         }
@@ -174,24 +214,27 @@ final class NotchIslandWindowController {
     func collapse() {
         focusDismissalTask?.cancel()
         focusDismissalTask = nil
-        hasPendingTabLayoutSync = false
+        hasPendingTabLayoutSchedule = false
         guard presentation.mode != .compact else { return }
         presentation.collapse()
     }
 
     func invalidate() {
+        clearPreCommitObserver()
+        pendingModeChange = nil
+        hasPendingTabLayoutSchedule = false
         frameAnimator.cancel(notifyIncomplete: true)
+        host.isWindowMorphing = false
+        presentation.endMorph()
         focusDismissalTask?.cancel()
         focusDismissalTask = nil
-        modeChangeRevision &+= 1
-        tabLayoutScheduleRevision &+= 1
         tabTransitionRevision &+= 1
-        hasPendingTabLayoutSync = false
         endTabTransitionSuspensionIfNeeded()
         if let token = tabSelectionListenerToken {
             mixer?.pluginRegistry.removeTabSelectionListener(token)
             tabSelectionListenerToken = nil
         }
+        appearanceSubscriptions.removeAll()
         mixer?.pluginRegistry.isShowingSettings = false
         orderOutAndDeactivateSurfaces()
         isShown = false
@@ -211,13 +254,14 @@ final class NotchIslandWindowController {
         MixerPerformanceTrace.primaryMouseDown(surface: "notch")
         focusDismissalTask?.cancel()
         focusDismissalTask = nil
-        if MixerSurfaceFocusRecoveryPolicy.requiresRecovery(isApplicationActive: NSApp.isActive, isWindowKey: window.isKeyWindow) {
+        if MixerSurfaceFocusRecoveryPolicy.requiresRecovery(isApplicationActive: isApplicationActiveProvider(), isWindowKey: window.isKeyWindow) {
             MixerSurfaceWindowKit.activateForInteraction(window)
         }
         guard NotchIslandPrimaryClickPolicy.shouldExpand(mode: presentation.mode) else { return }
         onWillExpand?()
         mixer?.pluginRegistry.prepareForCompactExpand()
         presentation.expand()
+        flushPendingTransitions()
     }
 
     private func installKeyboardHandling() {
@@ -255,7 +299,7 @@ final class NotchIslandWindowController {
                 switch NativeMenuRecoveryPolicy.action(
                     isSurfaceVisible: self.window.isVisible,
                     acceptsInteraction: self.presentation.mode == .expanded,
-                    isApplicationActive: NSApp.isActive
+                    isApplicationActive: self.isApplicationActiveProvider()
                 ) {
                 case .rekey: self.window.makeKey()
                 case .dismiss: self.scheduleFocusDismissal()
@@ -315,9 +359,8 @@ final class NotchIslandWindowController {
 
     private func presentationDidChange(to mode: NotchIslandPresentation.Mode) {
         if mode != .expanded { mixer?.pluginRegistry.isShowingSettings = false }
-        tabLayoutScheduleRevision &+= 1
+        hasPendingTabLayoutSchedule = false
         tabTransitionRevision &+= 1
-        hasPendingTabLayoutSync = false
         endTabTransitionSuspensionIfNeeded()
 
         guard isShown else { transitionCoordinator.settle(at: mode); return }
@@ -334,45 +377,69 @@ final class NotchIslandWindowController {
             let accepted = self?.transitionCoordinator.complete(transition) ?? false
             visualRefreshCoordinator.resume(.surfaceTransition)
             MixerPerformanceTrace.endSurfaceTransition(signpost, completed: completed && accepted)
-            guard accepted, let self else { return }
-            let shouldSync = self.hasPendingTabLayoutSync && self.presentation.mode == .expanded
-            self.hasPendingTabLayoutSync = false
-            if shouldSync { self.performTabLayoutTransition() }
+            guard completed, accepted, let self else { return }
+            self.host.isWindowMorphing = false
+            self.presentation.endMorph()
         }
     }
 
     private func schedulePresentationChange(to mode: NotchIslandPresentation.Mode) {
-        modeChangeRevision &+= 1
-        let revision = modeChangeRevision
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.modeChangeRevision == revision else { return }
-                self.presentationDidChange(to: mode)
-            }
-        }
+        pendingModeChange = mode
+        schedulePreCommitFlushIfNeeded()
     }
 
     private func scheduleTabLayoutTransition() {
-        tabLayoutScheduleRevision &+= 1
-        let revision = tabLayoutScheduleRevision
-        DispatchQueue.main.async { [weak self] in
+        hasPendingTabLayoutSchedule = true
+        schedulePreCommitFlushIfNeeded()
+    }
+
+    private func schedulePreCommitFlushIfNeeded() {
+        guard preCommitObserver == nil else { return }
+        let observer = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            false,
+            0
+        ) { [weak self] _, _ in
             MainActor.assumeIsolated {
-                guard let self, self.tabLayoutScheduleRevision == revision else { return }
-                self.performTabLayoutTransition()
+                self?.flushPendingTransitions()
             }
+        }
+        guard let observer else {
+            flushPendingTransitions()
+            return
+        }
+        preCommitObserver = observer
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    private func clearPreCommitObserver() {
+        guard let observer = preCommitObserver else { return }
+        preCommitObserver = nil
+        CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+        CFRunLoopObserverInvalidate(observer)
+    }
+
+    private func flushPendingTransitions() {
+        clearPreCommitObserver()
+        let nextMode = pendingModeChange
+        pendingModeChange = nil
+        let shouldRunTabLayout = hasPendingTabLayoutSchedule
+        hasPendingTabLayoutSchedule = false
+
+        if let nextMode {
+            presentationDidChange(to: nextMode)
+        } else if shouldRunTabLayout {
+            performTabLayoutTransition()
         }
     }
 
     private func performTabLayoutTransition() {
-        guard isShown, presentation.mode == .expanded else {
-            hasPendingTabLayoutSync = false
+        guard isShown, presentation.mode == .expanded else { return }
+        if transitionCoordinator.phase.isTransitioning,
+           transitionCoordinator.phase.targetMode != .expanded {
             return
         }
-        if transitionCoordinator.phase.isTransitioning {
-            hasPendingTabLayoutSync = true
-            return
-        }
-        hasPendingTabLayoutSync = false
 
         tabTransitionRevision &+= 1
         let revision = tabTransitionRevision
@@ -391,6 +458,10 @@ final class NotchIslandWindowController {
             guard self.tabTransitionRevision == revision else {
                 MixerPerformanceTrace.endSurfaceTransition(signpost, completed: false)
                 return
+            }
+            if completed {
+                self.host.isWindowMorphing = false
+                self.presentation.endMorph()
             }
             self.endTabTransitionSuspensionIfNeeded()
             MixerPerformanceTrace.endSurfaceTransition(signpost, completed: completed)
@@ -427,7 +498,7 @@ final class NotchIslandWindowController {
                   NotchIslandFocusDismissalPolicy.shouldCollapse(
                       isExpanded: self.presentation.mode == .expanded,
                       isMenuTracking: self.menuTracker.isTracking,
-                      isApplicationActive: NSApp.isActive
+                      isApplicationActive: self.isApplicationActiveProvider()
                   ) else { return }
             self.presentation.collapse()
             self.focusDismissalTask = nil
@@ -460,11 +531,13 @@ final class NotchIslandWindowController {
                 chromeWindowVisible: chromeWindow.isVisible,
                 reduceMotion: reduceMotionProvider()
             ) {
+                host.isWindowMorphing = true
+                presentation.beginMorph(targetContentSize: contentTargetFrame.size)
                 let startChromeSize = chromeWindow.frame.size
                 frameAnimator.start(
                     hostWindow: chromeWindow,
                     from: startChromeSize,
-                    to: size,
+                    to: chromeTargetFrame.size,
                     duration: NotchIslandMotionPolicy.duration,
                     kind: transitionKind,
                     onStep: { [weak self] stepSize in
@@ -486,11 +559,15 @@ final class NotchIslandWindowController {
                 )
             } else {
                 frameAnimator.cancel(notifyIncomplete: true)
+                host.isWindowMorphing = false
+                presentation.endMorph()
                 commitPairedFrames(chromeFrame: chromeTargetFrame, contentFrame: contentTargetFrame, reorderChrome: true)
                 completion?(true)
             }
         } else {
             frameAnimator.cancel(notifyIncomplete: true)
+            host.isWindowMorphing = false
+            presentation.endMorph()
             (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.syncForCurrentBounds()
             completion?(true)
         }
@@ -544,6 +621,7 @@ final class NotchIslandWindowController {
         }
         let geometry = geometryResolver(screen)
         presentation.updateGeometry(geometry)
+        (chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.notchHeight = geometry.notchHeight
         guard NotchIslandVisibility.shouldShow(geometry: geometry, isSessionLocked: isSessionLocked) else {
             orderOutAndDeactivateSurfaces()
             return nil
@@ -552,6 +630,9 @@ final class NotchIslandWindowController {
     }
 
     private func orderOutAndDeactivateSurfaces() {
+        frameAnimator.cancel(notifyIncomplete: true)
+        host.isWindowMorphing = false
+        presentation.endMorph()
         mixer?.pluginRegistry.setSurface(.notchExpanded, active: false)
         mixer?.pluginRegistry.setSurface(.notchCompact, active: false)
         window.orderOut(nil)

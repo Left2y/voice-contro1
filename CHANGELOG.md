@@ -1,6 +1,37 @@
 # 版本记录
 
-本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.3 (Build 43)**。
+本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.4 (Build 44)**。
+
+## 0.7.4 (Build 44)
+
+新增基于 GitHub Releases 的安全在线更新系统、独立桌面「控制中心」GUI 窗口、Apple 原生液态玻璃外观调节工作室，以及 Now Playing / 音频通道稳定性与界面细节全面升级：
+
+### 新功能与核心改进
+- **GitHub Releases 在线更新系统（`AppUpdateManager`）**：
+  - 零三方依赖直连 `Left2y/voice-contro1` GitHub Releases API（支持 24 小时启动自动检查、Pre-release 通道开关、跳过版本与 API 限流处理）；
+  - 严格安全链：HTTPS GitHub 官方域名及重定向逐跳校验、流式 `CryptoKit.SHA256` 校验（读取 Asset 原生摘要或 `SHA256SUMS.txt`）、`.zip`/`ditto` 与 `.dmg`/`hdiutil` 解包归一化、`CFBundleIdentifier` 与非降级版本核验以及 `/usr/bin/codesign --verify --deep --strict` 验签；
+  - 支持可写安装路径下的后台原子原地替换与自动重启（含 `trap '' HUP` 与失败回滚），以及 `/Volumes/` 等不可写运行目录下的 `~/Downloads` 访达定位回退；
+  - 新增通用 Release 打包脚本（`scripts/package-release.sh`、`make release-assets`）与标签触发发布工作流（`.github/workflows/release.yml`）。
+- **独立桌面控制中心窗口（`ControlCenterWindowController` / `ControlCenterMainView`）**：
+  - 提供独立 860×600 桌面管理界面，集成「分应用混音 / AI 编码 / 系统监控 / 快捷开关 / 清洁助手」5 大插件视图、「外观与液态玻璃」调节工作室、「插件与刘海槽位」与「软件更新」工作区；
+  - 状态栏右键菜单与刘海面板头部设置页直接联动控制中心，窗口关闭/最小化时严格暂停隐藏态 30 Hz 刷新。
+- **Apple 原生液态玻璃外观调节工作室与刘海视效升级**：
+  - 支持原生 `NSGlassEffectView` 材质选项（`Clear` / `Regular` / `Classic`）、浅色/深色/自动外观、5 档系统 Tint 色彩与连续模糊度 / 通透度 / 深色遮罩滑杆与一键重置；
+  - 完善刘海物理黑区遮罩融合与透明边缘渐变过渡，在保持双窗输入架构、零点击穿透回归的同时提升通透质感。
+- **QQ 音乐等第三方播放器 Now Playing 增强与音频引擎加固**：
+  - 增强 `SystemAccessibilityMediaPlayerBridge` 对播放器底部控制栏及 Dock 命中区域的曲目提取能力；
+  - 加固 `HALAudioTopologyMonitor`、`NMAudioChannelEngine`、`MixerDSP` 及各插件存储的边界检查与并发恢复逻辑。
+
+### 深度 CI 流水线与验证产物
+- **本地 7 阶段深度 CI（`scripts/ci-deep.sh`）全通过**：
+  - Stage 1 静态崩溃模式与隐私门禁通过（0 处禁用模式、0 本地路径泄露）；
+  - Stage 2 全量 Debug 测试 **326 项执行（4 项按环境条件跳过、0 失败、0 源码告警）**；
+  - Stage 3 **AddressSanitizer + UndefinedBehaviorSanitizer**：**326 项执行（4 项跳过、0 失败、0 源码告警）**；
+  - Stage 4 **ThreadSanitizer**：**111 项执行（含 `AppUpdateManagerTests`、`DeepStabilityStressTests`、`PluginCoreTests`，0 失败、0 源码告警）**；
+  - Stage 5 Release `xcodebuild analyze` 静态分析 **0 源码告警**；
+  - Stage 6 **通用二进制（`arm64` + `x86_64`）**：`Voice Contro1 0.7.4 (Build 44)` 严格签名、系统动态库依赖审计与 DMG 校验通过；Stage 7 本地 15 秒冷启动无新增崩溃报告且系统音量保持不变。
+  - `Voice.Contro1-0.7.4-build44.dmg`（`8.0M`）：SHA-256 `cee043c78c0df94615378a063e1716a5c165b0909640e7e167c634f74b789709`
+  - `Voice.Contro1-0.7.4-build44.zip`（`7.9M`）：SHA-256 `f67062f2a06dc1ba702a16df9e6336cb33c14068e76d19587beaa3ad5b431d4e`
 
 ## 0.7.3 (Build 43)
 

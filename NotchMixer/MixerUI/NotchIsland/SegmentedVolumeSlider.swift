@@ -149,7 +149,7 @@ private struct LiveSegmentedVolumeTrack: View {
     }
 }
 
-private struct SegmentedVolumeTrack: View, @MainActor Animatable {
+fileprivate struct SegmentedVolumeTrack: View {
     var value: Float
     let waveformSamples: [CGFloat]
     let scrollProgress: CGFloat
@@ -271,7 +271,7 @@ private struct SegmentedVolumeTrack: View, @MainActor Animatable {
     }
 }
 
-private struct SegmentedVolumeThumb: View, @MainActor Animatable {
+fileprivate struct SegmentedVolumeThumb: View {
     var value: Float
     let isDragging: Bool
     let isHovering: Bool
@@ -319,6 +319,14 @@ private struct SegmentedVolumeThumb: View, @MainActor Animatable {
         #endif
     }
 }
+
+#if compiler(>=6.2)
+extension SegmentedVolumeTrack: @MainActor Animatable {}
+extension SegmentedVolumeThumb: @MainActor Animatable {}
+#else
+extension SegmentedVolumeTrack: @preconcurrency Animatable {}
+extension SegmentedVolumeThumb: @preconcurrency Animatable {}
+#endif
 
 enum SegmentedVolumeTrackDrawing {
     static let controlHeight: CGFloat = 30

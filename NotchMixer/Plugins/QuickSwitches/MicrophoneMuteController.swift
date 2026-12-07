@@ -242,6 +242,9 @@ final class MicrophoneMuteController: ObservableObject {
     private let defaults: UserDefaults
     private var savedPreMuteVolumeByDeviceUID: [String: Float]
     private var isObserving = false
+    private var refreshTask: Task<Void, Never>?
+
+    var usesLiveHALBackend: Bool { backend is HALMicrophoneMuteBackend }
 
     init(backend: any MicrophoneMuteBackend = HALMicrophoneMuteBackend(), defaults: UserDefaults = .standard) {
         self.backend = backend
@@ -253,42 +256,95 @@ final class MicrophoneMuteController: ObservableObject {
     deinit { backend.stopObserving() }
 
     func start() {
-        refresh()
+        if usesLiveHALBackend {
+            scheduleRefreshAsync()
+        } else {
+            refresh()
+        }
         guard !isObserving else { return }
         isObserving = true
         backend.startObserving { [weak self] in
-            Task { @MainActor [weak self] in self?.refresh() }
+            Task { @MainActor [weak self] in self?.scheduleRefreshAsync() }
         }
     }
 
     func stop() {
+        refreshTask?.cancel(); refreshTask = nil
         guard isObserving else { return }
         isObserving = false
         backend.stopObserving()
     }
 
+    func scheduleRefreshAsync() {
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor [weak self] in
+            await self?.refreshAsync()
+        }
+    }
+
+    func refreshAsync() async {
+        let backend = self.backend
+        let result = await Task.detached(priority: .utility) { () -> (device: InputDeviceDescriptor?, hardwareMuted: Bool?, scalarVolume: Float?, error: String?) in
+            guard let device = backend.defaultInputDevice() else {
+                return (nil, nil, nil, nil)
+            }
+            do {
+                if device.supportsHardwareMute {
+                    return (device, try backend.readMute(deviceID: device.id), nil, nil)
+                } else if device.supportsScalarVolume {
+                    return (device, nil, try backend.readScalarVolume(deviceID: device.id), nil)
+                } else {
+                    return (device, nil, nil, MicrophoneMuteError.controlUnsupported(deviceName: device.name).localizedDescription)
+                }
+            } catch {
+                return (device, nil, nil, error.localizedDescription)
+            }
+        }.value
+        guard !Task.isCancelled else { return }
+        applyRefreshedResult(device: result.device, hardwareMuted: result.hardwareMuted, scalarVolume: result.scalarVolume, error: result.error)
+    }
+
     func refresh() {
         guard let device = backend.defaultInputDevice() else {
+            applyRefreshedResult(device: nil, hardwareMuted: nil, scalarVolume: nil, error: nil)
+            return
+        }
+        do {
+            if device.supportsHardwareMute {
+                applyRefreshedResult(device: device, hardwareMuted: try backend.readMute(deviceID: device.id), scalarVolume: nil, error: nil)
+            } else if device.supportsScalarVolume {
+                applyRefreshedResult(device: device, hardwareMuted: nil, scalarVolume: try backend.readScalarVolume(deviceID: device.id), error: nil)
+            } else {
+                applyRefreshedResult(device: device, hardwareMuted: nil, scalarVolume: nil, error: MicrophoneMuteError.controlUnsupported(deviceName: device.name).localizedDescription)
+            }
+        } catch {
+            applyRefreshedResult(device: device, hardwareMuted: nil, scalarVolume: nil, error: error.localizedDescription)
+        }
+    }
+
+    private func applyRefreshedResult(device: InputDeviceDescriptor?, hardwareMuted: Bool?, scalarVolume: Float?, error: String?) {
+        guard let device else {
             applyUnavailable(name: "无输入设备", uid: nil, error: nil)
             return
         }
-        deviceName = device.name; deviceUID = device.uid
-        do {
-            if device.supportsHardwareMute {
-                let muted = try backend.readMute(deviceID: device.id)
-                isAvailable = true; usesVolumeFallback = false; lastError = nil
-                updateMutedState(muted)
-            } else if device.supportsScalarVolume {
-                let vol = try backend.readScalarVolume(deviceID: device.id)
-                let muted = vol <= 0.001
-                if !muted { savePreMuteVolume(vol, forUID: device.uid) }
-                isAvailable = true; usesVolumeFallback = true; lastError = nil
-                updateMutedState(muted)
-            } else {
-                applyUnavailable(name: device.name, uid: device.uid, error: MicrophoneMuteError.controlUnsupported(deviceName: device.name).localizedDescription)
-            }
-        } catch {
-            applyUnavailable(name: device.name, uid: device.uid, error: error.localizedDescription)
+        if deviceName != device.name { deviceName = device.name }
+        if deviceUID != device.uid { deviceUID = device.uid }
+        if let error {
+            applyUnavailable(name: device.name, uid: device.uid, error: error)
+            return
+        }
+        if let hardwareMuted {
+            if !isAvailable { isAvailable = true }
+            if usesVolumeFallback { usesVolumeFallback = false }
+            if lastError != nil { lastError = nil }
+            updateMutedState(hardwareMuted)
+        } else if let scalarVolume {
+            let muted = scalarVolume <= 0.001
+            if !muted { savePreMuteVolume(scalarVolume, forUID: device.uid) }
+            if !isAvailable { isAvailable = true }
+            if !usesVolumeFallback { usesVolumeFallback = true }
+            if lastError != nil { lastError = nil }
+            updateMutedState(muted)
         }
     }
 
@@ -333,7 +389,11 @@ final class MicrophoneMuteController: ObservableObject {
     }
 
     private func applyUnavailable(name: String, uid: String?, error: String?) {
-        deviceName = name; deviceUID = uid; isAvailable = false; usesVolumeFallback = false; lastError = error
+        if deviceName != name { deviceName = name }
+        if deviceUID != uid { deviceUID = uid }
+        if isAvailable { isAvailable = false }
+        if usesVolumeFallback { usesVolumeFallback = false }
+        if lastError != error { lastError = error }
         updateMutedState(false)
     }
 

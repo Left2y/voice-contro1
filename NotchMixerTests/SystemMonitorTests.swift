@@ -1025,6 +1025,33 @@ final class SystemMonitorTests: XCTestCase {
         reloaded.stop()
     }
 
+    @MainActor
+    func testSystemMonitorStoreDefersFullSamplePastTransitionSettleWhileKeepingTimerActive() async throws {
+        let suiteName = "SystemMonitorTests.TabSettle.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sampler = CountingSystemTelemetrySampler()
+        let store = SystemMonitorStore(
+            sampler: sampler,
+            defaults: defaults,
+            transitionSettleDelay: .milliseconds(80)
+        )
+        defer { store.stop() }
+
+        store.setActive(isVisible: true, isSelectedTab: true)
+        XCTAssertTrue(store.isTimerRunning)
+        let immediateCount = await sampler.sampleAllCallCount
+        XCTAssertEqual(immediateCount, 0, "Full telemetry sample should defer past the surface transition settle window")
+
+        for _ in 0..<40 {
+            if await sampler.sampleAllCallCount > 0 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let settledCount = await sampler.sampleAllCallCount
+        XCTAssertEqual(settledCount, 1)
+    }
+
     // MARK: - Helpers
 
     private func makePowerSnapshot(
@@ -1220,6 +1247,28 @@ private actor RichPowerMockSampler: SystemTelemetrySampling {
                 totalProcessCount: 6
             ),
             thermal: ThermalSnapshot(socCelsius: 48.5, gpuUsagePercent: 19.0, batteryCelsius: 31.9)
+        )
+    }
+
+    func quit(app: AggregatedAppUsage, force: Bool) async -> Result<Int, ProcessTerminationError> {
+        .success(1)
+    }
+}
+
+private actor CountingSystemTelemetrySampler: SystemTelemetrySampling {
+    private(set) var sampleAllCallCount = 0
+
+    func sampleAll(sortMode: ProcessSortMode, enableThermalProbe: Bool) async -> SystemMonitorSnapshot {
+        sampleAllCallCount += 1
+        return SystemMonitorSnapshot(
+            timestamp: Date(),
+            cpu: .empty,
+            memory: .empty,
+            network: .empty,
+            power: .empty,
+            peripherals: [],
+            processes: .empty,
+            thermal: .unavailable
         )
     }
 

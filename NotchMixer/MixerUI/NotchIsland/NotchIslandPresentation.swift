@@ -18,6 +18,8 @@ final class NotchIslandPresentation: ObservableObject {
     @Published private(set) var geometry: NotchScreenGeometry
     @Published private(set) var channelCount = 0
     @Published private(set) var expandedTabID: String = AudioMixerPlugin.pluginID
+    @Published private(set) var isMorphing = false
+    @Published private(set) var targetContentSize: CGSize?
 
     var onModeChange: ((Mode) -> Void)?
     var onExpandedTabLayoutChange: (() -> Void)?
@@ -207,6 +209,28 @@ final class NotchIslandPresentation: ObservableObject {
     private static func normalizedExpandedBodyHeight(_ height: CGFloat) -> CGFloat {
         guard height.isFinite else { return 340 }
         return min(max(ceil(height), 240), 660)
+    }
+
+    func beginMorph(targetContentSize: CGSize) {
+        let sanitized = CGSize(
+            width: targetContentSize.width.isFinite ? max(targetContentSize.width, 0) : 0,
+            height: targetContentSize.height.isFinite ? max(targetContentSize.height, 0) : 0
+        )
+        if self.targetContentSize != sanitized {
+            self.targetContentSize = sanitized
+        }
+        if !isMorphing {
+            isMorphing = true
+        }
+    }
+
+    func endMorph() {
+        if targetContentSize != nil {
+            targetContentSize = nil
+        }
+        if isMorphing {
+            isMorphing = false
+        }
     }
 
     private func setMode(_ newMode: Mode) {

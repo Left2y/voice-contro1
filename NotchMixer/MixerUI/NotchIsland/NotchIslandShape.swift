@@ -8,6 +8,13 @@ import SwiftUI
 /// `topCurl` on each side so this flare never reduces the usable body width.
 struct NotchIslandShape: InsettableShape {
     static let topCurl: CGFloat = 7
+    private static let continuousExtent: CGFloat = 1.5286649465560913
+    private static let continuousC1: CGFloat = 1.0884900093078613
+    private static let continuousC2: CGFloat = 0.8684070110321045
+    private static let continuousP1Short: CGFloat = 0.07491140067577362
+    private static let continuousP1Long: CGFloat = 0.6314939856529236
+    private static let continuousMidShort: CGFloat = 0.16906000673770905
+    private static let continuousMidLong: CGFloat = 0.3728240132331848
 
     var inset: CGFloat = 0
 
@@ -18,45 +25,82 @@ struct NotchIslandShape: InsettableShape {
         let topCurl = min(Self.topCurl, bounds.width / 4, bounds.height / 2)
         let leftBodyEdge = bounds.minX + topCurl
         let rightBodyEdge = bounds.maxX - topCurl
-        let bottomCornerRadius = Self.bottomCornerRadius(in: bounds)
-        let bodyRect = CGRect(
-            x: leftBodyEdge,
-            y: bounds.minY,
-            width: rightBodyEdge - leftBodyEdge,
-            height: bounds.height
+        let bodyWidth = max(rightBodyEdge - leftBodyEdge, 0)
+        let r = Self.bottomCornerRadius(in: bounds)
+        let maxSquircleR = min(
+            bodyWidth / (2 * Self.continuousExtent),
+            max(bounds.height - topCurl, 0) / Self.continuousExtent
         )
-        let bodyCorners = RectangleCornerRadii(
-            topLeading: 0,
-            bottomLeading: bottomCornerRadius,
-            bottomTrailing: bottomCornerRadius,
-            topTrailing: 0
-        )
+        let sr = min(r, max(maxSquircleR, 0))
 
-        // Let SwiftUI generate Apple's native continuous bottom corners. Each
-        // corner uses a multi-segment curvature ramp instead of a circular arc.
-        var path = UnevenRoundedRectangle(
-            cornerRadii: bodyCorners,
-            style: .continuous
-        )
-        .path(in: bodyRect)
-
-        // Add the hardware-style top flare as an overlapping cap. Keeping it
-        // separate preserves the native continuous-corner path at the bottom.
-        var topFlare = Path()
-        topFlare.move(to: CGPoint(x: bounds.minX, y: bounds.minY))
-        topFlare.addLine(to: CGPoint(x: bounds.maxX, y: bounds.minY))
-        topFlare.addQuadCurve(
+        // Trace one continuous closed contour across the outward top bezel flare,
+        // vertical sides, and G2-continuous squircle bottom corners with no internal seams.
+        var path = Path()
+        path.move(to: CGPoint(x: bounds.minX, y: bounds.minY))
+        path.addLine(to: CGPoint(x: bounds.maxX, y: bounds.minY))
+        path.addQuadCurve(
             to: CGPoint(x: rightBodyEdge, y: bounds.minY + topCurl),
             control: CGPoint(x: rightBodyEdge, y: bounds.minY)
         )
-        topFlare.addLine(to: CGPoint(x: leftBodyEdge, y: bounds.minY + topCurl))
-        topFlare.addQuadCurve(
+        if sr > 0.5 {
+            let extent = sr * Self.continuousExtent
+            path.addLine(to: CGPoint(x: rightBodyEdge, y: bounds.maxY - extent))
+            Self.appendContinuousCorner(
+                to: &path,
+                corner: CGPoint(x: rightBodyEdge, y: bounds.maxY),
+                incoming: CGVector(dx: 0, dy: -1),
+                outgoing: CGVector(dx: -1, dy: 0),
+                radius: sr
+            )
+            path.addLine(to: CGPoint(x: leftBodyEdge + extent, y: bounds.maxY))
+            Self.appendContinuousCorner(
+                to: &path,
+                corner: CGPoint(x: leftBodyEdge, y: bounds.maxY),
+                incoming: CGVector(dx: 1, dy: 0),
+                outgoing: CGVector(dx: 0, dy: -1),
+                radius: sr
+            )
+        } else {
+            path.addLine(to: CGPoint(x: rightBodyEdge, y: bounds.maxY))
+            path.addLine(to: CGPoint(x: leftBodyEdge, y: bounds.maxY))
+        }
+        path.addLine(to: CGPoint(x: leftBodyEdge, y: bounds.minY + topCurl))
+        path.addQuadCurve(
             to: CGPoint(x: bounds.minX, y: bounds.minY),
             control: CGPoint(x: leftBodyEdge, y: bounds.minY)
         )
-        topFlare.closeSubpath()
-        path.addPath(topFlare)
+        path.closeSubpath()
         return path
+    }
+
+    private static func appendContinuousCorner(
+        to path: inout Path,
+        corner: CGPoint,
+        incoming: CGVector,
+        outgoing: CGVector,
+        radius: CGFloat
+    ) {
+        func pt(_ u: CGFloat, _ v: CGFloat) -> CGPoint {
+            CGPoint(
+                x: corner.x + (incoming.dx * v + outgoing.dx * u) * radius,
+                y: corner.y + (incoming.dy * v + outgoing.dy * u) * radius
+            )
+        }
+        path.addCurve(
+            to: pt(continuousP1Short, continuousP1Long),
+            control1: pt(0, continuousC1),
+            control2: pt(0, continuousC2)
+        )
+        path.addCurve(
+            to: pt(continuousP1Long, continuousP1Short),
+            control1: pt(continuousMidShort, continuousMidLong),
+            control2: pt(continuousMidLong, continuousMidShort)
+        )
+        path.addCurve(
+            to: pt(continuousExtent, 0),
+            control1: pt(continuousC2, 0),
+            control2: pt(continuousC1, 0)
+        )
     }
 
     func inset(by amount: CGFloat) -> NotchIslandShape {

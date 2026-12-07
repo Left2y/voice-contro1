@@ -1,4 +1,5 @@
 import CoreAudio
+import os
 import XCTest
 @testable import NotchMixer
 
@@ -356,6 +357,504 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(store.saved["com.example.other"]?.volume ?? -1, 0.80, accuracy: 0.001)
     }
 
+    func testTopologyMonitorIgnoresOwnedAggregateAndSeparatesAvailableDevices() {
+        XCTAssertTrue(
+            HALAudioOutputDevice.isOwnedAggregateDevice(
+                uid: "com.cyleft.NotchMixer.graph.1234",
+                name: "Any"
+            )
+        )
+        XCTAssertTrue(
+            HALAudioOutputDevice.isOwnedAggregateDevice(
+                uid: "other-uid",
+                name: HALAudioOutputDevice.ownedGraphDeviceName
+            )
+        )
+        XCTAssertFalse(
+            HALAudioOutputDevice.isOwnedAggregateDevice(
+                uid: "BuiltInSpeakerDevice",
+                name: "MacBook Pro扬声器"
+            )
+        )
+
+        let baseline = HALAudioTopologyMonitor.TopologySnapshot(
+            defaultOutputDeviceID: 10,
+            defaultOutputDeviceUID: "built-in",
+            isDefaultDeviceAlive: true,
+            nominalSampleRate: 48_000,
+            outputChannelCounts: [2],
+            externalOutputDeviceIDs: [10]
+        )
+
+        // Identical snapshot (e.g. owned aggregate device added/removed and filtered out) -> no event.
+        XCTAssertNil(
+            HALAudioTopologyMonitor.evaluateChange(
+                previous: baseline,
+                current: baseline,
+                serviceRestarted: false
+            )
+        )
+
+        // Non-default external device added -> only availableDevicesChanged, no rebuild.
+        let addedExternal = HALAudioTopologyMonitor.TopologySnapshot(
+            defaultOutputDeviceID: 10,
+            defaultOutputDeviceUID: "built-in",
+            isDefaultDeviceAlive: true,
+            nominalSampleRate: 48_000,
+            outputChannelCounts: [2],
+            externalOutputDeviceIDs: [10, 20]
+        )
+        XCTAssertEqual(
+            HALAudioTopologyMonitor.evaluateChange(
+                previous: baseline,
+                current: addedExternal,
+                serviceRestarted: false
+            ),
+            .availableDevicesChanged
+        )
+
+        // Sample rate / default device change -> outputTopologyChanged.
+        let rateChanged = HALAudioTopologyMonitor.TopologySnapshot(
+            defaultOutputDeviceID: 10,
+            defaultOutputDeviceUID: "built-in",
+            isDefaultDeviceAlive: true,
+            nominalSampleRate: 44_100,
+            outputChannelCounts: [2],
+            externalOutputDeviceIDs: [10, 20]
+        )
+        XCTAssertEqual(
+            HALAudioTopologyMonitor.evaluateChange(
+                previous: addedExternal,
+                current: rateChanged,
+                serviceRestarted: false
+            ),
+            .outputTopologyChanged
+        )
+
+        XCTAssertEqual(
+            HALAudioTopologyMonitor.evaluateChange(
+                previous: baseline,
+                current: baseline,
+                serviceRestarted: true
+            ),
+            .serviceRestarted
+        )
+    }
+
+    func testUnityControlNeverActivatesTapAndReleasesActiveTapBackToNative() async throws {
+        let chMusic = AppChannelSnapshot(
+            id: "com.example.music",
+            bundleID: "com.example.music",
+            displayName: "QQ 音乐",
+            processObjectIDs: [300],
+            processIDs: [3_000],
+            isRunningOutput: true
+        )
+        let discovery = MutableAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 300,
+                processID: 3_000,
+                bundleID: "com.example.music",
+                displayName: "QQ 音乐",
+                isRunningOutput: true
+            )
+        ])
+        let store = CapturingMixerSettingsStore()
+        let graph = MockAudioGraph()
+        let model = AppModel(
+            discovery: discovery,
+            settingsStore: store,
+            startsMonitoring: false,
+            restoresStoredChannels: false,
+            audioGraph: graph,
+            recoveryBackoff: { _ in .milliseconds(5) }
+        )
+
+        // Unity gain unmuted must never create a CoreAudio tap.
+        model.setVolume(1.0, for: chMusic)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(graph.addChannelCallCount, 0)
+        XCTAssertEqual(model.control(for: chMusic).health, .native)
+        XCTAssertFalse(model.hasControlledChannels)
+        try await waitUntil { store.saved["com.example.music"]?.isEnabled == false }
+
+        // Toggling mute on and off at 100% activates during mute, then cleanly releases back to native.
+        model.toggleMute(for: chMusic)
+        try await waitUntil { model.control(for: chMusic).health == .active }
+        XCTAssertEqual(graph.addChannelCallCount, 1)
+
+        model.toggleMute(for: chMusic)
+        try await waitUntil { graph.removeChannelCallCount == 1 }
+        XCTAssertEqual(model.control(for: chMusic).health, .native)
+        XCTAssertFalse(model.hasControlledChannels)
+        XCTAssertEqual(model.activeChannelCount, 0)
+        try await waitUntil { store.saved["com.example.music"]?.isEnabled == false }
+
+        // Dragging down activates, dragging through 100% mid-gesture keeps tap smooth, ending at 100% releases cleanly.
+        model.beginVolumeInteraction(for: chMusic)
+        model.setVolume(0.55, for: chMusic)
+        try await waitUntil { model.control(for: chMusic).health == .active }
+        XCTAssertEqual(graph.addChannelCallCount, 2)
+
+        model.setVolume(1.0, for: chMusic)
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(graph.removeChannelCallCount, 1, "Mid-drag sweep to 100% must not tear down the tap before interaction ends")
+
+        model.volumeInteractionEnded(for: chMusic)
+        try await waitUntil { graph.removeChannelCallCount == 2 }
+        XCTAssertEqual(model.control(for: chMusic).health, .native)
+        XCTAssertFalse(model.hasControlledChannels)
+        XCTAssertEqual(store.saved["com.example.music"]?.isEnabled, false)
+    }
+
+    func testLegacyEnabledUnitySettingDoesNotAutoTapAndNormalizesDisabled() async throws {
+        let discovery = MutableAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 301,
+                processID: 3_001,
+                bundleID: "com.tencent.QQMusicMac",
+                displayName: "QQ 音乐",
+                isRunningOutput: true
+            ),
+            AudioProcessSnapshot(
+                objectID: 302,
+                processID: 3_002,
+                bundleID: "com.alma.app",
+                displayName: "Alma",
+                isRunningOutput: true
+            )
+        ])
+        let store = CapturingMixerSettingsStore(initial: [
+            "com.tencent.QQMusicMac": StoredMixerSetting(volume: 1.0, isMuted: false, isEnabled: true),
+            "com.alma.app": StoredMixerSetting(volume: 1.0, isMuted: false, isEnabled: true)
+        ])
+        let graph = MockAudioGraph()
+        let model = AppModel(
+            discovery: discovery,
+            settingsStore: store,
+            startsMonitoring: false,
+            restoresStoredChannels: true,
+            audioGraph: graph,
+            recoveryBackoff: { _ in .milliseconds(5) }
+        )
+
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(graph.addChannelCallCount, 0)
+        XCTAssertFalse(model.hasControlledChannels)
+        XCTAssertEqual(model.activeChannelCount, 0)
+        for ch in model.visibleChannels {
+            XCTAssertEqual(model.control(for: ch).health, .native)
+        }
+        try await waitUntil {
+            store.saved["com.tencent.QQMusicMac"]?.isEnabled == false
+                && store.saved["com.alma.app"]?.isEnabled == false
+        }
+    }
+
+    func testAvailableDeviceChangeRefreshesMenuWithoutRebuildingActiveAudio() async throws {
+        let speaker = HALAudioOutputDevice.Snapshot(
+            objectID: 101,
+            uid: "built-in",
+            name: "MacBook Pro扬声器",
+            isDefault: true,
+            kind: .laptop
+        )
+        let usb = HALAudioOutputDevice.Snapshot(
+            objectID: 202,
+            uid: "usb-dac",
+            name: "USB DAC",
+            isDefault: false,
+            kind: .speaker
+        )
+        let outputDevices = RecordingAudioOutputDeviceManager(devices: [speaker], currentUID: speaker.uid)
+        let discovery = MutableAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 305,
+                processID: 3_005,
+                bundleID: "com.example.music",
+                displayName: "Music",
+                isRunningOutput: true
+            )
+        ])
+        let topology = MockAudioTopologyMonitor()
+        let graph = MockAudioGraph()
+        let model = AppModel(
+            discovery: discovery,
+            topologyMonitor: topology,
+            outputDevices: outputDevices,
+            settingsStore: CapturingMixerSettingsStore(),
+            startsMonitoring: true,
+            restoresStoredChannels: true,
+            audioGraph: graph,
+            recoveryBackoff: { _ in .milliseconds(5) }
+        )
+        defer { model.stopAllAudioPreservingPreferences() }
+
+        let ch = try XCTUnwrap(model.visibleChannels.first)
+        model.setVolume(0.45, for: ch)
+        try await waitUntil { model.control(for: ch).health == .active }
+
+        outputDevices.setDevices([speaker, usb], currentUID: speaker.uid)
+        topology.emit(.availableDevicesChanged)
+        try await waitUntil { model.availableOutputDevices.count == 2 }
+        XCTAssertEqual(graph.stopAllCallCount, 0)
+        XCTAssertEqual(graph.removeChannelCallCount, 0)
+        XCTAssertEqual(model.control(for: ch).health, .active)
+
+        topology.emit(.outputTopologyChanged)
+        try await waitUntil { graph.stopAllCallCount == 1 && graph.addChannelCallCount == 2 && model.control(for: ch).health == .active }
+    }
+
+    func testIdleHelperProcessChangeDoesNotRebuildActiveChannel() async throws {
+        let discovery = MutableAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 401,
+                processID: 4_001,
+                bundleID: "com.tencent.QQMusicMac",
+                displayName: "QQ 音乐",
+                isRunningOutput: true
+            )
+        ])
+        let graph = MockAudioGraph()
+        let model = AppModel(
+            discovery: discovery,
+            settingsStore: CapturingMixerSettingsStore(),
+            startsMonitoring: false,
+            restoresStoredChannels: true,
+            audioGraph: graph,
+            recoveryBackoff: { _ in .milliseconds(5) }
+        )
+        let ch = try XCTUnwrap(model.visibleChannels.first)
+        model.setVolume(0.6, for: ch)
+        try await waitUntil { model.control(for: ch).health == .active }
+
+        // Adding an idle helper (isRunningOutput == false) must not interrupt active audio.
+        discovery.processes = [
+            AudioProcessSnapshot(
+                objectID: 401,
+                processID: 4_001,
+                bundleID: "com.tencent.QQMusicMac",
+                displayName: "QQ 音乐",
+                isRunningOutput: true
+            ),
+            AudioProcessSnapshot(
+                objectID: 402,
+                processID: 4_002,
+                bundleID: "com.tencent.QQMusicMac",
+                displayName: "QQ 音乐 Helper",
+                isRunningOutput: false
+            )
+        ]
+        model.refresh()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(graph.addChannelCallCount, 1)
+        XCTAssertEqual(graph.removeChannelCallCount, 0)
+        XCTAssertEqual(model.control(for: ch).health, .active)
+
+        // When a brand-new running output process appears, rebuild once to include it.
+        discovery.processes = [
+            AudioProcessSnapshot(
+                objectID: 401,
+                processID: 4_001,
+                bundleID: "com.tencent.QQMusicMac",
+                displayName: "QQ 音乐",
+                isRunningOutput: false
+            ),
+            AudioProcessSnapshot(
+                objectID: 402,
+                processID: 4_002,
+                bundleID: "com.tencent.QQMusicMac",
+                displayName: "QQ 音乐 Helper",
+                isRunningOutput: true
+            )
+        ]
+        model.refresh()
+        try await waitUntil { graph.addChannelCallCount == 2 && model.control(for: ch).health == .active }
+        XCTAssertEqual(graph.removeChannelCallCount, 1)
+    }
+
+    func testWatchdogIgnoresEmptyBuffersAndTripsCircuitBreakerToNativeOnRepeatedStall() async throws {
+        let discovery = MutableAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 501,
+                processID: 5_001,
+                bundleID: "com.example.player",
+                displayName: "Player",
+                isRunningOutput: true
+            )
+        ])
+        let store = CapturingMixerSettingsStore()
+        let graph = MockAudioGraph()
+        let model = AppModel(
+            discovery: discovery,
+            settingsStore: store,
+            startsMonitoring: false,
+            restoresStoredChannels: true,
+            audioGraph: graph,
+            recoveryBackoff: { _ in .milliseconds(5) }
+        )
+        let ch = try XCTUnwrap(model.visibleChannels.first)
+        model.setVolume(0.5, for: ch)
+        try await waitUntil { model.control(for: ch).health == .active }
+
+        // Advancing callbacks with empty/silent buffers (e.g. paused stream) must NOT trigger stall rebuilds.
+        for step in 1...6 {
+            graph.setMetrics(
+                AudioChannelMetricsSnapshot(
+                    callbackCount: UInt64(step * 10),
+                    validFrameCount: 0,
+                    emptyBufferCount: UInt64(step * 10)
+                ),
+                for: ch.id
+            )
+            model.pollHealthTickForTesting()
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(graph.addChannelCallCount, 1)
+        XCTAssertEqual(graph.removeChannelCallCount, 0)
+        XCTAssertEqual(model.control(for: ch).health, .active)
+
+        // Frozen callbackCount for 3 consecutive polls triggers recovery attempt 1, then attempt 2, then circuit breaker -> .native.
+        for attempt in 1...2 {
+            // Initial baseline poll + 3 stalled polls.
+            for _ in 0..<4 {
+                model.pollHealthTickForTesting()
+            }
+            try await waitUntil { graph.addChannelCallCount == attempt + 1 && model.control(for: ch).health == .active }
+        }
+
+        // Third persistent stall exceeds maxRecoveryAttempts -> fails closed to .native and disables auto-restore.
+        for _ in 0..<4 {
+            model.pollHealthTickForTesting()
+        }
+        try await waitUntil { model.control(for: ch).health == .native && graph.removeChannelCallCount >= 3 }
+        XCTAssertFalse(model.hasControlledChannels)
+        XCTAssertEqual(store.saved[ch.id]?.isEnabled, false)
+
+        // Subsequent process refreshes must NOT auto-retap after circuit breaker tripped.
+        let addsBeforeRefresh = graph.addChannelCallCount
+        model.refresh()
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(graph.addChannelCallCount, addsBeforeRefresh)
+        XCTAssertEqual(model.control(for: ch).health, .native)
+    }
+
+    func testRepeatedTopologyRebuildsTripCircuitBreakerBackToNative() async throws {
+        let discovery = MutableAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 601,
+                processID: 6_001,
+                bundleID: "com.example.looping",
+                displayName: "Looping",
+                isRunningOutput: true
+            )
+        ])
+        let store = CapturingMixerSettingsStore()
+        let topology = MockAudioTopologyMonitor()
+        let graph = MockAudioGraph()
+        let model = AppModel(
+            discovery: discovery,
+            topologyMonitor: topology,
+            settingsStore: store,
+            startsMonitoring: true,
+            restoresStoredChannels: true,
+            audioGraph: graph,
+            recoveryBackoff: { _ in .milliseconds(5) }
+        )
+        defer { model.stopAllAudioPreservingPreferences() }
+
+        let ch = try XCTUnwrap(model.visibleChannels.first)
+        model.setVolume(0.4, for: ch)
+        try await waitUntil { model.control(for: ch).health == .active }
+
+        // Fire 2 topology rebuilds -> stabilizes up to maxRecoveryAttempts.
+        for expectedAdds in 2...3 {
+            topology.emit(.outputTopologyChanged)
+            try await waitUntil { graph.addChannelCallCount == expectedAdds && model.control(for: ch).health == .active }
+        }
+
+        // 3rd topology rebuild within recovery window trips circuit breaker -> native passthrough, no further loop.
+        topology.emit(.outputTopologyChanged)
+        try await waitUntil { model.control(for: ch).health == .native && !model.hasControlledChannels }
+        XCTAssertEqual(store.saved[ch.id]?.isEnabled, false)
+
+        let addsAfterTrip = graph.addChannelCallCount
+        topology.emit(.outputTopologyChanged)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(graph.addChannelCallCount, addsAfterTrip)
+        XCTAssertEqual(model.control(for: ch).health, .native)
+    }
+
+    func testSwitchingToDeviceWithUnitySettingReleasesActiveTap() async throws {
+        let speaker = HALAudioOutputDevice.Snapshot(
+            objectID: 101,
+            uid: "speaker",
+            name: "MacBook Pro扬声器",
+            isDefault: true,
+            kind: .laptop
+        )
+        let headphones = HALAudioOutputDevice.Snapshot(
+            objectID: 202,
+            uid: "headphones",
+            name: "AirPods",
+            isDefault: false,
+            kind: .headphones
+        )
+        let outputDevices = RecordingAudioOutputDeviceManager(devices: [speaker, headphones], currentUID: speaker.uid)
+        let discovery = MutableAudioProcessDiscovery(processes: [
+            AudioProcessSnapshot(
+                objectID: 701,
+                processID: 7_001,
+                bundleID: "com.example.music",
+                displayName: "Music",
+                isRunningOutput: true
+            )
+        ])
+        let store = CapturingMixerSettingsStore(initial: [
+            "com.example.music": StoredMixerSetting(
+                volume: 0.5,
+                isMuted: false,
+                isEnabled: true,
+                deviceControls: [
+                    "speaker": StoredDeviceControl(volume: 0.5, isMuted: false),
+                    "headphones": StoredDeviceControl(volume: 1.0, isMuted: false)
+                ]
+            )
+        ])
+        let graph = MockAudioGraph()
+        let model = AppModel(
+            discovery: discovery,
+            outputDevices: outputDevices,
+            settingsStore: store,
+            startsMonitoring: false,
+            restoresStoredChannels: true,
+            audioGraph: graph,
+            recoveryBackoff: { _ in .milliseconds(5) }
+        )
+        let ch = try XCTUnwrap(model.visibleChannels.first)
+        try await waitUntil { model.control(for: ch).health == .active }
+
+        model.selectOutputDevice(headphones.uid)
+        try await waitUntil { graph.removeChannelCallCount == 1 }
+        XCTAssertEqual(model.control(for: ch).health, .native)
+        XCTAssertEqual(model.control(for: ch).volume, 1.0, accuracy: 0.001)
+        XCTAssertFalse(model.hasControlledChannels)
+        try await waitUntil { store.saved[ch.id]?.isEnabled == false }
+    }
+
+    private func waitUntil(
+        timeout: Duration = .seconds(2),
+        condition: () -> Bool
+    ) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), "Timed out waiting for async AppModel state condition")
+    }
+
     private func makeModel() -> AppModel {
         let discovery = StaticAudioProcessDiscovery(processes: [
             AudioProcessSnapshot(
@@ -528,7 +1027,11 @@ private struct StaticMixerSettingsStore: MixerSettingsStoring {
 }
 
 private final class CapturingMixerSettingsStore: MixerSettingsStoring {
-    private(set) var saved: [String: StoredMixerSetting] = [:]
+    private(set) var saved: [String: StoredMixerSetting]
+
+    init(initial: [String: StoredMixerSetting] = [:]) {
+        saved = initial
+    }
 
     func load() -> [String: StoredMixerSetting] {
         saved
@@ -536,6 +1039,102 @@ private final class CapturingMixerSettingsStore: MixerSettingsStoring {
 
     func save(_ settings: [String: StoredMixerSetting]) {
         saved = settings
+    }
+}
+
+private final class MutableAudioProcessDiscovery: AudioProcessDiscovering, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<[AudioProcessSnapshot]>(initialState: [])
+
+    var processes: [AudioProcessSnapshot] {
+        get { lock.withLock { $0 } }
+        set { lock.withLock { $0 = newValue } }
+    }
+
+    init(processes: [AudioProcessSnapshot]) {
+        lock.withLock { $0 = processes }
+    }
+
+    func discoverProcesses() throws -> [AudioProcessSnapshot] {
+        lock.withLock { $0 }
+    }
+}
+
+private final class MockAudioTopologyMonitor: AudioTopologyMonitoring, @unchecked Sendable {
+    private let handlerLock = OSAllocatedUnfairLock<(@Sendable (HALAudioTopologyMonitor.TopologyChangeKind) -> Void)?>(initialState: nil)
+
+    func start(onEvent: @escaping @Sendable (HALAudioTopologyMonitor.TopologyChangeKind) -> Void) throws {
+        handlerLock.withLock { $0 = onEvent }
+    }
+
+    func stop() {
+        handlerLock.withLock { $0 = nil }
+    }
+
+    func emit(_ event: HALAudioTopologyMonitor.TopologyChangeKind) {
+        let handler = handlerLock.withLock { $0 }
+        handler?(event)
+    }
+}
+
+private final class MockAudioGraph: AudioGraphControlling, @unchecked Sendable {
+    private struct State {
+        var addChannelCallCount = 0
+        var removeChannelCallCount = 0
+        var stopAllCallCount = 0
+        var activeChannelIDs: Set<String> = []
+        var metricsByChannel: [String: AudioChannelMetricsSnapshot] = [:]
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var addChannelCallCount: Int { state.withLock { $0.addChannelCallCount } }
+    var removeChannelCallCount: Int { state.withLock { $0.removeChannelCallCount } }
+    var stopAllCallCount: Int { state.withLock { $0.stopAllCallCount } }
+
+    func setMetrics(_ metrics: AudioChannelMetricsSnapshot, for channelID: String) {
+        state.withLock { $0.metricsByChannel[channelID] = metrics }
+    }
+
+    func addChannel(channelID: String, processObjectIDs _: Set<UInt32>, volume _: Float, muted _: Bool) async throws {
+        state.withLock {
+            $0.addChannelCallCount += 1
+            $0.activeChannelIDs.insert(channelID)
+        }
+    }
+
+    func removeChannel(channelID: String, gracefully _: Bool) async {
+        state.withLock {
+            $0.removeChannelCallCount += 1
+            $0.activeChannelIDs.remove(channelID)
+        }
+    }
+
+    func stopAllChannels() async {
+        state.withLock {
+            $0.stopAllCallCount += 1
+            $0.activeChannelIDs.removeAll()
+        }
+    }
+
+    func stopImmediatelySynchronously() {
+        state.withLock {
+            $0.activeChannelIDs.removeAll()
+        }
+    }
+
+    func setControlSynchronously(channelID _: String, volume _: Float, muted _: Bool) {}
+
+    func metricsSnapshotSynchronously(channelID: String) -> AudioChannelMetricsSnapshot {
+        state.withLock { $0.metricsByChannel[channelID] ?? AudioChannelMetricsSnapshot() }
+    }
+
+    func metricsSnapshotsSynchronously(channelIDs: [String]) -> [String: AudioChannelMetricsSnapshot] {
+        state.withLock { s in
+            Dictionary(
+                channelIDs.map { ($0, s.metricsByChannel[$0] ?? AudioChannelMetricsSnapshot()) },
+                uniquingKeysWith: { _, latest in latest }
+            )
+        }
     }
 }
 
@@ -566,6 +1165,11 @@ private final class RecordingAudioOutputDeviceManager: AudioOutputDeviceManaging
         devices: [HALAudioOutputDevice.Snapshot],
         currentUID: String?
     ) {
+        self.devices = devices
+        self.currentUID = currentUID
+    }
+
+    func setDevices(_ devices: [HALAudioOutputDevice.Snapshot], currentUID: String?) {
         self.devices = devices
         self.currentUID = currentUID
     }

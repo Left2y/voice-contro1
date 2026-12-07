@@ -123,12 +123,15 @@ final class SystemMonitorStore: ObservableObject {
 
     private let sampler: any SystemTelemetrySampling
     private let defaults: UserDefaults
+    private let transitionSettleDelay: Duration
     private var timer: Timer?
-    private var refreshTask: Task<Void, Never>?
+    private var refreshTask, deferredRefreshTask: Task<Void, Never>?
     private var refreshRevision: UInt64 = 0
 
-    init(sampler: (any SystemTelemetrySampling)? = nil, defaults: UserDefaults = .standard) {
+    init(sampler: (any SystemTelemetrySampling)? = nil, defaults: UserDefaults = .standard, transitionSettleDelay: Duration? = nil) {
         self.defaults = defaults
+        let isTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.transitionSettleDelay = transitionSettleDelay ?? ((sampler == nil && !isTest) ? .milliseconds(260) : .zero)
         self.sampler = sampler ?? LiveSystemTelemetrySampler(defaultsBox: SendableUserDefaultsBox(value: defaults))
         self.refreshIntervalSeconds = Self.normalizedRefreshInterval(defaults.object(forKey: Keys.refreshInterval) as? Double ?? 2.0)
         self.sortMode = defaults.string(forKey: Keys.sortMode).flatMap(ProcessSortMode.init) ?? .cpu
@@ -160,7 +163,8 @@ final class SystemMonitorStore: ObservableObject {
         let wasActive = isActiveForSampling
         self.isVisible = isVisible
         self.isSelectedTab = isSelectedTab
-        reconcileTimer(triggerImmediateRefresh: (!wasActive && isActiveForSampling) || (!wasFull && needsFullPanelSampling))
+        let shouldTrigger = (!wasActive && isActiveForSampling) || (!wasFull && needsFullPanelSampling)
+        reconcileTimer(triggerImmediateRefresh: shouldTrigger, settleBeforeRefresh: isVisible && isSelectedTab)
     }
 
     func setCompactWidgetVisible(_ visible: Bool) {
@@ -174,7 +178,7 @@ final class SystemMonitorStore: ObservableObject {
         guard isSuspended != suspended else { return }
         let wasActive = isActiveForSampling
         isSuspended = suspended
-        reconcileTimer(triggerImmediateRefresh: !wasActive && isActiveForSampling)
+        reconcileTimer(triggerImmediateRefresh: !wasActive && isActiveForSampling, settleBeforeRefresh: false)
     }
 
     func stop() {
@@ -183,6 +187,7 @@ final class SystemMonitorStore: ObservableObject {
     }
 
     func refreshNow() {
+        deferredRefreshTask?.cancel(); deferredRefreshTask = nil
         guard isActiveForSampling, refreshTask == nil else { return }
         refreshRevision &+= 1
         let revision = refreshRevision
@@ -206,7 +211,7 @@ final class SystemMonitorStore: ObservableObject {
             self.isSampling = false
             self.snapshot = result
             if full, !result.processes.apps.isEmpty {
-                AppIconCache.shared.prewarm(result.processes.apps.map(\.iconChannelSnapshot))
+                PluginAppIconCache.shared.prewarmAsync(bundleIDs: result.processes.apps.compactMap(\.bundleID))
             }
         }
     }
@@ -232,7 +237,7 @@ final class SystemMonitorStore: ObservableObject {
         }
     }
 
-    private func reconcileTimer(forceRestart: Bool = false, triggerImmediateRefresh: Bool = false) {
+    private func reconcileTimer(forceRestart: Bool = false, triggerImmediateRefresh: Bool = false, settleBeforeRefresh: Bool = false) {
         guard isActiveForSampling else { stopTimerAndCancelPending(); return }
         if forceRestart { timer?.invalidate(); timer = nil }
         if timer == nil {
@@ -244,11 +249,25 @@ final class SystemMonitorStore: ObservableObject {
             RunLoop.main.add(t, forMode: Self.timerRunLoopMode)
             timer = t
         }
-        if triggerImmediateRefresh { refreshNow() }
+        if triggerImmediateRefresh {
+            if settleBeforeRefresh, transitionSettleDelay > .zero {
+                deferredRefreshTask?.cancel()
+                let delay = transitionSettleDelay
+                deferredRefreshTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: delay)
+                    guard !Task.isCancelled, let self, self.isActiveForSampling else { return }
+                    self.deferredRefreshTask = nil
+                    self.refreshNow()
+                }
+            } else {
+                refreshNow()
+            }
+        }
     }
 
     private func stopTimerAndCancelPending() {
         timer?.invalidate(); timer = nil
+        deferredRefreshTask?.cancel(); deferredRefreshTask = nil
         refreshRevision &+= 1; refreshTask?.cancel(); refreshTask = nil
         isSampling = false
     }

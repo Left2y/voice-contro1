@@ -28,6 +28,15 @@ public:
 
     void process(const AudioBufferList* input, AudioBufferList* output, UInt32 frameCount, std::uint64_t hostTime) noexcept;
     void mix(const AudioBuffer& input, AudioBuffer& output, UInt32 frameCount, std::uint64_t hostTime) noexcept;
+    void mixBuffers(
+        const AudioBuffer* inputBuffers,
+        UInt32 inputBufferCount,
+        AudioBuffer* outputBuffers,
+        UInt32 outputBufferCount,
+        UInt32 frameCount,
+        std::uint64_t hostTime
+    ) noexcept;
+    void recordSilentCallbackAt(std::uint64_t hostTime) noexcept;
     [[nodiscard]] MixerDSPMetrics metrics() const noexcept;
 
 private:
@@ -52,6 +61,7 @@ private:
     std::atomic<float> meterInputPeak_{0.0F}, meterOutputPeak_{0.0F}, meterInputRMS_{0.0F}, meterOutputRMS_{0.0F};
 
     void syncRampTarget() noexcept;
+    float advanceRampSample(float& gainState, std::uint32_t& rampRemainingState) noexcept;
     void mixSingleBuffer(const AudioBuffer& input, AudioBuffer& output, UInt32 frameCount, bool accumulateMeters, MixStats& stats, float& gainState, std::uint32_t& rampRemainingState) noexcept;
     void mixScalarFrame(const float* source, float* destination, std::size_t baseIndex, UInt32 channels, float gain, bool accumulateMeters, MixStats& stats) noexcept;
     void accumulateMeterChunk(float inputPeak, float outputPeak, double inputEnergy, double outputEnergy, std::uint64_t sampleCount, UInt32 frameCount) noexcept;

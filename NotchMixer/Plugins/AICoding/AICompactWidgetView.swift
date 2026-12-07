@@ -3,7 +3,6 @@ import SwiftUI
 struct AICompactLeadingView: View {
     @ObservedObject var store: AICodingStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulseDimmed = false
 
     var body: some View {
         let rings = store.compactQuotaRings
@@ -15,13 +14,14 @@ struct AICompactLeadingView: View {
                 .allowsHitTesting(false)
 
             if store.hasWaitingApproval {
-                Circle()
-                    .fill(PluginPalette.amber)
-                    .frame(width: 5.5, height: 5.5)
-                    .opacity(shouldPulse && pulseDimmed ? 0.36 : 1.0)
-                    .scaleEffect(shouldPulse ? (pulseDimmed ? 0.88 : 1.08) : 1.0)
-                    .animation(shouldPulse ? .easeInOut(duration: 1.15).repeatForever(autoreverses: true) : nil, value: pulseDimmed)
-                    .allowsHitTesting(false)
+                if shouldPulse {
+                    PulsingApprovalDot()
+                } else {
+                    Circle()
+                        .fill(PluginPalette.amber)
+                        .frame(width: 5.5, height: 5.5)
+                        .allowsHitTesting(false)
+                }
             }
 
             Text(store.hasWaitingApproval ? "AI" : "今日")
@@ -31,20 +31,31 @@ struct AICompactLeadingView: View {
                 .fixedSize()
         }
         .allowsHitTesting(false)
-        .onAppear { updatePulse(shouldPulse) }
-        .onChange(of: shouldPulse) { _, active in updatePulse(active) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilitySummary(rings: rings))
-    }
-
-    private func updatePulse(_ active: Bool) {
-        if active { pulseDimmed = true }
-        else { var tx = Transaction(); tx.animation = nil; withTransaction(tx) { pulseDimmed = false } }
     }
 
     private func accessibilitySummary(rings: [AIQuotaWindow]) -> String {
         let base = rings.first.map { "AI 配额 \($0.label) \($0.usedPercentageText)" } ?? "AI 配额未连接"
         return store.hasWaitingApproval ? "\(base)，有会话等待确认" : base
+    }
+}
+
+private struct PulsingApprovalDot: View {
+    @State private var dimmed = false
+
+    var body: some View {
+        Circle()
+            .fill(PluginPalette.amber)
+            .frame(width: 5.5, height: 5.5)
+            .opacity(dimmed ? 0.36 : 1.0)
+            .scaleEffect(dimmed ? 0.88 : 1.08)
+            .allowsHitTesting(false)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
+                    dimmed = true
+                }
+            }
     }
 }
 

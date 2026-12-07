@@ -10,7 +10,6 @@ struct SystemMonitorTabView: View {
     private let gpuColor = Color(red: 0.56, green: 0.48, blue: 0.96)
 
     var body: some View {
-        let smoothMotion = AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion)
         ZStack {
             if store.isShowingPowerDetail {
                 PowerAndDeviceDetailView(store: store)
@@ -33,7 +32,6 @@ struct SystemMonitorTabView: View {
         .padding(.horizontal, 14).padding(.vertical, 10)
         .frame(maxWidth: 600, maxHeight: .infinity, alignment: .top)
         .background(Color.clear)
-        .animation(smoothMotion, value: store.isShowingPowerDetail)
     }
 
     private var headerBar: some View {
@@ -262,7 +260,7 @@ struct SystemMonitorTabView: View {
         let secondary = isCPU ? SystemTelemetryFormatter.memoryBytes(app.memoryBytes) : SystemTelemetryFormatter.percent(app.cpuPercent, decimals: 1)
 
         return HStack(spacing: 7) {
-            AppIconView(channel: app.iconChannelSnapshot, size: 20)
+            PluginAppIconView(bundleID: app.bundleID, fallbackTitle: app.displayName, size: 20)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(app.displayName).font(.system(size: 10.5, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
@@ -305,7 +303,7 @@ struct SystemMonitorTabView: View {
     }
 }
 
-private struct TelemetryRingBadge: View, @MainActor Animatable {
+fileprivate struct TelemetryRingBadge: View {
     var fraction: Double; let valueText, label: String; let color: Color; var isUnavailable: Bool = false
 
     var animatableData: Double {
@@ -334,6 +332,12 @@ private struct TelemetryRingBadge: View, @MainActor Animatable {
     }
 }
 
+#if compiler(>=6.2)
+extension TelemetryRingBadge: @MainActor Animatable {}
+#else
+extension TelemetryRingBadge: @preconcurrency Animatable {}
+#endif
+
 private struct CPUCoresBarCanvas: View {
     let performanceCores, efficiencyCores: [Double]; let performanceColor, efficiencyColor: Color
 
@@ -353,7 +357,7 @@ private struct CPUCoresBarCanvas: View {
     }
 }
 
-private struct MemoryPressureBarCanvas: View, @MainActor Animatable {
+fileprivate struct MemoryPressureBarCanvas: View {
     var wiredFraction, activeFraction, compressedFraction: Double; let pressure: MemoryPressureLevel
 
     var animatableData: AnimatablePair<Double, AnimatablePair<Double, Double>> {
@@ -379,6 +383,12 @@ private struct MemoryPressureBarCanvas: View, @MainActor Animatable {
         }
     }
 }
+
+#if compiler(>=6.2)
+extension MemoryPressureBarCanvas: @MainActor Animatable {}
+#else
+extension MemoryPressureBarCanvas: @preconcurrency Animatable {}
+#endif
 
 struct WattageSparklineCanvas: View {
     let samples: [Double]; let lineColor: Color
@@ -406,7 +416,7 @@ struct WattageSparklineCanvas: View {
     }
 }
 
-private struct ProcessUsageBarCanvas: View, @MainActor Animatable {
+fileprivate struct ProcessUsageBarCanvas: View {
     var fraction: Double; let tint: Color
 
     var animatableData: Double {
@@ -423,3 +433,9 @@ private struct ProcessUsageBarCanvas: View, @MainActor Animatable {
         }
     }
 }
+
+#if compiler(>=6.2)
+extension ProcessUsageBarCanvas: @MainActor Animatable {}
+#else
+extension ProcessUsageBarCanvas: @preconcurrency Animatable {}
+#endif

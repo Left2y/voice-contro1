@@ -27,6 +27,7 @@ protocol NowPlayingProviding: AnyObject {
     var isSupported: Bool { get }
     var supportsPlaybackControl: Bool { get }
     var hasAccessibilityPermission: Bool { get }
+    func checkAccessibilityPermission() async -> Bool
     func fetchNowPlaying() async -> NowPlayingSnapshot?
     func startObservingChanges(onChange: @escaping @MainActor (NowPlayingSnapshot?) -> Void)
     func stopObservingChanges()
@@ -38,6 +39,7 @@ extension NowPlayingProviding {
     var isSupported: Bool { true }
     var supportsPlaybackControl: Bool { false }
     var hasAccessibilityPermission: Bool { true }
+    func checkAccessibilityPermission() async -> Bool { hasAccessibilityPermission }
     func startObservingChanges(onChange _: @escaping @MainActor (NowPlayingSnapshot?) -> Void) {}
     func stopObservingChanges() {}
     func sendCommand(_ command: NowPlayingCommand, preferredBundleID _: String?) async -> NowPlayingCommandResult { .unavailable("当前播放器暂不支持控制") }
@@ -80,20 +82,142 @@ enum AudioMediaChannelResolver {
 
 @MainActor
 final class SystemAccessibilityMediaPlayerBridge: AccessibilityMediaPlayerBridging {
-    private static let maxVisits = 160, maxDepth = 6, maxMenuItems = 150, ipcTimeoutSeconds: Float = 0.05
+    struct BottomBarTextNode: Equatable, Sendable {
+        let role: String
+        let frame: CGRect
+        let candidates: [String]
+    }
+
+    nonisolated private static let maxVisits = 400, maxDepth = 12, maxMenuItems = 150, ipcTimeoutSeconds: Float = 0.05
+    nonisolated private static let maxBottomBarWallClockSeconds: TimeInterval = 0.18
+    nonisolated private static let supportedBottomBarRoles: Set<String> = [
+        kAXStaticTextRole as String,
+        kAXButtonRole as String,
+        "AXLink",
+        kAXTextFieldRole as String
+    ]
 
     func inspectPlayer(bundleID: String, appDisplayName: String) -> NowPlayingSnapshot? {
+        Self.inspectPlayerOffMainActor(bundleID: bundleID, appDisplayName: appDisplayName)
+    }
+
+    nonisolated static func dockTopY(for windowFrame: CGRect) -> CGFloat {
+        if windowFrame.height < 140 {
+            return windowFrame.minY
+        }
+        let dockHeight = min(max(windowFrame.height * 0.16, 86), 124)
+        return windowFrame.maxY - dockHeight
+    }
+
+    nonisolated static func selectTrackFromBottomBarNodes(
+        _ nodes: [BottomBarTextNode],
+        windowFrame: CGRect,
+        appDisplayName: String
+    ) -> (title: String, artist: String?)? {
+        let dockTop = dockTopY(for: windowFrame)
+        let dockMidY = (dockTop + windowFrame.maxY) / 2
+        let combinedMaxX = windowFrame.minX + windowFrame.width * 0.62
+        let singleMaxX = windowFrame.minX + windowFrame.width * 0.54
+        let supportedRoles = Self.supportedBottomBarRoles
+
+        let dockNodes = nodes.filter { node in
+            supportedRoles.contains(node.role)
+                && node.frame.height > 0
+                && node.frame.height <= 72
+                && node.frame.midY >= dockTop
+        }
+
+        var combinedMatches: [(minX: CGFloat, yDistance: CGFloat, track: (title: String, artist: String?))] = []
+        for node in dockNodes where node.frame.midX <= combinedMaxX {
+            for rawCandidate in node.candidates {
+                let candidate = rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidate.isEmpty, !SystemMediaNowPlayingProvider.isPlayerControlChromeText(candidate) else { continue }
+                if let parsed = SystemMediaNowPlayingProvider.parseTrackTitleAndArtist(candidate, appDisplayName: appDisplayName),
+                   parsed.artist != nil {
+                    combinedMatches.append((node.frame.minX, abs(node.frame.midY - dockMidY), parsed))
+                }
+            }
+        }
+        if let bestCombined = combinedMatches.min(by: { lhs, rhs in
+            if abs(lhs.minX - rhs.minX) > 4 { return lhs.minX < rhs.minX }
+            return lhs.yDistance < rhs.yDistance
+        }) {
+            return bestCombined.track
+        }
+
+        let orderedLeftNodes = dockNodes
+            .filter { $0.frame.midX <= singleMaxX }
+            .sorted { lhs, rhs in
+                if abs(lhs.frame.minY - rhs.frame.minY) > 4 { return lhs.frame.minY < rhs.frame.minY }
+                return lhs.frame.minX < rhs.frame.minX
+            }
+
+        var titleText: String?
+        var artistText: String?
+        for node in orderedLeftNodes {
+            for rawCandidate in node.candidates {
+                let candidate = rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidate.isEmpty else { continue }
+                if titleText == nil {
+                    guard !SystemMediaNowPlayingProvider.isPlayerControlChromeText(candidate),
+                          let parsed = SystemMediaNowPlayingProvider.parseTrackTitleAndArtist(candidate, appDisplayName: appDisplayName),
+                          !SystemMediaNowPlayingProvider.isPlayerControlChromeText(parsed.title) else { continue }
+                    titleText = parsed.title
+                    if let parsedArtist = parsed.artist {
+                        artistText = parsedArtist
+                        return (parsed.title, parsedArtist)
+                    }
+                    break
+                } else {
+                    let stripped = stripLeadingArtistSeparator(candidate)
+                    guard !stripped.isEmpty,
+                          stripped != titleText,
+                          !SystemMediaNowPlayingProvider.isPlayerControlChromeText(stripped),
+                          let parsed = SystemMediaNowPlayingProvider.parseTrackTitleAndArtist(stripped, appDisplayName: appDisplayName),
+                          parsed.title != titleText,
+                          !SystemMediaNowPlayingProvider.isPlayerControlChromeText(parsed.title) else { continue }
+                    artistText = parsed.artist.map { "\(parsed.title) · \($0)" } ?? parsed.title
+                    return (titleText!, artistText)
+                }
+            }
+        }
+        return titleText.map { ($0, artistText) }
+    }
+
+    nonisolated private static func stripLeadingArtistSeparator(_ text: String) -> String {
+        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["- ", "– ", "— ", "· ", "-"] {
+            if cleaned.hasPrefix(prefix) {
+                cleaned = String(cleaned.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        return cleaned
+    }
+
+    nonisolated static func inspectPlayerOffMainActor(bundleID: String, appDisplayName: String) -> NowPlayingSnapshot? {
         guard AXIsProcessTrusted(), let appEl = applicationElement(forBundleID: bundleID) else { return nil }
         let inferredPlaying = findTransportMenuItem(in: appEl, for: .togglePlayPause)?.optimisticIsPlaying.map { !$0 }
         let windows = candidateWindows(in: appEl)
+        var fallbackWindowTitle: (title: String, artist: String?)?
         for win in windows {
             if let raw = copyStr(win, kAXTitleAttribute as String),
                let parsed = SystemMediaNowPlayingProvider.parseTrackTitleAndArtist(raw, appDisplayName: appDisplayName) {
-                return NowPlayingSnapshot(title: parsed.title, artist: parsed.artist, appDisplayName: appDisplayName, bundleID: bundleID, isPlaying: inferredPlaying ?? true)
+                if parsed.artist != nil {
+                    return NowPlayingSnapshot(title: parsed.title, artist: parsed.artist, appDisplayName: appDisplayName, bundleID: bundleID, isPlaying: inferredPlaying ?? true)
+                }
+                if fallbackWindowTitle == nil {
+                    fallbackWindowTitle = parsed
+                }
             }
         }
-        if let primary = primaryWindow(from: windows), let ext = extractTrackFromBottomBar(in: primary, appDisplayName: appDisplayName) {
-            return NowPlayingSnapshot(title: ext.title, artist: ext.artist, appDisplayName: appDisplayName, bundleID: bundleID, isPlaying: inferredPlaying ?? true)
+        for win in orderedInspectableWindows(from: windows) {
+            if let ext = extractTrackFromBottomBar(in: win, appElement: appEl, appDisplayName: appDisplayName) {
+                return NowPlayingSnapshot(title: ext.title, artist: ext.artist, appDisplayName: appDisplayName, bundleID: bundleID, isPlaying: inferredPlaying ?? true)
+            }
+        }
+        if let fallbackWindowTitle {
+            return NowPlayingSnapshot(title: fallbackWindowTitle.title, artist: fallbackWindowTitle.artist, appDisplayName: appDisplayName, bundleID: bundleID, isPlaying: inferredPlaying ?? true)
         }
         if inferredPlaying == true {
             return NowPlayingSnapshot(title: appDisplayName, artist: "正在播放", appDisplayName: appDisplayName, bundleID: bundleID, isPlaying: true, isAppFallback: true)
@@ -102,13 +226,13 @@ final class SystemAccessibilityMediaPlayerBridge: AccessibilityMediaPlayerBridgi
     }
 
     func performCommand(_ command: NowPlayingCommand, bundleID: String) -> NowPlayingCommandResult? {
-        guard AXIsProcessTrusted(), let appEl = applicationElement(forBundleID: bundleID),
-              let match = findTransportMenuItem(in: appEl, for: command),
+        guard AXIsProcessTrusted(), let appEl = Self.applicationElement(forBundleID: bundleID),
+              let match = Self.findTransportMenuItem(in: appEl, for: command),
               AXUIElementPerformAction(match.element, kAXPressAction as CFString) == .success else { return nil }
         return .succeeded(optimisticIsPlaying: match.optimisticIsPlaying)
     }
 
-    private func applicationElement(forBundleID bundleID: String) -> AXUIElement? {
+    nonisolated private static func applicationElement(forBundleID bundleID: String) -> AXUIElement? {
         let lower = bundleID.lowercased()
         let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first(where: { !$0.isTerminated })
             ?? NSWorkspace.shared.runningApplications.first(where: { !$0.isTerminated && $0.bundleIdentifier?.lowercased() == lower })
@@ -116,7 +240,7 @@ final class SystemAccessibilityMediaPlayerBridge: AccessibilityMediaPlayerBridgi
         let el = AXUIElementCreateApplication(app.processIdentifier); AXUIElementSetMessagingTimeout(el, Self.ipcTimeoutSeconds); return el
     }
 
-    private func findTransportMenuItem(in appEl: AXUIElement, for command: NowPlayingCommand) -> (element: AXUIElement, optimisticIsPlaying: Bool?)? {
+    nonisolated private static func findTransportMenuItem(in appEl: AXUIElement, for command: NowPlayingCommand) -> (element: AXUIElement, optimisticIsPlaying: Bool?)? {
         guard let menuBar = copyAttr(appEl, kAXMenuBarAttribute as String).flatMap(asAXElement) else { return nil }
         var visited = 0
         for top in copyChildren(menuBar) {
@@ -129,7 +253,7 @@ final class SystemAccessibilityMediaPlayerBridge: AccessibilityMediaPlayerBridgi
         return nil
     }
 
-    private func searchMenu(_ container: AXUIElement, depth: Int, visited: inout Int, command: NowPlayingCommand) -> (element: AXUIElement, optimisticIsPlaying: Bool?)? {
+    nonisolated private static func searchMenu(_ container: AXUIElement, depth: Int, visited: inout Int, command: NowPlayingCommand) -> (element: AXUIElement, optimisticIsPlaying: Bool?)? {
         guard depth <= 2, visited < Self.maxMenuItems else { return nil }
         for item in copyChildren(container) {
             visited += 1; if visited > Self.maxMenuItems { return nil }
@@ -142,7 +266,7 @@ final class SystemAccessibilityMediaPlayerBridge: AccessibilityMediaPlayerBridgi
         return nil
     }
 
-    private func candidateWindows(in appEl: AXUIElement) -> [AXUIElement] {
+    nonisolated private static func candidateWindows(in appEl: AXUIElement) -> [AXUIElement] {
         var result: [AXUIElement] = [], seen = Set<CFHashCode>()
         func add(_ el: AXUIElement) { if seen.insert(CFHash(el)).inserted { result.append(el) } }
         if let m = copyAttr(appEl, kAXMainWindowAttribute as String).flatMap(asAXElement) { add(m) }
@@ -151,41 +275,179 @@ final class SystemAccessibilityMediaPlayerBridge: AccessibilityMediaPlayerBridgi
         return result
     }
 
-    private func primaryWindow(from windows: [AXUIElement]) -> AXUIElement? {
-        windows.compactMap { w -> (AXUIElement, CGFloat)? in
-            guard (copyAttr(w, kAXMinimizedAttribute as String) as? NSNumber)?.boolValue != true, let f = copyFrame(w), f.width >= 200, f.height >= 120 else { return nil }
+    nonisolated private static func orderedInspectableWindows(from windows: [AXUIElement]) -> [AXUIElement] {
+        let ranked = windows.compactMap { w -> (AXUIElement, CGFloat)? in
+            guard (copyAttr(w, kAXMinimizedAttribute as String) as? NSNumber)?.boolValue != true,
+                  let f = copyFrame(w), f.width >= 200, f.height >= 48 else { return nil }
             return (w, f.width * f.height)
-        }.max(by: { $0.1 < $1.1 })?.0 ?? windows.first
+        }.sorted { $0.1 > $1.1 }.map(\.0)
+        return ranked.isEmpty ? windows : ranked
     }
 
-    private func extractTrackFromBottomBar(in window: AXUIElement, appDisplayName: String) -> (title: String, artist: String?)? {
-        guard let wf = copyFrame(window), wf.height >= 160 else { return nil }
-        let bottomY = wf.minY + wf.height * 0.68, leftMaxX = wf.minX + wf.width * 0.48
-        var leftTexts: [String] = [], queue: [(AXUIElement, Int)] = [(window, 0)], idx = 0
+    nonisolated private static func extractTrackFromBottomBar(
+        in window: AXUIElement,
+        appElement: AXUIElement,
+        appDisplayName: String
+    ) -> (title: String, artist: String?)? {
+        guard let wf = copyFrame(window), wf.height >= 48 else { return nil }
+        let dockTop = dockTopY(for: wf)
+        let dockHeight = max(wf.maxY - dockTop, 1)
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.maxBottomBarWallClockSeconds
 
-        while idx < queue.count, idx < Self.maxVisits {
-            let (el, depth) = queue[idx]; idx += 1
-            let frame = copyFrame(el); if depth > 0, let frame, frame.height > 0, frame.maxY < bottomY { continue }
+        let probeXs = [
+            wf.minX + min(wf.width * 0.16, 150),
+            wf.minX + min(wf.width * 0.28, 260)
+        ]
+        let probeYs = [
+            wf.maxY - min(dockHeight * 0.58, 52),
+            wf.maxY - min(dockHeight * 0.32, 28)
+        ]
+
+        var hitNodes: [BottomBarTextNode] = []
+        var visitedContainers = Set<CFHashCode>()
+        for x in probeXs {
+            for y in probeYs {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+                var hitElement: AXUIElement?
+                guard AXUIElementCopyElementAtPosition(appElement, Float(x), Float(y), &hitElement) == .success,
+                      let hitElement else { continue }
+                let container = compactDockContainer(startingAt: hitElement, dockTop: dockTop)
+                let containerHash = CFHash(container)
+                guard visitedContainers.insert(containerHash).inserted else { continue }
+                hitNodes.append(contentsOf: collectBottomBarNodes(under: container, dockTop: dockTop, maxNodes: 64, deadline: deadline))
+            }
+        }
+        if let immediateMatch = selectTrackFromBottomBarNodes(hitNodes, windowFrame: wf, appDisplayName: appDisplayName),
+           immediateMatch.artist != nil {
+            return immediateMatch
+        }
+
+        let scrollRoles: Set<String> = ["AXScrollArea", "AXTable", "AXOutline", "AXList"]
+        var priorityQueue: [(AXUIElement, Int)] = [(window, 0)]
+        var deferredScrollQueue: [(AXUIElement, Int)] = []
+        var walkedNodes: [BottomBarTextNode] = []
+        var visitedElements = Set<CFHashCode>()
+        var visitCount = 0
+
+        func processElement(_ el: AXUIElement, _ depth: Int) {
+            visitCount += 1
+            let elHash = CFHash(el)
+            guard visitedElements.insert(elHash).inserted else { return }
             let role = copyStr(el, kAXRoleAttribute as String) ?? ""
-            if (role == (kAXStaticTextRole as String) || role == (kAXButtonRole as String)), let frame, frame.maxY >= bottomY {
-                for cand in [copyStr(el, kAXValueAttribute as String), copyStr(el, kAXTitleAttribute as String)].compactMap({ $0 }) {
-                    if let parsed = SystemMediaNowPlayingProvider.parseTrackTitleAndArtist(cand, appDisplayName: appDisplayName), parsed.artist != nil { return parsed }
-                    if role == (kAXStaticTextRole as String), frame.midX <= leftMaxX,
-                       let single = SystemMediaNowPlayingProvider.parseTrackTitleAndArtist(cand, appDisplayName: appDisplayName),
-                       !SystemMediaNowPlayingProvider.isPlayerControlChromeText(single.title), !leftTexts.contains(single.title) { leftTexts.append(single.title) }
+            let frame = copyFrame(el)
+
+            if depth > 0, let frame, frame.height > 0, frame.maxY < dockTop { return }
+            if let frame, frame.height > 0, frame.maxY >= dockTop,
+               let node = makeBottomBarNode(from: el, role: role, frame: frame) {
+                walkedNodes.append(node)
+            }
+
+            guard depth < Self.maxDepth else { return }
+            let children = copyChildren(el)
+            var compactChildren: [(AXUIElement, Int)] = []
+            var regularChildren: [(el: AXUIElement, minY: CGFloat)] = []
+            for child in children {
+                let cFrame = copyFrame(child)
+                if let cFrame, cFrame.height > 0, cFrame.maxY < dockTop { continue }
+                let cRole = copyStr(child, kAXRoleAttribute as String) ?? ""
+                if let cFrame, cFrame.height > 0, cFrame.height <= 150, cFrame.minY >= dockTop - 16 {
+                    compactChildren.append((child, depth + 1))
+                } else if scrollRoles.contains(cRole), (cFrame?.height ?? 200) > 150 {
+                    deferredScrollQueue.append((child, depth + 1))
+                } else {
+                    regularChildren.append((child, cFrame?.minY ?? -CGFloat.greatestFiniteMagnitude))
                 }
             }
-            if depth < Self.maxDepth { for c in copyChildren(el) { if queue.count >= Self.maxVisits { break }; queue.append((c, depth + 1)) } }
+            if !regularChildren.isEmpty {
+                regularChildren.sort { $0.minY > $1.minY }
+                for item in regularChildren {
+                    priorityQueue.append((item.el, depth + 1))
+                }
+            }
+            if !compactChildren.isEmpty {
+                priorityQueue.insert(contentsOf: compactChildren, at: 0)
+            }
         }
-        return leftTexts.first.map { ($0, leftTexts.count > 1 ? leftTexts[1] : nil) }
+
+        while !priorityQueue.isEmpty, visitCount < Self.maxVisits, ProcessInfo.processInfo.systemUptime < deadline {
+            let (el, depth) = priorityQueue.removeFirst()
+            processElement(el, depth)
+        }
+
+        let priorityCombined = selectTrackFromBottomBarNodes(hitNodes + walkedNodes, windowFrame: wf, appDisplayName: appDisplayName)
+        if priorityCombined != nil {
+            return priorityCombined
+        }
+
+        while !deferredScrollQueue.isEmpty, visitCount < Self.maxVisits, ProcessInfo.processInfo.systemUptime < deadline {
+            let (el, depth) = deferredScrollQueue.removeFirst()
+            processElement(el, depth)
+        }
+
+        return selectTrackFromBottomBarNodes(hitNodes + walkedNodes, windowFrame: wf, appDisplayName: appDisplayName)
     }
 
-    private func copyAttr(_ el: AXUIElement, _ attr: String) -> CFTypeRef? { var v: CFTypeRef?; return AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success ? v : nil }
-    private func asAXElement(_ ref: CFTypeRef) -> AXUIElement? { CFGetTypeID(ref) == AXUIElementGetTypeID() ? unsafeDowncast(ref, to: AXUIElement.self) : nil }
-    private func asAXValue(_ ref: CFTypeRef) -> AXValue? { CFGetTypeID(ref) == AXValueGetTypeID() ? unsafeDowncast(ref, to: AXValue.self) : nil }
-    private func copyStr(_ el: AXUIElement, _ attr: String) -> String? { (copyAttr(el, attr) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
-    private func copyChildren(_ el: AXUIElement) -> [AXUIElement] { (copyAttr(el, kAXChildrenAttribute as String) as? [AnyObject])?.compactMap(asAXElement) ?? [] }
-    private func copyFrame(_ el: AXUIElement) -> CGRect? {
+    nonisolated private static func compactDockContainer(startingAt element: AXUIElement, dockTop: CGFloat) -> AXUIElement {
+        var current = element
+        for _ in 0..<3 {
+            guard let parent = copyAttr(current, kAXParentAttribute as String).flatMap(asAXElement),
+                  let frame = copyFrame(parent),
+                  frame.height > 0,
+                  frame.height <= 140,
+                  frame.midY >= dockTop else { break }
+            current = parent
+        }
+        return current
+    }
+
+    nonisolated private static func collectBottomBarNodes(
+        under root: AXUIElement,
+        dockTop: CGFloat,
+        maxNodes: Int,
+        deadline: TimeInterval
+    ) -> [BottomBarTextNode] {
+        var results: [BottomBarTextNode] = []
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var visits = 0
+        while !queue.isEmpty, visits < maxNodes, ProcessInfo.processInfo.systemUptime < deadline {
+            let (el, depth) = queue.removeFirst()
+            visits += 1
+            let role = copyStr(el, kAXRoleAttribute as String) ?? ""
+            if let frame = copyFrame(el), frame.height > 0 {
+                if depth > 0, frame.maxY < dockTop { continue }
+                if frame.maxY >= dockTop, let node = makeBottomBarNode(from: el, role: role, frame: frame) {
+                    results.append(node)
+                }
+            }
+            if depth < 5 {
+                for child in copyChildren(el) {
+                    if visits + queue.count >= maxNodes { break }
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return results
+    }
+
+    nonisolated private static func makeBottomBarNode(from element: AXUIElement, role: String, frame: CGRect) -> BottomBarTextNode? {
+        let supportedRoles = Self.supportedBottomBarRoles
+        guard supportedRoles.contains(role) else { return nil }
+        let candidates = [
+            copyStr(element, kAXValueAttribute as String),
+            copyStr(element, kAXTitleAttribute as String),
+            copyStr(element, kAXDescriptionAttribute as String),
+            copyStr(element, kAXHelpAttribute as String)
+        ].compactMap { $0 }
+        guard !candidates.isEmpty else { return nil }
+        return BottomBarTextNode(role: role, frame: frame, candidates: candidates)
+    }
+
+    nonisolated private static func copyAttr(_ el: AXUIElement, _ attr: String) -> CFTypeRef? { var v: CFTypeRef?; return AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success ? v : nil }
+    nonisolated private static func asAXElement(_ ref: CFTypeRef) -> AXUIElement? { CFGetTypeID(ref) == AXUIElementGetTypeID() ? unsafeDowncast(ref, to: AXUIElement.self) : nil }
+    nonisolated private static func asAXValue(_ ref: CFTypeRef) -> AXValue? { CFGetTypeID(ref) == AXValueGetTypeID() ? unsafeDowncast(ref, to: AXValue.self) : nil }
+    nonisolated private static func copyStr(_ el: AXUIElement, _ attr: String) -> String? { (copyAttr(el, attr) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+    nonisolated private static func copyChildren(_ el: AXUIElement) -> [AXUIElement] { (copyAttr(el, kAXChildrenAttribute as String) as? [AnyObject])?.compactMap(asAXElement) ?? [] }
+    nonisolated private static func copyFrame(_ el: AXUIElement) -> CGRect? {
         guard let pv = copyAttr(el, kAXPositionAttribute as String).flatMap(asAXValue), let sv = copyAttr(el, kAXSizeAttribute as String).flatMap(asAXValue),
               AXValueGetType(pv) == .cgPoint, AXValueGetType(sv) == .cgSize else { return nil }
         var p = CGPoint.zero, s = CGSize.zero
@@ -217,6 +479,11 @@ final class SystemMediaNowPlayingProvider: NowPlayingProviding {
 
     let isSupported = true, supportsPlaybackControl = true
     var hasAccessibilityPermission: Bool { accessibilityTrustedProvider() }
+
+    func checkAccessibilityPermission() async -> Bool {
+        let checker = accessibilityTrustedProvider
+        return await Task.detached(priority: .utility) { checker() }.value
+    }
 
     init(
         commandRunner: any CommandRunning = SubprocessCommandRunner(),
@@ -261,8 +528,13 @@ final class SystemMediaNowPlayingProvider: NowPlayingProviding {
         appleScriptSeededBundleIDs = appleScriptSeededBundleIDs.filter { running.contains($0.lowercased()) }
         if let r = mostRecentNotificationBundleID, !running.contains(r.lowercased()) { mostRecentNotificationBundleID = nil }
 
-        for (appName, bid) in [("Music", Self.appleMusicBundleID), ("Spotify", Self.spotifyBundleID)] {
-            guard running.contains(bid.lowercased()), !appleScriptSeededBundleIDs.contains(bid), automationPermissionChecker(bid) else { continue }
+        let applePlayers: [(String, String)] = [("Music", Self.appleMusicBundleID), ("Spotify", Self.spotifyBundleID)].filter { _, bid in
+            running.contains(bid.lowercased()) && !appleScriptSeededBundleIDs.contains(bid)
+        }
+        let automationChecker = self.automationPermissionChecker
+        for (appName, bid) in applePlayers {
+            let authorized = await Task.detached(priority: .utility) { automationChecker(bid) }.value
+            guard !Task.isCancelled, authorized else { continue }
             appleScriptSeededBundleIDs.insert(bid)
             if let snap = await queryAppleScriptPlayer(appName: appName, bundleID: bid) {
                 cachedSnapshotsByBundleID[bid] = snap; if snap.isPlaying { return snap }
@@ -271,10 +543,29 @@ final class SystemMediaNowPlayingProvider: NowPlayingProviding {
         if let playing = cachedSnapshotsByBundleID.values.first(where: \.isPlaying) { return playing }
 
         var pausedThird: NowPlayingSnapshot?
-        if accessibilityTrustedProvider() {
-            for p in Self.orderedThirdPartyPlayers where running.contains(p.bundleID.lowercased()) {
-                if let snap = axBridge.inspectPlayer(bundleID: p.bundleID, appDisplayName: p.appName) {
-                    if snap.isPlaying { return snap }; pausedThird = pausedThird ?? snap
+        let trusted = await checkAccessibilityPermission()
+        guard !Task.isCancelled else { return nil }
+        if trusted {
+            let thirdPartyCandidates = Self.orderedThirdPartyPlayers.filter { running.contains($0.bundleID.lowercased()) }
+            if axBridge is SystemAccessibilityMediaPlayerBridge {
+                let inspected = await Task.detached(priority: .utility) { () -> (playing: NowPlayingSnapshot?, paused: NowPlayingSnapshot?) in
+                    var firstPaused: NowPlayingSnapshot?
+                    for p in thirdPartyCandidates {
+                        if Task.isCancelled { break }
+                        if let snap = SystemAccessibilityMediaPlayerBridge.inspectPlayerOffMainActor(bundleID: p.bundleID, appDisplayName: p.appName) {
+                            if snap.isPlaying { return (snap, firstPaused) }
+                            firstPaused = firstPaused ?? snap
+                        }
+                    }
+                    return (nil, firstPaused)
+                }.value
+                if let playing = inspected.playing { return playing }
+                pausedThird = inspected.paused
+            } else {
+                for p in thirdPartyCandidates {
+                    if let snap = axBridge.inspectPlayer(bundleID: p.bundleID, appDisplayName: p.appName) {
+                        if snap.isPlaying { return snap }; pausedThird = pausedThird ?? snap
+                    }
                 }
             }
         }
@@ -367,27 +658,66 @@ final class SystemMediaNowPlayingProvider: NowPlayingProviding {
     }
 
     nonisolated static func parseTrackTitleAndArtist(_ raw: String, appDisplayName: String) -> (title: String, artist: String?)? {
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines); guard !cleaned.isEmpty, cleaned.count <= 140 else { return nil }
-        let generic: Set<String> = ["qq音乐", "qqmusic", "qq music", "网易云音乐", "neteasecloudmusic", "neteasemusic", "酷狗音乐", "酷我音乐", "iina", "vlc", "tidal", "doppler", "vox", "podcasts", "播客", "quicktime player", "正在播放", "未在播放", appDisplayName.lowercased()]
-        func isGeneric(_ s: String) -> Bool { let l = s.lowercased(); return generic.contains(l) || generic.contains(l.replacingOccurrences(of: " ", with: "")) }
-        if isGeneric(cleaned) { return nil }
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.count <= 140 else { return nil }
+        let generic: Set<String> = [
+            "qq音乐", "qqmusic", "qq music", "网易云音乐", "neteasecloudmusic", "neteasemusic",
+            "酷狗音乐", "酷我音乐", "iina", "vlc", "tidal", "doppler", "vox",
+            "podcasts", "播客", "quicktime player", "正在播放", "未在播放", appDisplayName.lowercased()
+        ]
+        func isGeneric(_ s: String) -> Bool {
+            let l = s.lowercased()
+            return generic.contains(l) || generic.contains(l.replacingOccurrences(of: " ", with: ""))
+        }
+        if isGeneric(cleaned) || isPlayerControlChromeText(cleaned) { return nil }
         for suffix in [appDisplayName, "QQ音乐", "QQ 音乐", "网易云音乐", "酷狗音乐", "酷我音乐", "IINA", "VLC"] {
             for sep in [" - ", " — ", " – ", " | "] {
                 let tail = sep + suffix
-                if cleaned.count > tail.count, cleaned.lowercased().hasSuffix(tail.lowercased()) { cleaned = String(cleaned.dropLast(tail.count)).trimmingCharacters(in: .whitespacesAndNewlines) }
+                if cleaned.count > tail.count, cleaned.lowercased().hasSuffix(tail.lowercased()) {
+                    cleaned = String(cleaned.dropLast(tail.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
         }
-        guard !cleaned.isEmpty, !isGeneric(cleaned), cleaned.range(of: #"^\d{1,2}(:\d{2}){1,2}$"#, options: .regularExpression) == nil else { return nil }
+        guard !cleaned.isEmpty, !isGeneric(cleaned), !isPlayerControlChromeText(cleaned) else { return nil }
         for sep in [" - ", " — ", " – ", " · "] {
             let parts = cleaned.components(separatedBy: sep).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            if parts.count >= 2 { return (parts[0], parts.dropFirst().joined(separator: " · ")) }
+            if parts.count >= 2, !isPlayerControlChromeText(parts[0]) {
+                return (parts[0], parts.dropFirst().joined(separator: " · "))
+            }
+        }
+        if cleaned.range(of: #"\p{Han}"#, options: .regularExpression) != nil, cleaned.contains("-") {
+            let compactParts = cleaned.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            if compactParts.count == 2,
+               !compactParts[0].isEmpty,
+               !compactParts[1].isEmpty,
+               !isPlayerControlChromeText(compactParts[0]),
+               !isPlayerControlChromeText(compactParts[1]) {
+                return (compactParts[0], compactParts[1])
+            }
         }
         return (cleaned, nil)
     }
 
     nonisolated static func isPlayerControlChromeText(_ text: String) -> Bool {
-        Set(["播放", "暂停", "上一首", "上一曲", "下一首", "下一曲", "静音", "音量", "歌词", "词", "标准", "高品", "无损", "sq", "hq", "vip", "桌面歌词", "喜欢", "收藏", "评论", "下载", "play", "pause", "next", "previous"])
-            .contains(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if trimmed.range(of: #"^-?\d{1,2}(:\d{2}){1,2}(\s*/\s*-?\d{1,2}(:\d{2}){1,2})?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        if trimmed.range(of: #"^\d+(\.\d+)?[kKwWmM万亿]?\+?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        let chromeSet: Set<String> = [
+            "播放", "暂停", "上一首", "上一曲", "下一首", "下一曲", "静音", "音量", "歌词", "词",
+            "标准", "高品", "无损", "sq", "hq", "vip", "svip", "hr", "hi-res", "dolby", "atmos", "mv",
+            "母带", "臻品", "臻品母带", "臻品全景声", "杜比", "全景声", "超品", "极高", "倍速",
+            "桌面歌词", "喜欢", "我喜欢", "取消喜欢", "收藏", "评论", "下载",
+            "音效", "音效开", "音效关", "播放列表", "播放队列", "队列", "更多", "分享",
+            "单曲循环", "列表循环", "随机播放", "顺序播放", "心动模式", "私人漫游",
+            "play", "pause", "next", "previous"
+        ]
+        return chromeSet.contains(trimmed.lowercased())
     }
 
     private func handleParsedNotification(_ parsed: (bundleID: String, snapshot: NowPlayingSnapshot?)?) {
@@ -442,10 +772,14 @@ final class NowPlayingMonitor: ObservableObject {
     @Published private(set) var missingPermission: NowPlayingPermissionKind?
 
     private let provider: any NowPlayingProviding
+    private let transitionSettleDelay: Duration
     private var refreshTask, followUpTask, feedbackClearTask: Task<Void, Never>?
+    private var needsRefreshOnResume = false
 
-    init(provider: any NowPlayingProviding = UnavailableNowPlayingProvider()) {
-        self.provider = provider; self.hasAccessibilityPermission = provider.hasAccessibilityPermission
+    init(provider: any NowPlayingProviding = UnavailableNowPlayingProvider(), transitionSettleDelay: Duration = .zero) {
+        self.provider = provider
+        self.transitionSettleDelay = transitionSettleDelay
+        self.hasAccessibilityPermission = provider.hasAccessibilityPermission
     }
 
     var hasTrack: Bool { currentTrack != nil }
@@ -472,22 +806,54 @@ final class NowPlayingMonitor: ObservableObject {
     func requestPermission(_ kind: NowPlayingPermissionKind) { provider.requestPermissionAndOpenSettings(kind) }
 
     func syncPermissionState() {
-        let trusted = provider.hasAccessibilityPermission
+        applyAccessibilityPermission(provider.hasAccessibilityPermission)
+    }
+
+    private func applyAccessibilityPermission(_ trusted: Bool) {
         if hasAccessibilityPermission != trusted { hasAccessibilityPermission = trusted }
         if trusted, missingPermission == .accessibility { missingPermission = nil; controlFeedbackMessage = nil }
     }
 
-    func setVisibility(isVisible: Bool, isSelectedTab _: Bool) {
-        self.isVisible = isVisible; syncPermissionState(); refreshTask?.cancel(); refreshTask = nil
-        guard isVisible, provider.isSupported, !isSuspended else { return }
-        refreshTask = Task { @MainActor [weak self] in await self?.refreshNow() }
+    func setVisibility(isVisible: Bool, isSelectedTab: Bool) {
+        self.isVisible = isVisible; refreshTask?.cancel(); refreshTask = nil
+        guard isVisible, provider.isSupported else {
+            needsRefreshOnResume = false
+            return
+        }
+        if isSuspended {
+            needsRefreshOnResume = true
+            return
+        }
+        needsRefreshOnResume = false
+        let settleDelay: Duration = isSelectedTab ? transitionSettleDelay : .zero
+        refreshTask = Task { @MainActor [weak self] in
+            if settleDelay > .zero { try? await Task.sleep(for: settleDelay) }
+            guard !Task.isCancelled, let self, self.isVisible, !self.isSuspended else { return }
+            await self.refreshNow()
+        }
     }
 
-    func setSuspended(_ suspended: Bool) { isSuspended = suspended; if suspended { refreshTask?.cancel(); refreshTask = nil } }
+    func setSuspended(_ suspended: Bool) {
+        isSuspended = suspended
+        if suspended {
+            refreshTask?.cancel(); refreshTask = nil
+            if isVisible { needsRefreshOnResume = true }
+        } else if isVisible, needsRefreshOnResume, provider.isSupported {
+            needsRefreshOnResume = false
+            refreshTask = Task { @MainActor [weak self] in
+                guard !Task.isCancelled, let self, self.isVisible, !self.isSuspended else { return }
+                await self.refreshNow()
+            }
+        }
+    }
 
     func refreshNow() async {
-        syncPermissionState(); guard provider.isSupported else { currentTrack = nil; return }
-        let snap = await provider.fetchNowPlaying(); if !Task.isCancelled { applySnapshot(snap) }
+        guard provider.isSupported else { currentTrack = nil; return }
+        let trusted = await provider.checkAccessibilityPermission()
+        guard !Task.isCancelled else { return }
+        applyAccessibilityPermission(trusted)
+        let snap = await provider.fetchNowPlaying()
+        if !Task.isCancelled { applySnapshot(snap) }
     }
 
     func sendCommand(_ command: NowPlayingCommand, preferredBundleID: String?) {
@@ -566,7 +932,6 @@ struct NowPlayingStripView: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 7).pluginCard(cornerRadius: 12, fillOpacity: 0.05, strokeOpacity: 0.06)
-        .animation(smoothMotion, value: playing)
         .accessibilityElement(children: .contain).accessibilityLabel(track.map { "音乐控制 \($0.title)" } ?? "音乐播放控制")
     }
 
@@ -581,9 +946,17 @@ struct NowPlayingStripView: View {
     @ViewBuilder
     private func leadingArtwork(track: NowPlayingSnapshot?) -> some View {
         if let fallbackChannel, track?.bundleID == nil || track?.bundleID?.caseInsensitiveCompare(fallbackChannel.bundleID ?? "") == .orderedSame {
-            AppIconView(channel: fallbackChannel, size: 30)
-        } else if let bid = track?.bundleID, let icon = AppIconCache.shared.icon(for: bid) {
-            Image(nsImage: icon).resizable().interpolation(.high).frame(width: 30, height: 30).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            PluginAppIconView(bundleID: fallbackChannel.bundleID, fallbackTitle: fallbackChannel.displayName, size: 30)
+        } else if let bid = track?.bundleID {
+            PluginAppIconView(
+                bundleID: bid,
+                fallbackTitle: track?.appDisplayName ?? track?.title ?? "",
+                size: 30,
+                cornerRadius: 7,
+                useMusicSymbolFallback: true,
+                accent: accent
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         } else {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous).fill(accent.opacity(track != nil ? 0.16 : 0.08))

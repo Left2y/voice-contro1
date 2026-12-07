@@ -3,33 +3,57 @@ import SwiftUI
 struct PluginSettingsView: View {
     @ObservedObject var registry: PluginRegistry
     var surfaceStyle: MixerSurfaceStyle = .notch
+    var showsGlassAppearanceCard: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedPluginID: String?
     private let accent = PluginPalette.mint
 
+    private enum InlineGlassMode: Hashable {
+        case clear, regular, classic
+    }
+
+    private var inlineGlassMode: InlineGlassMode {
+        guard registry.surfaceMaterial == .liquidGlass else { return .classic }
+        return registry.nativeGlassStyle == .regular ? .regular : .clear
+    }
+
     var body: some View {
-        let sidePad: CGFloat = surfaceStyle == .menuBar ? 16 : 2
+        let isSpacious = surfaceStyle.usesSpaciousLayout
+        let sidePad: CGFloat = isSpacious ? 16 : 2
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("扩展与槽位").font(.system(size: 16, weight: .bold, design: .rounded)).foregroundStyle(.white)
-                    Text("开关插件、调整标签顺序与刘海左右微件").font(.system(size: 9.5, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.46))
+                    Text(surfaceStyle == .desktopWindow ? "插件与刘海槽位" : "扩展与槽位")
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                    Text("开关插件、调整标签顺序与刘海左右微件")
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.46))
                 }
                 Spacer()
-                PluginActionPill(title: "完成", color: accent, verticalPadding: 6) {
-                    withAnimation(AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion)) {
-                        registry.isShowingSettings = false
+                if surfaceStyle != .desktopWindow {
+                    PluginActionPill(title: "独立窗口", color: .white.opacity(0.85), verticalPadding: 6) {
+                        registry.requestOpenControlCenter(.appearance)
+                    }
+                    PluginActionPill(title: "完成", color: accent, verticalPadding: 6) {
+                        if registry.isShowingSettings { registry.isShowingSettings = false }
                     }
                 }
             }
-            .padding(.horizontal, surfaceStyle == .menuBar ? 18 : 2)
+            .padding(.horizontal, isSpacious ? 18 : 2)
             .padding(.vertical, 8)
 
             PluginHairline(horizontalPadding: sidePad)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 10) {
+                    if showsGlassAppearanceCard {
+                        glassAppearanceCard
+                    }
+                    if surfaceStyle != .desktopWindow {
+                        softwareUpdateCard
+                    }
                     compactSlotsCard
                     Text("已注册插件").font(.system(size: 10.5, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.76))
                     ForEach(Array(registry.orderedPlugins.enumerated()), id: \.element.id) { index, plugin in
@@ -39,9 +63,193 @@ struct PluginSettingsView: View {
                 .padding(.horizontal, sidePad)
                 .padding(.vertical, 10)
             }
+            .softEdgeScrollFade()
             .scrollIndicators(.never)
             .frame(maxHeight: .infinity)
         }
+    }
+
+    private var softwareUpdateCard: some View {
+        let current = AppSemanticVersion.current()
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("软件更新")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.88))
+                    if let availableTag = registry.availableUpdateTag {
+                        PluginPillBadge(
+                            text: "新版本 \(availableTag)",
+                            textOpacity: 0.96,
+                            fillOpacity: 0.22,
+                            design: .rounded,
+                            horizontalPadding: 6,
+                            verticalPadding: 1.5
+                        )
+                        .foregroundStyle(accent)
+                    }
+                }
+                Text("当前版本 \(current.displayString) · GitHub 分发")
+                    .font(.system(size: 9, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+            Spacer(minLength: 6)
+            PluginActionPill(
+                title: registry.availableUpdateTag != nil ? "查看更新" : "检查更新",
+                color: accent,
+                fillOpacity: 0.16,
+                fontSize: 9.5,
+                horizontalPadding: 9,
+                verticalPadding: 4
+            ) {
+                registry.requestOpenControlCenter(.updates)
+            }
+        }
+        .pluginCard()
+    }
+
+    private var glassAppearanceCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("外观与液态玻璃").font(.system(size: 10.5, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.84))
+                Spacer()
+                if registry.surfaceMaterial == .liquidGlass {
+                    Button("恢复默认") {
+                        registry.resetGlassAppearanceToDefaults()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .foregroundStyle(accent.opacity(0.88))
+                }
+            }
+
+            Picker(
+                "外观材质",
+                selection: Binding<InlineGlassMode>(
+                    get: { inlineGlassMode },
+                    set: { next in
+                        switch next {
+                        case .clear:
+                            registry.setSurfaceMaterial(.liquidGlass)
+                            registry.setNativeGlassStyle(.clear)
+                        case .regular:
+                            registry.setSurfaceMaterial(.liquidGlass)
+                            registry.setNativeGlassStyle(.regular)
+                        case .classic:
+                            registry.setSurfaceMaterial(.classic)
+                        }
+                    }
+                )
+            ) {
+                Text("清透玻璃").tag(InlineGlassMode.clear)
+                Text("标准玻璃").tag(InlineGlassMode.regular)
+                Text("经典纯色").tag(InlineGlassMode.classic)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if registry.surfaceMaterial == .liquidGlass {
+                HStack(spacing: 8) {
+                    Picker(
+                        "深浅",
+                        selection: Binding(
+                            get: { registry.glassAppearanceMode },
+                            set: { registry.setGlassAppearanceMode($0) }
+                        )
+                    ) {
+                        ForEach(MixerGlassAppearanceMode.allCases, id: \.self) { mode in
+                            Text(mode.displayTitle).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    HStack(spacing: 4) {
+                        ForEach(MixerGlassTintPreset.allCases, id: \.self) { preset in
+                            let selected = registry.glassTintPreset == preset
+                            Button {
+                                registry.setGlassTintPreset(preset)
+                            } label: {
+                                Circle()
+                                    .fill(preset.swatchColor)
+                                    .frame(width: 12, height: 12)
+                                    .overlay {
+                                        Circle()
+                                            .stroke(selected ? Color.white : Color.white.opacity(0.25), lineWidth: selected ? 1.5 : 0.75)
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .help(preset.displayTitle)
+                            .accessibilityLabel("着色 \(preset.displayTitle)")
+                        }
+                    }
+                }
+
+                glassSliderRow(
+                    title: "玻璃模糊度",
+                    leadingLabel: "清透",
+                    trailingLabel: "强模糊",
+                    valueText: "\(Int((registry.glassBlur * 100).rounded()))%",
+                    value: Binding(get: { registry.glassBlur }, set: { registry.setGlassBlur($0) }),
+                    range: MixerGlassAppearanceConfig.blurRange
+                )
+                glassSliderRow(
+                    title: "玻璃通透度",
+                    leadingLabel: "偏黑",
+                    trailingLabel: "通透",
+                    valueText: "\(Int((((registry.glassClarity - MixerGlassAppearanceConfig.clarityRange.lowerBound) / (MixerGlassAppearanceConfig.clarityRange.upperBound - MixerGlassAppearanceConfig.clarityRange.lowerBound)) * 100).rounded()))%",
+                    value: Binding(get: { registry.glassClarity }, set: { registry.setGlassClarity($0) }),
+                    range: MixerGlassAppearanceConfig.clarityRange
+                )
+                glassSliderRow(
+                    title: "底部深色晕染",
+                    leadingLabel: "清透",
+                    trailingLabel: "深邃",
+                    valueText: "\(Int((registry.glassDarkTint * 100).rounded()))%",
+                    value: Binding(get: { registry.glassDarkTint }, set: { registry.setGlassDarkTint($0) }),
+                    range: MixerGlassAppearanceConfig.darkTintRange
+                )
+            } else {
+                Text("当前使用纯黑经典卡片外观，可随时切回原生液态玻璃")
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+        }
+        .pluginCard()
+    }
+
+    private func glassSliderRow(
+        title: String,
+        leadingLabel: String,
+        trailingLabel: String,
+        valueText: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.76))
+                Spacer()
+                Text(valueText)
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.62))
+            }
+            HStack(spacing: 8) {
+                Text(leadingLabel)
+                    .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.48))
+                Slider(value: value, in: range)
+                    .controlSize(.mini)
+                    .tint(accent)
+                    .accessibilityLabel(title)
+                Text(trailingLabel)
+                    .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+        }
+        .padding(.top, 2)
     }
 
     private var compactSlotsCard: some View {
@@ -81,7 +289,6 @@ struct PluginSettingsView: View {
             }
         }
         .pluginCard()
-        .animation(AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion), value: registry.compactSlotMode)
     }
 
     private func slotPicker(title: String, selectedID: String?, candidates: [any IslandPlugin], onSelect: @escaping (String?) -> Void) -> some View {
@@ -178,7 +385,6 @@ struct PluginSettingsView: View {
             }
         }
         .pluginCard()
-        .animation(AppleMotion.resolve(AppleMotion.snappy, reduceMotion: reduceMotion), value: isEnabled)
     }
 
     private func reorderButton(symbol: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {

@@ -125,7 +125,7 @@ private struct MemoryChartGlyph: View {
     }
 }
 
-struct MemoryRemainingPieCanvas: View, @MainActor Animatable {
+struct MemoryRemainingPieCanvas: View {
     var remainingFraction: Double; let hasData: Bool; let tint: Color
 
     var animatableData: Double {
@@ -153,7 +153,13 @@ struct MemoryRemainingPieCanvas: View, @MainActor Animatable {
     }
 }
 
-struct MemoryRemainingCylinderCanvas: View, @MainActor Animatable {
+#if compiler(>=6.2)
+extension MemoryRemainingPieCanvas: @MainActor Animatable {}
+#else
+extension MemoryRemainingPieCanvas: @preconcurrency Animatable {}
+#endif
+
+struct MemoryRemainingCylinderCanvas: View {
     var remainingFraction: Double; let hasData: Bool; let tint: Color
 
     var animatableData: Double {
@@ -192,7 +198,13 @@ struct MemoryRemainingCylinderCanvas: View, @MainActor Animatable {
     }
 }
 
-private struct CompactUtilizationBarCanvas: View, @MainActor Animatable {
+#if compiler(>=6.2)
+extension MemoryRemainingCylinderCanvas: @MainActor Animatable {}
+#else
+extension MemoryRemainingCylinderCanvas: @preconcurrency Animatable {}
+#endif
+
+fileprivate struct CompactUtilizationBarCanvas: View {
     var fraction: Double; let tint: Color
 
     var animatableData: Double {
@@ -217,3 +229,9 @@ private struct CompactUtilizationBarCanvas: View, @MainActor Animatable {
         }
     }
 }
+
+#if compiler(>=6.2)
+extension CompactUtilizationBarCanvas: @MainActor Animatable {}
+#else
+extension CompactUtilizationBarCanvas: @preconcurrency Animatable {}
+#endif

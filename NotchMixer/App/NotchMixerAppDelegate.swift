@@ -8,6 +8,7 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
     let model: AppModel
     private var islandController: NotchIslandWindowController?
     private var menuBarController: MenuBarPanelController?
+    private var controlCenterController: ControlCenterWindowController?
     private var revealRequestObserver: NSObjectProtocol?
     private var globalHotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
@@ -45,13 +46,32 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
         registerBuiltInPlugins()
         islandController = NotchIslandWindowController(mixer: model)
         menuBarController = MenuBarPanelController(model: model)
+        let controlCenterController = ControlCenterWindowController(model: model)
+        self.controlCenterController = controlCenterController
+
+        model.pluginRegistry.onRequestOpenControlCenter = { [weak controlCenterController] destination in
+            controlCenterController?.show(destination: destination)
+        }
+        controlCenterController.onWillShow = { [weak islandController, weak menuBarController] in
+            islandController?.collapse()
+            menuBarController?.hide()
+        }
+        controlCenterController.onRequestRevealNotch = { [weak self] in
+            self?.revealMixer()
+        }
         if let islandController, let menuBarController {
             islandController.onWillExpand = { [weak menuBarController] in menuBarController?.hide() }
             menuBarController.onWillShow = { [weak islandController] in islandController?.collapse() }
+            menuBarController.onOpenControlCenter = { [weak controlCenterController] destination in
+                controlCenterController?.show(destination: destination)
+            }
         }
         observeRevealRequests()
         registerGlobalHotKey()
         islandController?.show()
+        if ownsAudioSession {
+            model.updateManager.scheduleAutomaticCheckIfNeeded()
+        }
     }
 
     func registerBuiltInPlugins() {
@@ -81,11 +101,14 @@ final class NotchMixerAppDelegate: NSObject, NSApplicationDelegate {
             DistributedNotificationCenter.default().removeObserver(revealRequestObserver)
             self.revealRequestObserver = nil
         }
+        controlCenterController?.invalidate()
+        controlCenterController = nil
         menuBarController?.invalidate()
         menuBarController = nil
         islandController?.invalidate()
         islandController = nil
         model.pluginRegistry.disableAllForTermination()
+        model.updateManager.invalidate()
         unregisterGlobalHotKey()
         if ownsAudioSession {
             model.stopAllAudioPreservingPreferences()

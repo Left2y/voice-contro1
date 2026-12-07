@@ -853,6 +853,68 @@ final class SmartCleanerTests: XCTestCase {
         }
     }
 
+    func testSetSurfaceActiveDefersSyncCLIProbeAndReusesFreshCacheOnTabRevisit() async throws {
+        let (tempRoot, home) = try makeTempWorkspace()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try writeExactBytes(2_048, to: home.appendingPathComponent("Library/Caches/Homebrew/bottle.tar.gz"))
+
+        let whitelist = CleanerWhitelistStore(
+            fileURL: tempRoot.appendingPathComponent("whitelist.json"),
+            homeDirectory: home
+        )
+        let spySizer = SlowDirectorySizer(slowPathSubstring: nil, delay: .zero)
+        let cliSpy = CountingMoCLIDetector(path: "/opt/homebrew/bin/mo")
+        let trashRouter = RecordingTrashRouter(mockTrashDirectory: tempRoot.appendingPathComponent("MockTrash"))
+        let devScanner = DevCacheScanner(
+            homeDirectory: home,
+            sizer: spySizer,
+            busyGuard: BusyProcessGuard(provider: MockRunningProcessProvider(names: [])),
+            whitelistStore: whitelist,
+            trashRouter: trashRouter,
+            trashEmptier: RecordingTrashEmptier()
+        )
+        let suiteName = "SmartCleanerTests.TabSettle.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = SmartCleanerStore(
+            homeDirectory: home,
+            devCacheScanner: devScanner,
+            appResidualScanner: AppResidualScanner(
+                homeDirectory: home,
+                installedAppProvider: StaticInstalledAppProvider(apps: []),
+                whitelistStore: whitelist,
+                trashRouter: trashRouter
+            ),
+            whitelistStore: whitelist,
+            auditLogStore: CleanerAuditLogStore(fileURL: tempRoot.appendingPathComponent("audit.json")),
+            moCLIDetector: cliSpy,
+            defaults: defaults,
+            categoriesDefaultsKey: "test.tabsettle.categories",
+            transitionSettleDelay: .milliseconds(80)
+        )
+        let cliCallsAfterInit = cliSpy.callCount
+
+        store.setSurfaceActive(isVisible: true, isSelectedTab: true)
+        XCTAssertEqual(spySizer.measureCallCount, 0, "Tab switch tick must defer filesystem scan past settle window")
+        XCTAssertEqual(cliSpy.callCount, cliCallsAfterInit, "Tab switch tick must not call detectInstalledCLIPath() synchronously on @MainActor")
+
+        for _ in 0..<40 where store.lastCacheScanAt == nil || store.isScanningCaches {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(store.lastCacheScanAt)
+        let firstScanCount = spySizer.measureCallCount
+        XCTAssertGreaterThan(firstScanCount, 0)
+        XCTAssertGreaterThan(cliSpy.callCount, cliCallsAfterInit)
+
+        store.setSurfaceActive(isVisible: false, isSelectedTab: false)
+        store.setSurfaceActive(isVisible: true, isSelectedTab: true)
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertEqual(spySizer.measureCallCount, firstScanCount, "Re-selecting SmartCleaner within 60s with unchanged roots should reuse fresh scan results")
+        store.stopAllScans()
+    }
+
     // MARK: - Helpers
 
     private func makeTempWorkspace() throws -> (root: URL, home: URL) {
@@ -1007,5 +1069,23 @@ private struct MockMoCLIDetector: MoCLIDetecting {
 
     func detectInstalledCLIPath() -> String? {
         path
+    }
+}
+
+private final class CountingMoCLIDetector: MoCLIDetecting, @unchecked Sendable {
+    private let path: String?
+    private let countLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+    init(path: String?) {
+        self.path = path
+    }
+
+    var callCount: Int {
+        countLock.withLock { $0 }
+    }
+
+    func detectInstalledCLIPath() -> String? {
+        countLock.withLock { $0 += 1 }
+        return path
     }
 }

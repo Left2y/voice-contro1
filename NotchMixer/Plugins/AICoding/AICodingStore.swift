@@ -29,6 +29,8 @@ final class AICodingStore: ObservableObject {
 
     @Published private(set) var snapshots: [AIProviderSnapshot] = []
     @Published private(set) var sessions: [AISessionSummary] = []
+    @Published private(set) var sessionCountsByProvider: [AIProviderKind: Int] = [:]
+    @Published private(set) var sortedSessionProviders: [AIProviderKind] = []
     @Published private(set) var activeSessionCount: Int = 0
     @Published private(set) var hasWaitingApproval: Bool = false
     @Published private(set) var todayTokens: AITokenBreakdown = .zero
@@ -66,12 +68,14 @@ final class AICodingStore: ObservableObject {
     private let directQuotaProvider: any DirectQuotaProviding
     private let terminalActivator: TerminalWindowActivator
     private let refreshInterval: TimeInterval
+    private let transitionSettleDelay: Duration
     private let nowProvider: @Sendable () -> Date
     private let calendar: Calendar
 
     private var refreshTimer: Timer?
     private var refreshTask: Task<Void, Never>?
     private var refreshGeneration: UInt64 = 0
+    private var isSelectedTab = false
     private var lastEmittedKeepAwakeActive = false
     private var lastMagpieDisconnectedAt: Date?
     private var lastMagpieDisconnectedReason: String?
@@ -81,6 +85,7 @@ final class AICodingStore: ObservableObject {
         httpTransport: any HTTPTransport = URLSessionHTTPTransport.shared, magpieClient: (any MagpieGatewayClientProtocol)? = nil,
         localParser: (any LocalAgentSessionParsing)? = nil, directQuotaProvider: (any DirectQuotaProviding)? = nil,
         terminalActivator: TerminalWindowActivator? = nil, refreshInterval: TimeInterval = AICodingStore.defaultRefreshInterval,
+        transitionSettleDelay: Duration? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() }, calendar: Calendar = .autoupdatingCurrent
     ) {
         self.defaults = defaults
@@ -89,7 +94,10 @@ final class AICodingStore: ObservableObject {
         self.injectedMagpieClient = magpieClient; self.injectedLocalParser = localParser
         self.directQuotaProvider = directQuotaProvider ?? DirectQuotaAggregator(transport: httpTransport)
         self.terminalActivator = terminalActivator ?? TerminalWindowActivator()
-        self.refreshInterval = max(refreshInterval, 0.5); self.nowProvider = nowProvider; self.calendar = calendar
+        self.refreshInterval = max(refreshInterval, 0.5)
+        let isTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.transitionSettleDelay = transitionSettleDelay ?? (isTest ? .zero : .milliseconds(260))
+        self.nowProvider = nowProvider; self.calendar = calendar
 
         self.pricingCatalog = TokenPricingCatalog(customOverrides: store.load())
         self.currency = defaults.string(forKey: Keys.currency).flatMap(AICurrency.init(rawValue:)) ?? .usd
@@ -115,10 +123,29 @@ final class AICodingStore: ObservableObject {
         if lastEmittedKeepAwakeActive { lastEmittedKeepAwakeActive = false; onKeepAwakePreferenceChanged?(false, nil) }
     }
 
+    func setSurfaceVisibility(isVisible: Bool, isSelectedTab: Bool) {
+        self.isSelectedTab = isSelectedTab
+        setVisible(isVisible, settleBeforeRefresh: isVisible && isSelectedTab)
+    }
+
     func setVisible(_ visible: Bool) {
+        setVisible(visible, settleBeforeRefresh: false)
+    }
+
+    private func setVisible(_ visible: Bool, settleBeforeRefresh: Bool) {
         guard isVisible != visible else { return }
         isVisible = visible
-        if visible { updateTimer(); triggerVisibleRefresh() } else { cancelInFlightRefresh(); stopTimer() }
+        if visible {
+            updateTimer()
+            if settleBeforeRefresh, !snapshots.isEmpty,
+               let last = lastUpdatedAt, nowProvider().timeIntervalSince(last) < min(2.5, refreshInterval * 0.5) {
+                return
+            }
+            triggerVisibleRefresh(afterSettle: settleBeforeRefresh)
+        } else {
+            cancelInFlightRefresh()
+            stopTimer()
+        }
     }
 
     func setSuspended(_ suspended: Bool) {
@@ -178,11 +205,19 @@ final class AICodingStore: ObservableObject {
         pricingCatalog = TokenPricingCatalog(customOverrides: overrides, usdToCNYRate: pricingCatalog.usdToCNYRate)
     }
 
-    private func triggerVisibleRefresh() { if isStarted && isVisible && !isSuspended { scheduleImmediateRefresh() } }
+    private func triggerVisibleRefresh(afterSettle: Bool = false) {
+        if isStarted && isVisible && !isSuspended {
+            scheduleImmediateRefresh(after: afterSettle ? transitionSettleDelay : .zero)
+        }
+    }
 
-    private func scheduleImmediateRefresh() {
+    private func scheduleImmediateRefresh(after delay: Duration = .zero) {
         refreshTask?.cancel()
-        refreshTask = Task { @MainActor [weak self] in guard let self, !Task.isCancelled else { return }; await self.executeRefresh() }
+        refreshTask = Task { @MainActor [weak self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            guard let self, !Task.isCancelled, self.isStarted, self.isVisible, !self.isSuspended else { return }
+            await self.executeRefresh()
+        }
     }
 
     private func cancelInFlightRefresh() {
@@ -217,7 +252,35 @@ final class AICodingStore: ObservableObject {
 
         let (localResult, directQuotas) = await (localScanTask, directQuotasTask)
         guard !Task.isCancelled, refreshGeneration == gen else { return }
-        applyRefreshResult(magpieResult: magpieResult, directQuotas: directQuotas, localResult: localResult, timestamp: now)
+
+        let nextMagpieStatus: AIQuotaWindow.Status
+        let nextMagpieDetail: String?
+        switch magpieResult {
+        case .connected:
+            nextMagpieStatus = .connected; nextMagpieDetail = nil
+        case let .disconnected(reason):
+            nextMagpieStatus = .disconnected; nextMagpieDetail = reason
+        case let .error(reason):
+            nextMagpieStatus = .error; nextMagpieDetail = reason
+        }
+
+        let cal = calendar, useMagpie = useMagpieGateway, customBalanceEnabled = customAPIBalanceEnabled, customBalances = customBalancesUSD
+        let computed = await Task.detached(priority: .utility) {
+            Self.computeRefreshSummary(
+                magpieResult: magpieResult,
+                magpieStatus: nextMagpieStatus,
+                magpieDetail: nextMagpieDetail,
+                useMagpie: useMagpie,
+                customAPIBalanceEnabled: customBalanceEnabled,
+                customBalancesUSD: customBalances,
+                directQuotas: directQuotas,
+                localResult: localResult,
+                calendar: cal,
+                timestamp: now
+            )
+        }.value
+        guard !Task.isCancelled, refreshGeneration == gen else { return }
+        applyComputedRefreshSummary(computed, magpieStatus: nextMagpieStatus, magpieDetail: nextMagpieDetail, timestamp: now)
     }
 
     private func updateTimer() {
@@ -234,18 +297,41 @@ final class AICodingStore: ObservableObject {
 
     private func stopTimer() { refreshTimer?.invalidate(); refreshTimer = nil }
 
-    private func applyRefreshResult(magpieResult: MagpieFetchResult, directQuotas: [DirectProviderQuotaPayload], localResult: LocalAgentScanResult, timestamp: Date) {
+    private struct ComputedRefreshSummary: Sendable {
+        let snapshots: [AIProviderSnapshot]
+        let sessions: [AISessionSummary]
+        let sessionCountsByProvider: [AIProviderKind: Int]
+        let sortedSessionProviders: [AIProviderKind]
+        let activeSessionCount: Int
+        let hasWaitingApproval: Bool
+        let todayTokens: AITokenBreakdown
+        let todayEstimatedCostUSD: Double?
+        let directConnectedProviderCount: Int
+        let activeQuotaSourceSummary: String
+    }
+
+    nonisolated private static func computeRefreshSummary(
+        magpieResult: MagpieFetchResult,
+        magpieStatus: AIQuotaWindow.Status,
+        magpieDetail: String?,
+        useMagpie: Bool,
+        customAPIBalanceEnabled: Bool,
+        customBalancesUSD: [String: Double],
+        directQuotas: [DirectProviderQuotaPayload],
+        localResult: LocalAgentScanResult,
+        calendar: Calendar,
+        timestamp: Date
+    ) -> ComputedRefreshSummary {
         let mergedSessions: [AISessionSummary]
         var magpieQuotas: [AIProviderKind: MagpieProviderQuotaPayload] = [:]
         var magpieUsage: [AIProviderKind: MagpieProviderUsagePayload] = [:]
 
         switch magpieResult {
         case let .connected(gw):
-            magpieStatus = .connected; magpieStatusDetail = nil
             gw.quotas.forEach { magpieQuotas[$0.provider] = $0 }; gw.usage.forEach { magpieUsage[$0.provider] = $0 }
             mergedSessions = Self.mergeSessions(gatewaySessions: gw.sessions, localSessions: localResult.sessions)
-        case let .disconnected(reason): magpieStatus = .disconnected; magpieStatusDetail = reason; mergedSessions = localResult.sessions
-        case let .error(reason): magpieStatus = .error; magpieStatusDetail = reason; mergedSessions = localResult.sessions
+        case .disconnected, .error:
+            mergedSessions = localResult.sessions
         }
 
         var directByProvider = localResult.providerQuotas
@@ -259,6 +345,10 @@ final class AICodingStore: ObservableObject {
         candidates.formUnion(mergedSessions.map(\.provider)); candidates.formUnion(localResult.providerTokens.keys)
 
         let sessionsByProvider = Dictionary(grouping: mergedSessions, by: \.provider)
+        let sessionCounts = sessionsByProvider.mapValues(\.count)
+        let sortedProviders = sessionCounts.keys.sorted {
+            $0.sortPriority != $1.sortPriority ? $0.sortPriority < $1.sortPriority : $0.rawValue < $1.rawValue
+        }
         var newSnapshots: [AIProviderSnapshot] = []
         var directCount = 0, magpieCount = 0
 
@@ -273,7 +363,7 @@ final class AICodingStore: ObservableObject {
             let sessTodayCosts: [Double] = pSess.compactMap { $0.todayEstimatedCostUSD ?? (($0.todayTokens == nil && calendar.isDate($0.updatedAt, inSameDayAs: timestamp)) ? $0.estimatedCostUSD : nil) }
             let todayCost = usage?.todayEstimatedCostUSD ?? localResult.todayProviderCostsUSD[provider] ?? (sessTodayCosts.isEmpty ? nil : sessTodayCosts.reduce(0, +))
 
-            let resolved = Self.resolveQuota(direct: dQ, magpie: mQ, magpieStatus: magpieStatus, magpieDetail: magpieStatusDetail, useMagpie: useMagpieGateway, hasLocalData: !pSess.isEmpty || tokens != .zero, hasUsage: usage != nil)
+            let resolved = Self.resolveQuota(direct: dQ, magpie: mQ, magpieStatus: magpieStatus, magpieDetail: magpieDetail, useMagpie: useMagpie, hasLocalData: !pSess.isEmpty || tokens != .zero, hasUsage: usage != nil)
             if !AIProviderKind.trackedDefaultProviders.contains(provider) && resolved.status != .connected && resolved.windows.isEmpty && resolved.balanceText == nil && usage == nil && pSess.isEmpty { continue }
             if resolved.status == .connected {
                 if resolved.source == .direct || resolved.source == .localCache { directCount += 1 } else if resolved.source == .magpie { magpieCount += 1 }
@@ -297,33 +387,58 @@ final class AICodingStore: ObservableObject {
             return $0.provider.sortPriority != $1.provider.sortPriority ? $0.provider.sortPriority < $1.provider.sortPriority : $0.provider.rawValue < $1.provider.rawValue
         }
 
-        let prevActive = activeSessionCount, prevWaiting = hasWaitingApproval
         let newActive = mergedSessions.count(where: { $0.state.isActive }), newWaiting = mergedSessions.contains(where: { $0.state == .waitingApproval })
         let aggToday = newSnapshots.reduce(.zero) { $0 + $1.todayTokens }, knownCosts = newSnapshots.compactMap(\.todayEstimatedCostUSD)
-        todayTokens = aggToday; todayEstimatedCostUSD = !knownCosts.isEmpty ? knownCosts.reduce(0, +) : (aggToday == .zero ? 0.0 : nil)
-        snapshots = newSnapshots; sessions = mergedSessions; activeSessionCount = newActive; hasWaitingApproval = newWaiting
-        directConnectedProviderCount = directCount
-        activeQuotaSourceSummary = if directCount > 0 && magpieStatus == .connected { "直连 + Magpie" }
+        let summary = if directCount > 0 && magpieStatus == .connected { "直连 + Magpie" }
             else if directCount > 0 { "直连探测 (\(directCount))" }
             else if magpieStatus == .connected { magpieCount > 0 ? "Magpie (\(magpieCount))" : "Magpie 已连接" }
             else if case .error = magpieStatus { "网关异常" }
-            else { useMagpieGateway ? "仅本地日志" : "仅本地模式" }
+            else { useMagpie ? "仅本地日志" : "仅本地模式" }
+
+        return ComputedRefreshSummary(
+            snapshots: newSnapshots,
+            sessions: mergedSessions,
+            sessionCountsByProvider: sessionCounts,
+            sortedSessionProviders: sortedProviders,
+            activeSessionCount: newActive,
+            hasWaitingApproval: newWaiting,
+            todayTokens: aggToday,
+            todayEstimatedCostUSD: !knownCosts.isEmpty ? knownCosts.reduce(0, +) : (aggToday == .zero ? 0.0 : nil),
+            directConnectedProviderCount: directCount,
+            activeQuotaSourceSummary: summary
+        )
+    }
+
+    private func applyComputedRefreshSummary(_ computed: ComputedRefreshSummary, magpieStatus nextMagpieStatus: AIQuotaWindow.Status, magpieDetail nextMagpieDetail: String?, timestamp: Date) {
+        let prevActive = activeSessionCount, prevWaiting = hasWaitingApproval
+        if magpieStatus != nextMagpieStatus { magpieStatus = nextMagpieStatus }
+        if magpieStatusDetail != nextMagpieDetail { magpieStatusDetail = nextMagpieDetail }
+        if todayTokens != computed.todayTokens { todayTokens = computed.todayTokens }
+        if todayEstimatedCostUSD != computed.todayEstimatedCostUSD { todayEstimatedCostUSD = computed.todayEstimatedCostUSD }
+        if snapshots != computed.snapshots { snapshots = computed.snapshots }
+        if sessions != computed.sessions { sessions = computed.sessions }
+        if sessionCountsByProvider != computed.sessionCountsByProvider { sessionCountsByProvider = computed.sessionCountsByProvider }
+        if sortedSessionProviders != computed.sortedSessionProviders { sortedSessionProviders = computed.sortedSessionProviders }
+        if activeSessionCount != computed.activeSessionCount { activeSessionCount = computed.activeSessionCount }
+        if hasWaitingApproval != computed.hasWaitingApproval { hasWaitingApproval = computed.hasWaitingApproval }
+        if directConnectedProviderCount != computed.directConnectedProviderCount { directConnectedProviderCount = computed.directConnectedProviderCount }
+        if activeQuotaSourceSummary != computed.activeQuotaSourceSummary { activeQuotaSourceSummary = computed.activeQuotaSourceSummary }
         lastUpdatedAt = timestamp
 
-        if newActive != prevActive { onActiveSessionCountChanged?(newActive) }
-        if newWaiting != prevWaiting {
-            onWaitingApprovalChanged?(newWaiting)
-            if newWaiting && audioDuckOnWaitingApproval { onAudioDuckRequested?(4.0) }
+        if computed.activeSessionCount != prevActive { onActiveSessionCountChanged?(computed.activeSessionCount) }
+        if computed.hasWaitingApproval != prevWaiting {
+            onWaitingApprovalChanged?(computed.hasWaitingApproval)
+            if computed.hasWaitingApproval && audioDuckOnWaitingApproval { onAudioDuckRequested?(4.0) }
         }
         emitKeepAwakeStateIfNeeded()
     }
 
-    private struct ResolvedQuota {
+    nonisolated private struct ResolvedQuota {
         let displayName, planName, message, balanceText: String?
         let status: AIQuotaWindow.Status; let windows: [AIQuotaWindow]; let balanceUSD: Double?; let source: AIDataSource; let updatedAt: Date?
     }
 
-    private static func resolveQuota(direct: DirectProviderQuotaPayload?, magpie: MagpieProviderQuotaPayload?, magpieStatus: AIQuotaWindow.Status, magpieDetail: String?, useMagpie: Bool, hasLocalData: Bool, hasUsage: Bool) -> ResolvedQuota {
+    nonisolated private static func resolveQuota(direct: DirectProviderQuotaPayload?, magpie: MagpieProviderQuotaPayload?, magpieStatus: AIQuotaWindow.Status, magpieDetail: String?, useMagpie: Bool, hasLocalData: Bool, hasUsage: Bool) -> ResolvedQuota {
         func mapD(_ d: DirectProviderQuotaPayload) -> ResolvedQuota { ResolvedQuota(displayName: d.displayName, planName: d.planName, message: d.statusMessage, balanceText: d.balanceDisplayText, status: d.status, windows: d.windows, balanceUSD: d.balanceUSD, source: d.source, updatedAt: d.updatedAt) }
         func mapM(_ m: MagpieProviderQuotaPayload) -> ResolvedQuota { ResolvedQuota(displayName: m.displayName, planName: m.planName, message: m.statusMessage, balanceText: m.balanceDisplayText, status: m.status, windows: m.windows, balanceUSD: m.balanceUSD, source: .magpie, updatedAt: m.updatedAt) }
         let dHas = direct.map { $0.status == .connected && (!$0.windows.isEmpty || $0.balanceDisplayText != nil) } ?? false
@@ -343,7 +458,7 @@ final class AICodingStore: ObservableObject {
         return ResolvedQuota(displayName: nil, planName: nil, message: msg, balanceText: nil, status: magpieStatus == .error ? .error : .disconnected, windows: [], balanceUSD: nil, source: hasLocalData ? .localLogs : .unavailable, updatedAt: nil)
     }
 
-    private static func shouldPreferDirect(_ cand: DirectProviderQuotaPayload, over cur: DirectProviderQuotaPayload) -> Bool {
+    nonisolated private static func shouldPreferDirect(_ cand: DirectProviderQuotaPayload, over cur: DirectProviderQuotaPayload) -> Bool {
         if (cand.source == .direct) != (cur.source == .direct) { return cand.source == .direct }
         let cc = cand.status == .connected && (!cand.windows.isEmpty || cand.balanceDisplayText != nil)
         let ec = cur.status == .connected && (!cur.windows.isEmpty || cur.balanceDisplayText != nil)
@@ -357,7 +472,7 @@ final class AICodingStore: ObservableObject {
         onKeepAwakePreferenceChanged?(shouldHold, shouldHold ? "AI 会话运行中 (\(activeSessionCount))" : nil)
     }
 
-    private static func mergeSessions(gatewaySessions: [AISessionSummary], localSessions: [AISessionSummary]) -> [AISessionSummary] {
+    nonisolated private static func mergeSessions(gatewaySessions: [AISessionSummary], localSessions: [AISessionSummary]) -> [AISessionSummary] {
         var seen: Set<String> = []
         return (localSessions + gatewaySessions).filter { s in
             let pfx = "\(s.provider.rawValue):"

@@ -1,11 +1,19 @@
 import Foundation
 import SwiftUI
 
-enum PluginSurfaceKind: Hashable, Sendable { case notchCompact, notchExpanded, menuBarPanel }
+enum PluginSurfaceKind: Hashable, Sendable { case notchCompact, notchExpanded, menuBarPanel, desktopWindow }
+
+enum ControlCenterDestination: Hashable, Sendable {
+    case plugin(String)
+    case appearance
+    case plugins
+    case updates
+}
 
 @MainActor
 final class PluginRegistry: ObservableObject {
     enum CompactSlotMode: String, Codable, CaseIterable, Sendable { case followSelectedTab, custom }
+    enum SurfaceMaterial: String, Codable, CaseIterable, Sendable { case liquidGlass, classic }
     private enum CompactSlot { case leading, trailing }
     nonisolated static let disabledCompactSlotToken = "__none__"
 
@@ -17,14 +25,25 @@ final class PluginRegistry: ObservableObject {
     @Published private(set) var compactTrailingPluginID: String?
     @Published private(set) var autoTakeoverCompactOnMusic: Bool = true
     @Published private(set) var isLiveMediaTakeoverActive: Bool = false
+    @Published private(set) var surfaceMaterial: SurfaceMaterial = .liquidGlass
+    @Published private(set) var nativeGlassStyle: MixerNativeGlassStyle = .clear
+    @Published private(set) var glassAppearanceMode: MixerGlassAppearanceMode = .dark
+    @Published private(set) var glassTintPreset: MixerGlassTintPreset = .none
+    @Published private(set) var glassBlur: Double = MixerGlassAppearanceConfig.defaultBlur
+    @Published private(set) var glassClarity: Double = MixerGlassAppearanceConfig.defaultClarity
+    @Published private(set) var glassDarkTint: Double = MixerGlassAppearanceConfig.defaultDarkTint
+    @Published private(set) var glassAppearanceConfig = MixerGlassAppearanceConfig()
+    @Published private(set) var availableUpdateTag: String?
     @Published var isShowingSettings = false
+    var onRequestOpenControlCenter: ((ControlCenterDestination) -> Void)?
 
     let eventBus: PluginEventBus, scheduler: PluginScheduler
     private let userDefaults: UserDefaults, keyPrefix: String
     private weak var visualRefreshCoordinator: MixerVisualRefreshCoordinator?
     private var pluginsByID: [String: any IslandPlugin] = [:], activeSurfaces: Set<PluginSurfaceKind> = [], isInteractionSuspended = false
+    private var cachedEnabledPlugins: [any IslandPlugin] = [], cachedTabPlugins: [any IslandPlugin] = []
     private var lastNotifiedVisibility: [String: (isVisible: Bool, isSelectedTab: Bool)] = [:], tabSelectionListeners: [UUID: @MainActor (String?) -> Void] = [:]
-    private var preferredStoredTabID, returnTabIDAfterMediaTakeover: String?
+    private var preferredStoredTabID, persistedSelectedTabID, returnTabIDAfterMediaTakeover: String?
 
     private func key(_ suffix: String) -> String { "\(keyPrefix).\(suffix).v1" }
 
@@ -38,14 +57,52 @@ final class PluginRegistry: ObservableObject {
         compactTrailingPluginID = userDefaults.string(forKey: "\(keyPrefix).compactTrailing.v1")
         if let raw = userDefaults.string(forKey: "\(keyPrefix).compactSlotMode.v1"), let m = CompactSlotMode(rawValue: raw) { compactSlotMode = m }
         else { compactSlotMode = (compactLeadingPluginID != nil || compactTrailingPluginID != nil) ? .custom : .followSelectedTab }
-        if let storedTab = userDefaults.string(forKey: "\(keyPrefix).selectedTab.v1") { preferredStoredTabID = storedTab; selectedTabID = storedTab }
+        if let storedTab = userDefaults.string(forKey: "\(keyPrefix).selectedTab.v1") {
+            preferredStoredTabID = storedTab
+            persistedSelectedTabID = storedTab
+            selectedTabID = storedTab
+        }
         autoTakeoverCompactOnMusic = userDefaults.object(forKey: "\(keyPrefix).autoTakeoverCompactOnMusic.v1") as? Bool ?? true
+        if let rawMaterial = userDefaults.string(forKey: "\(keyPrefix).surfaceMaterial.v1"),
+           let storedMaterial = SurfaceMaterial(rawValue: rawMaterial) {
+            surfaceMaterial = storedMaterial
+        }
+        if let rawStyle = userDefaults.string(forKey: "\(keyPrefix).nativeGlassStyle.v1"),
+           let storedStyle = MixerNativeGlassStyle(rawValue: rawStyle) {
+            nativeGlassStyle = storedStyle
+        }
+        if let rawAppearance = userDefaults.string(forKey: "\(keyPrefix).glassAppearanceMode.v1"),
+           let storedAppearance = MixerGlassAppearanceMode(rawValue: rawAppearance) {
+            glassAppearanceMode = storedAppearance
+        }
+        if let rawTint = userDefaults.string(forKey: "\(keyPrefix).glassTintPreset.v1"),
+           let storedTint = MixerGlassTintPreset(rawValue: rawTint) {
+            glassTintPreset = storedTint
+        }
+        if let storedBlur = userDefaults.object(forKey: "\(keyPrefix).glassBlur.v1") as? Double {
+            glassBlur = MixerGlassAppearanceConfig.clampBlur(storedBlur)
+        }
+        if let storedClarity = userDefaults.object(forKey: "\(keyPrefix).glassClarity.v1") as? Double {
+            glassClarity = MixerGlassAppearanceConfig.clampClarity(storedClarity)
+        }
+        if let storedDarkTint = userDefaults.object(forKey: "\(keyPrefix).glassDarkTint.v1") as? Double {
+            glassDarkTint = MixerGlassAppearanceConfig.clampDarkTint(storedDarkTint)
+        }
+        syncGlassAppearanceConfig()
     }
 
     func setVisualRefreshCoordinator(_ coordinator: MixerVisualRefreshCoordinator?) { visualRefreshCoordinator = coordinator }
-    var enabledPlugins: [any IslandPlugin] { orderedPlugins.filter { enabledPluginIDs.contains($0.id) } }
-    var tabPlugins: [any IslandPlugin] { enabledPlugins.filter { $0.panelLayoutSpec != nil } }
-    var selectedPlugin: (any IslandPlugin)? { (selectedTabID.flatMap { id in tabPlugins.first { $0.id == id } }) ?? tabPlugins.first }
+    var enabledPlugins: [any IslandPlugin] { cachedEnabledPlugins }
+    var tabPlugins: [any IslandPlugin] { cachedTabPlugins }
+    var selectedPlugin: (any IslandPlugin)? {
+        if let selectedTabID,
+           enabledPluginIDs.contains(selectedTabID),
+           let candidate = pluginsByID[selectedTabID],
+           candidate.panelLayoutSpec != nil {
+            return candidate
+        }
+        return cachedTabPlugins.first
+    }
     var liveMediaTakeoverPlugin: (any IslandPlugin)? {
         (compactSlotMode == .followSelectedTab && autoTakeoverCompactOnMusic && isLiveMediaTakeoverActive && enabledPluginIDs.contains(AudioMixerPlugin.pluginID)) ? pluginsByID[AudioMixerPlugin.pluginID] : nil
     }
@@ -76,11 +133,12 @@ final class PluginRegistry: ObservableObject {
             if pluginID == AudioMixerPlugin.pluginID { isLiveMediaTakeoverActive = false; restoreTabAfterMediaTakeoverIfNeeded() }
             else if returnTabIDAfterMediaTakeover == pluginID { returnTabIDAfterMediaTakeover = nil }
             let wasSelected = (selectedTabID == pluginID)
-            enabledPluginIDs.remove(pluginID); lastNotifiedVisibility.removeValue(forKey: pluginID)
+            enabledPluginIDs.remove(pluginID); rebuildPluginCaches(); lastNotifiedVisibility.removeValue(forKey: pluginID)
             plugin.onSurfaceVisibilityChanged(isVisible: false, isSelectedTab: false); plugin.onDisable(); scheduler.unregisterTasks(forPluginID: pluginID)
             if wasSelected {
                 let fallback = tabPlugins.first?.id; preferredStoredTabID = fallback; selectedTabID = fallback
-                if let fallback { userDefaults.set(fallback, forKey: key("selectedTab")) } else { userDefaults.removeObject(forKey: key("selectedTab")) }
+                if let fallback { persistedSelectedTabID = fallback; userDefaults.set(fallback, forKey: key("selectedTab")) }
+                else { persistedSelectedTabID = nil; userDefaults.removeObject(forKey: key("selectedTab")) }
                 notifyTabSelectionListeners()
             }
         }
@@ -89,10 +147,17 @@ final class PluginRegistry: ObservableObject {
 
     func selectTab(_ pluginID: String) {
         guard enabledPluginIDs.contains(pluginID), pluginsByID[pluginID]?.panelLayoutSpec != nil else { return }
-        isShowingSettings = false; returnTabIDAfterMediaTakeover = nil; preferredStoredTabID = pluginID
-        if userDefaults.string(forKey: key("selectedTab")) != pluginID { userDefaults.set(pluginID, forKey: key("selectedTab")) }
+        if isShowingSettings { isShowingSettings = false }
+        returnTabIDAfterMediaTakeover = nil
+        preferredStoredTabID = pluginID
+        if persistedSelectedTabID != pluginID {
+            persistedSelectedTabID = pluginID
+            userDefaults.set(pluginID, forKey: key("selectedTab"))
+        }
         guard selectedTabID != pluginID else { return }
-        selectedTabID = pluginID; reconcileSurfaceVisibility(); notifyTabSelectionListeners()
+        selectedTabID = pluginID
+        notifyTabSelectionListeners()
+        reconcileSurfaceVisibility()
     }
 
     func movePlugin(id: String, by delta: Int) {
@@ -106,9 +171,117 @@ final class PluginRegistry: ObservableObject {
     func setAutoTakeoverCompactOnMusic(_ enabled: Bool) { guard autoTakeoverCompactOnMusic != enabled else { return }; autoTakeoverCompactOnMusic = enabled; userDefaults.set(enabled, forKey: key("autoTakeoverCompactOnMusic")); restoreTakeoverIfNotExpanded(shouldRestore: !enabled); reconcileSurfaceVisibility() }
     func setLiveMediaTakeoverActive(_ active: Bool) { guard isLiveMediaTakeoverActive != active else { return }; isLiveMediaTakeoverActive = active; restoreTakeoverIfNotExpanded(shouldRestore: !active); reconcileSurfaceVisibility() }
 
+    private func syncGlassAppearanceConfig() {
+        let updated = MixerGlassAppearanceConfig(
+            usesLiquidGlass: surfaceMaterial == .liquidGlass,
+            nativeStyle: nativeGlassStyle,
+            appearanceMode: glassAppearanceMode,
+            tintPreset: glassTintPreset,
+            blurAmount: glassBlur,
+            clarity: glassClarity,
+            darkTint: glassDarkTint
+        )
+        if glassAppearanceConfig != updated {
+            glassAppearanceConfig = updated
+        }
+    }
+
+    func setSurfaceMaterial(_ material: SurfaceMaterial) {
+        guard surfaceMaterial != material else { return }
+        surfaceMaterial = material
+        userDefaults.set(material.rawValue, forKey: key("surfaceMaterial"))
+        syncGlassAppearanceConfig()
+    }
+
+    func setNativeGlassStyle(_ style: MixerNativeGlassStyle) {
+        guard nativeGlassStyle != style else { return }
+        nativeGlassStyle = style
+        userDefaults.set(style.rawValue, forKey: key("nativeGlassStyle"))
+        syncGlassAppearanceConfig()
+    }
+
+    func setGlassAppearanceMode(_ mode: MixerGlassAppearanceMode) {
+        guard glassAppearanceMode != mode else { return }
+        glassAppearanceMode = mode
+        userDefaults.set(mode.rawValue, forKey: key("glassAppearanceMode"))
+        syncGlassAppearanceConfig()
+    }
+
+    func setGlassTintPreset(_ preset: MixerGlassTintPreset) {
+        guard glassTintPreset != preset else { return }
+        glassTintPreset = preset
+        userDefaults.set(preset.rawValue, forKey: key("glassTintPreset"))
+        syncGlassAppearanceConfig()
+    }
+
+    func setGlassBlur(_ blur: Double) {
+        let clamped = MixerGlassAppearanceConfig.clampBlur(blur)
+        guard abs(glassBlur - clamped) > 0.0005 else { return }
+        glassBlur = clamped
+        userDefaults.set(clamped, forKey: key("glassBlur"))
+        syncGlassAppearanceConfig()
+    }
+
+    func setGlassClarity(_ clarity: Double) {
+        let clamped = MixerGlassAppearanceConfig.clampClarity(clarity)
+        guard abs(glassClarity - clamped) > 0.0005 else { return }
+        glassClarity = clamped
+        userDefaults.set(clamped, forKey: key("glassClarity"))
+        syncGlassAppearanceConfig()
+    }
+
+    func setGlassDarkTint(_ tint: Double) {
+        let clamped = MixerGlassAppearanceConfig.clampDarkTint(tint)
+        guard abs(glassDarkTint - clamped) > 0.0005 else { return }
+        glassDarkTint = clamped
+        userDefaults.set(clamped, forKey: key("glassDarkTint"))
+        syncGlassAppearanceConfig()
+    }
+
+    func resetGlassAppearanceToDefaults() {
+        surfaceMaterial = .liquidGlass
+        nativeGlassStyle = .clear
+        glassAppearanceMode = .dark
+        glassTintPreset = .none
+        glassBlur = MixerGlassAppearanceConfig.defaultBlur
+        glassClarity = MixerGlassAppearanceConfig.defaultClarity
+        glassDarkTint = MixerGlassAppearanceConfig.defaultDarkTint
+        userDefaults.set(surfaceMaterial.rawValue, forKey: key("surfaceMaterial"))
+        userDefaults.set(nativeGlassStyle.rawValue, forKey: key("nativeGlassStyle"))
+        userDefaults.set(glassAppearanceMode.rawValue, forKey: key("glassAppearanceMode"))
+        userDefaults.set(glassTintPreset.rawValue, forKey: key("glassTintPreset"))
+        userDefaults.set(glassBlur, forKey: key("glassBlur"))
+        userDefaults.set(glassClarity, forKey: key("glassClarity"))
+        userDefaults.set(glassDarkTint, forKey: key("glassDarkTint"))
+        syncGlassAppearanceConfig()
+    }
+
+    func setAvailableUpdateTag(_ tag: String?) {
+        let normalized = tag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = (normalized?.isEmpty == false) ? normalized : nil
+        guard availableUpdateTag != resolved else { return }
+        availableUpdateTag = resolved
+    }
+
+    func requestOpenControlCenter(_ destination: ControlCenterDestination? = nil) {
+        let resolved: ControlCenterDestination
+        if let destination {
+            resolved = destination
+        } else if isShowingSettings {
+            resolved = .plugins
+        } else {
+            resolved = .plugin(selectedTabID ?? AudioMixerPlugin.pluginID)
+        }
+        if case let .plugin(pluginID) = resolved {
+            if isShowingSettings { isShowingSettings = false }
+            selectTab(pluginID)
+        }
+        onRequestOpenControlCenter?(resolved)
+    }
+
     func prepareForCompactExpand() {
         guard liveMediaTakeoverPlugin != nil, selectedPlugin?.id != AudioMixerPlugin.pluginID else { return }
-        returnTabIDAfterMediaTakeover = selectedTabID; selectedTabID = AudioMixerPlugin.pluginID; reconcileSurfaceVisibility(); notifyTabSelectionListeners()
+        returnTabIDAfterMediaTakeover = selectedTabID; selectedTabID = AudioMixerPlugin.pluginID; notifyTabSelectionListeners(); reconcileSurfaceVisibility()
     }
 
     func setCompactLeadingPluginID(_ pluginID: String?) { setCompactSlot(.leading, pluginID: pluginID) }
@@ -118,6 +291,10 @@ final class PluginRegistry: ObservableObject {
         if active { guard activeSurfaces.insert(surface).inserted else { return } }
         else { guard activeSurfaces.remove(surface) != nil else { return }; restoreTakeoverIfNotExpanded(shouldRestore: surface == .notchExpanded && !isLiveMediaTakeoverActive) }
         reconcileSurfaceVisibility()
+    }
+
+    func isSurfaceActive(_ surface: PluginSurfaceKind) -> Bool {
+        activeSurfaces.contains(surface)
     }
 
     func notifyInteractionSuspensionChanged(_ isSuspended: Bool) {
@@ -130,13 +307,17 @@ final class PluginRegistry: ObservableObject {
     func removeTabSelectionListener(_ token: UUID) { tabSelectionListeners.removeValue(forKey: token) }
 
     func disableAllForTermination() {
-        activeSurfaces.removeAll(); isShowingSettings = false; isLiveMediaTakeoverActive = false; returnTabIDAfterMediaTakeover = nil
-        for plugin in enabledPlugins { plugin.onSurfaceVisibilityChanged(isVisible: false, isSelectedTab: false); plugin.onDisable(); scheduler.unregisterTasks(forPluginID: plugin.id) }
-        enabledPluginIDs.removeAll(); lastNotifiedVisibility.removeAll(); scheduler.unregisterAll()
+        activeSurfaces.removeAll()
+        if isShowingSettings { isShowingSettings = false }
+        if isLiveMediaTakeoverActive { isLiveMediaTakeoverActive = false }
+        returnTabIDAfterMediaTakeover = nil
+        for plugin in cachedEnabledPlugins { plugin.onSurfaceVisibilityChanged(isVisible: false, isSelectedTab: false); plugin.onDisable(); scheduler.unregisterTasks(forPluginID: plugin.id) }
+        enabledPluginIDs.removeAll(); rebuildPluginCaches(); lastNotifiedVisibility.removeAll(); scheduler.unregisterAll()
     }
 
     private func enablePluginInstance(_ plugin: any IslandPlugin) {
         enabledPluginIDs.insert(plugin.id)
+        rebuildPluginCaches()
         plugin.onEnable(context: PluginContext(eventBus: eventBus, scheduler: scheduler, userDefaults: userDefaults, visualRefreshCoordinator: visualRefreshCoordinator))
         if isInteractionSuspended { plugin.onInteractionSuspensionChanged(isSuspended: true) }
     }
@@ -167,13 +348,20 @@ final class PluginRegistry: ObservableObject {
             case (nil, nil): return l.metadata.defaultOrder != r.metadata.defaultOrder ? l.metadata.defaultOrder < r.metadata.defaultOrder : l.id < r.id
             }
         }
+        rebuildPluginCaches()
+    }
+
+    private func rebuildPluginCaches() {
+        let enabled = orderedPlugins.filter { enabledPluginIDs.contains($0.id) }
+        cachedEnabledPlugins = enabled
+        cachedTabPlugins = enabled.filter { $0.panelLayoutSpec != nil }
     }
 
     private func ensureValidSelectedTab(notifyListeners: Bool, persistFallback: Bool) {
         let tabs = tabPlugins; if let selectedTabID, tabs.contains(where: { $0.id == selectedTabID }) { return }
         let next = tabs.first?.id; guard next != selectedTabID else { return }
         selectedTabID = next
-        if persistFallback, let next { preferredStoredTabID = next; userDefaults.set(next, forKey: key("selectedTab")) }
+        if persistFallback, let next { preferredStoredTabID = next; persistedSelectedTabID = next; userDefaults.set(next, forKey: key("selectedTab")) }
         if notifyListeners { notifyTabSelectionListeners() }
     }
 
@@ -189,7 +377,7 @@ final class PluginRegistry: ObservableObject {
     }
 
     private func reconcileSurfaceVisibility() {
-        let isPanel = activeSurfaces.contains(.notchExpanded) || activeSurfaces.contains(.menuBarPanel), isCompact = activeSurfaces.contains(.notchCompact), curTab = selectedPlugin?.id
+        let isPanel = activeSurfaces.contains(.notchExpanded) || activeSurfaces.contains(.menuBarPanel) || activeSurfaces.contains(.desktopWindow), isCompact = activeSurfaces.contains(.notchCompact), curTab = selectedPlugin?.id
         var compactIDs = Set<String>()
         if isCompact { if let id = compactLeadingPlugin?.id { compactIDs.insert(id) }; if let id = compactTrailingPlugin?.id { compactIDs.insert(id) } }
         scheduler.updateVisibility(isPanelVisible: isPanel, isCompactVisible: isCompact, selectedPluginID: curTab, compactPluginIDs: compactIDs)

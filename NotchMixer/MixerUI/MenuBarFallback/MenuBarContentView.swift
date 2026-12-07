@@ -5,6 +5,7 @@ struct MenuBarContentView: View {
     let model: AppModel
     @ObservedObject var panelState: MenuBarPanelViewState
     @ObservedObject private var registry: PluginRegistry
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     init(model: AppModel, panelState: MenuBarPanelViewState) {
         self.model = model
@@ -18,7 +19,14 @@ struct MenuBarContentView: View {
             PluginHairline(opacity: 0.075, horizontalPadding: 16)
             PluginActiveTabContainer(registry: registry, surfaceStyle: .menuBar, isActive: panelState.isPresented, emptyPadding: 24)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .environment(\.mixerLiquidGlassEnabled, registry.surfaceMaterial == .liquidGlass && !reduceTransparency)
+        .frame(
+            width: panelState.targetContentSize?.width,
+            height: panelState.targetContentSize?.height,
+            alignment: .top
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .clipped()
         .background(Color.clear)
         .scrollIndicators(.never)
         .onAppear { AppIconCache.shared.prewarm(model.visibleChannels) }

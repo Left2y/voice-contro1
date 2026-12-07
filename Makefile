@@ -7,7 +7,7 @@ RELEASE_DERIVED_DATA := .build/ReleaseDerivedData
 APP_NAME := Voice Contro1
 LOCAL_APP := $(abspath ..)/$(APP_NAME).app
 
-.PHONY: project build release install-local dmg test integration-test real-app-test ci clean
+.PHONY: project build release install-local dmg release-assets test integration-test real-app-test ci clean
 
 project:
 	xcodegen generate
@@ -32,6 +32,9 @@ install-local: release
 
 dmg: release
 	./scripts/package-dmg.sh '$(RELEASE_DERIVED_DATA)/Build/Products/Release/$(APP_NAME).app'
+
+release-assets: release
+	./scripts/package-release.sh '$(RELEASE_DERIVED_DATA)/Build/Products/Release/$(APP_NAME).app'
 
 test: project
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination '$(DESTINATION)' test

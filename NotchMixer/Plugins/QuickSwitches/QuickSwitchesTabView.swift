@@ -10,7 +10,6 @@ struct QuickSwitchesTabView: View {
     private let mint = PluginPalette.mint
 
     var body: some View {
-        let smoothMotion = AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion)
         VStack(spacing: 10) {
             header
             if let errorMessage = store.errorMessage {
@@ -22,8 +21,6 @@ struct QuickSwitchesTabView: View {
         }
         .padding(.horizontal, 2).padding(.top, 10).padding(.bottom, 10)
         .frame(maxWidth: .infinity, alignment: .top)
-        .animation(smoothMotion, value: store.errorMessage != nil)
-        .animation(smoothMotion, value: store.isLowPowerModeEnabled)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("快捷开关面板")
     }
@@ -56,7 +53,9 @@ struct QuickSwitchesTabView: View {
             }
             Spacer(minLength: 8)
             if let onOpenSettings { headerCircleButton("slider.horizontal.3", help: "自定义快捷开关", action: onOpenSettings) }
-            AppleRefreshIconButton(size: 28, iconSize: 11, help: "刷新系统开关状态", accessibilityLabel: "刷新系统开关状态", action: store.refreshSystemStates)
+            AppleRefreshIconButton(size: 28, iconSize: 11, help: "刷新系统开关状态", accessibilityLabel: "刷新系统开关状态") {
+                store.scheduleSystemStatesRefresh(afterSettle: false, includeMicrophone: true)
+            }
         }
     }
 

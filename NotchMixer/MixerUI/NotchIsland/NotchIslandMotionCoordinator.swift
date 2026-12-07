@@ -39,6 +39,19 @@ enum NotchIslandMotionPolicy {
         return CAMediaTimingFunction(controlPoints: p.0, p.1, p.2, p.3)
     }
 
+    /// Angular frequency `omega` (rad/s) for a critically-damped Apple Fluid spring.
+    static func springOmega(for kind: TransitionKind, duration: TimeInterval = duration) -> Double {
+        let safeDuration = max(duration, 0.05)
+        switch kind {
+        case .expand, .tabMorph:
+            return 8.8 / safeDuration
+        case .peek:
+            return 9.2 / safeDuration
+        case .collapse:
+            return 9.6 / safeDuration
+        }
+    }
+
     /// Evaluates the cubic Bezier Y value for normalized progress `t` in `[0, 1]`.
     static func evaluate(progress: Double, kind: TransitionKind) -> CGFloat {
         let clamped = min(max(progress, 0), 1)
@@ -82,17 +95,54 @@ enum NotchIslandMotionPolicy {
     }
 }
 
+/// Exact closed-form 1D critically-damped harmonic spring (`zeta = 1`).
+enum CriticallyDampedSpring {
+    struct State: Equatable, Sendable {
+        var value: CGFloat
+        var velocity: CGFloat
+    }
+
+    static func step(
+        current: CGFloat,
+        target: CGFloat,
+        velocity: CGFloat,
+        omega: Double,
+        dt: TimeInterval
+    ) -> State {
+        guard current.isFinite, target.isFinite, velocity.isFinite, omega.isFinite, omega > 0 else {
+            return State(value: target.isFinite ? target : 0, velocity: 0)
+        }
+        let clampedDt = max(dt, 0)
+        guard clampedDt > 0 else {
+            return State(value: current, velocity: velocity)
+        }
+        let y0 = Double(current - target)
+        let v0 = Double(velocity)
+        let c = v0 + omega * y0
+        let decay = exp(-omega * clampedDt)
+        let nextY = (y0 + c * clampedDt) * decay
+        let nextV = (v0 - omega * c * clampedDt) * decay
+        return State(
+            value: target + CGFloat(nextY),
+            velocity: CGFloat(nextV)
+        )
+    }
+}
+
 /// Drives 60–120 Hz synchronized size transitions across paired AppKit windows
-/// (`chromeWindow` + `contentWindow`) inside one atomic `CATransaction` per VSync.
+/// (`chromeWindow` + `contentWindow`) using a velocity-preserving critically-damped spring.
 @MainActor
 final class DualWindowFrameAnimator: NSObject {
     private var displayLink: CADisplayLink?
     private var fallbackTimer: Timer?
-    private var startSize = CGSize.zero
+    private var currentSize = CGSize.zero
     private var targetSize = CGSize.zero
-    private var duration: TimeInterval = NotchIslandMotionPolicy.duration
-    private var kind: NotchIslandMotionPolicy.TransitionKind = .expand
-    private var startedAt: CFTimeInterval?
+    private(set) var currentVelocity = CGSize.zero
+    private var omega: Double = NotchIslandMotionPolicy.springOmega(for: .expand)
+    private var maxDuration: TimeInterval = NotchIslandMotionPolicy.duration + 0.08
+    private var startedAt: CFTimeInterval = 0
+    private var lastStepTimestamp: CFTimeInterval = 0
+    private var hasProcessedDisplayTick = false
     private var onStep: ((CGSize) -> Void)?
     private var completion: ((Bool) -> Void)?
     private(set) var isAnimating = false
@@ -106,18 +156,54 @@ final class DualWindowFrameAnimator: NSObject {
         onStep: @escaping (CGSize) -> Void,
         completion: ((Bool) -> Void)?
     ) {
+        let previousSize = currentSize
+        let previousVelocity = currentVelocity
+        let wasAnimating = isAnimating
+
         cancel(notifyIncomplete: true)
 
-        self.startSize = initialSize
-        self.targetSize = destinationSize
-        self.duration = max(duration, 0.001)
-        self.kind = kind
-        self.startedAt = nil
+        let safeInitial = CGSize(
+            width: initialSize.width.isFinite ? initialSize.width : destinationSize.width,
+            height: initialSize.height.isFinite ? initialSize.height : destinationSize.height
+        )
+        let safeTarget = CGSize(
+            width: destinationSize.width.isFinite ? destinationSize.width : safeInitial.width,
+            height: destinationSize.height.isFinite ? destinationSize.height : safeInitial.height
+        )
+
+        let canPreserveMomentum = wasAnimating
+            && hypot(safeInitial.width - previousSize.width, safeInitial.height - previousSize.height) <= 4.0
+        let springStartSize = canPreserveMomentum ? previousSize : safeInitial
+        let inheritedVelocity = canPreserveMomentum ? previousVelocity : .zero
+
+        let dist = hypot(safeTarget.width - springStartSize.width, safeTarget.height - springStartSize.height)
+        let speed = hypot(inheritedVelocity.width, inheritedVelocity.height)
+        if dist <= 0.1 && speed <= 6.0 {
+            currentSize = safeTarget
+            targetSize = safeTarget
+            currentVelocity = .zero
+            onStep(safeTarget)
+            completion?(true)
+            return
+        }
+
+        let resolvedDuration = max(duration, 0.05)
+        self.currentSize = springStartSize
+        self.targetSize = safeTarget
+        self.currentVelocity = inheritedVelocity
+        self.omega = NotchIslandMotionPolicy.springOmega(for: kind, duration: resolvedDuration)
+        self.maxDuration = resolvedDuration + 0.08
+        let now = CACurrentMediaTime()
+        self.startedAt = now
+        self.lastStepTimestamp = now
+        self.hasProcessedDisplayTick = false
         self.onStep = onStep
         self.completion = completion
         self.isAnimating = true
 
-        onStep(initialSize)
+        if !canPreserveMomentum {
+            onStep(springStartSize)
+        }
 
         let link = hostWindow.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
@@ -125,10 +211,10 @@ final class DualWindowFrameAnimator: NSObject {
         self.displayLink = link
 
         let guardTimer = Timer(
-            timeInterval: self.duration + 0.12,
+            timeInterval: self.maxDuration,
             repeats: false
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.finishIfNeeded()
             }
         }
@@ -146,42 +232,81 @@ final class DualWindowFrameAnimator: NSObject {
     }
 
     @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        guard isAnimating else { return }
         let now = CACurrentMediaTime()
-        guard let startedAt else {
-            // Anchor after the initial frame-0 layout/warmup so heavy setup cannot
-            // cause VSync tick #1 to jump straight to 100%.
-            self.startedAt = now
-            return
+        let sampleTime = link.targetTimestamp > now ? link.targetTimestamp : now
+        let rawDt = sampleTime - lastStepTimestamp
+        let dt: TimeInterval
+        if !hasProcessedDisplayTick {
+            // Advance immediately on VSync #1 while clamping first-step dt so initial
+            // SwiftUI subtree creation cannot jump straight to 100%.
+            dt = min(max(rawDt, 1.0 / 120.0), 1.0 / 30.0)
+            hasProcessedDisplayTick = true
+        } else {
+            dt = min(max(rawDt, 1.0 / 240.0), 1.0 / 20.0)
         }
-        advance(at: now, startedAt: startedAt)
+        lastStepTimestamp = max(lastStepTimestamp, sampleTime)
+        advanceSpring(dt: dt, elapsed: now - startedAt)
+    }
+
+    func stepForTesting(dt: TimeInterval) {
+        guard isAnimating else { return }
+        let clampedDt = min(max(dt, 1.0 / 240.0), 1.0 / 20.0)
+        let syntheticElapsed = (lastStepTimestamp - startedAt) + clampedDt
+        lastStepTimestamp += clampedDt
+        hasProcessedDisplayTick = true
+        advanceSpring(dt: clampedDt, elapsed: syntheticElapsed)
     }
 
     private func finishIfNeeded() {
         guard isAnimating else { return }
-        let anchor = startedAt ?? (CACurrentMediaTime() - duration)
-        advance(at: anchor + duration, startedAt: anchor)
+        let finalStep = onStep
+        let done = completion
+        let finalSize = targetSize
+        currentSize = finalSize
+        tearDownDrivers()
+        finalStep?(finalSize)
+        done?(true)
     }
 
-    private func advance(at now: CFTimeInterval, startedAt: CFTimeInterval) {
+    private func advanceSpring(dt: TimeInterval, elapsed: TimeInterval) {
         guard isAnimating else { return }
-        let raw = min(max((now - startedAt) / duration, 0), 1)
-        if raw >= 1 {
+        let nextW = CriticallyDampedSpring.step(
+            current: currentSize.width,
+            target: targetSize.width,
+            velocity: currentVelocity.width,
+            omega: omega,
+            dt: dt
+        )
+        let nextH = CriticallyDampedSpring.step(
+            current: currentSize.height,
+            target: targetSize.height,
+            velocity: currentVelocity.height,
+            omega: omega,
+            dt: dt
+        )
+        currentSize = CGSize(width: nextW.value, height: nextH.value)
+        currentVelocity = CGSize(width: nextW.velocity, height: nextH.velocity)
+
+        let positionTolerance: CGFloat = 0.25
+        let velocityTolerance: CGFloat = 6.0
+        let isSettled = abs(targetSize.width - currentSize.width) <= positionTolerance
+            && abs(targetSize.height - currentSize.height) <= positionTolerance
+            && abs(currentVelocity.width) <= velocityTolerance
+            && abs(currentVelocity.height) <= velocityTolerance
+
+        if isSettled || elapsed >= maxDuration {
             let finalStep = onStep
             let done = completion
             let finalSize = targetSize
+            currentSize = finalSize
             tearDownDrivers()
             finalStep?(finalSize)
             done?(true)
             return
         }
 
-        let eased = NotchIslandMotionPolicy.evaluate(progress: raw, kind: kind)
-        let stepSize = CGSize(
-            width: startSize.width + (targetSize.width - startSize.width) * eased,
-            height: startSize.height + (targetSize.height - startSize.height) * eased
-        )
-
-        onStep?(stepSize)
+        onStep?(currentSize)
     }
 
     private func tearDownDrivers() {
@@ -189,7 +314,10 @@ final class DualWindowFrameAnimator: NSObject {
         displayLink = nil
         fallbackTimer?.invalidate()
         fallbackTimer = nil
-        startedAt = nil
+        startedAt = 0
+        lastStepTimestamp = 0
+        hasProcessedDisplayTick = false
+        currentVelocity = .zero
         onStep = nil
         completion = nil
         isAnimating = false

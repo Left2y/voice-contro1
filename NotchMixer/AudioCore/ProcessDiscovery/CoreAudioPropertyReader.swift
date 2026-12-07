@@ -75,4 +75,51 @@ enum CoreAudioPropertyReader {
         }
         return value?.takeRetainedValue() as String?
     }
+
+    static func float64(
+        objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
+    ) throws -> Float64 {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+        var value: Float64 = 0
+        var byteCount = UInt32(MemoryLayout<Float64>.size)
+        let status = withUnsafeMutableBytes(of: &value) { buffer in
+            AudioObjectGetPropertyData(objectID, &address, 0, nil, &byteCount, buffer.baseAddress!)
+        }
+        guard status == noErr else {
+            throw CoreAudioDiscoveryError.propertyData(selector: selector, status: status)
+        }
+        return value
+    }
+
+    static func outputChannelCounts(deviceID: AudioObjectID) -> [UInt32] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var byteCount: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &byteCount) == noErr,
+              byteCount >= UInt32(MemoryLayout<UInt32>.size) else {
+            return []
+        }
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(byteCount),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &byteCount, raw) == noErr else {
+            return []
+        }
+        let bufferCount = raw.load(as: UInt32.self)
+        guard bufferCount > 0,
+              let buffersOffset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers),
+              Int(byteCount) >= buffersOffset + Int(bufferCount) * MemoryLayout<AudioBuffer>.stride else {
+            return []
+        }
+        let listPtr = raw.assumingMemoryBound(to: AudioBufferList.self)
+        return UnsafeMutableAudioBufferListPointer(listPtr).map(\.mNumberChannels)
+    }
 }

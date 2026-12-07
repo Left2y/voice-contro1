@@ -46,9 +46,12 @@ struct NotchIslandView: View {
     @ObservedObject private var registry: PluginRegistry
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var renderedContentMode: NotchIslandPresentation.Mode = .compact
     @State private var stageOpacity: Double = 1.0
+    @State private var stageOffsetY: CGFloat = 0
     @State private var peekBodyOpacity: Double = 1.0
+    @State private var peekBodyScale: CGFloat = 1.0
     @State private var revealTask: Task<Void, Never>?
     private let accent = PluginPalette.mint
 
@@ -60,8 +63,11 @@ struct NotchIslandView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            stagedContent.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            stagedContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .clipped()
         }
+        .environment(\.mixerLiquidGlassEnabled, registry.surfaceMaterial == .liquidGlass && !reduceTransparency)
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Voice Contro1 刘海混音面板")
@@ -71,12 +77,18 @@ struct NotchIslandView: View {
         .onAppear {
             renderedContentMode = presentation.mode
             stageOpacity = 1.0
+            stageOffsetY = 0
             peekBodyOpacity = 1.0
+            peekBodyScale = 1.0
             syncChannels()
         }
         .onDisappear {
             revealTask?.cancel()
             revealTask = nil
+            stageOpacity = 1.0
+            stageOffsetY = 0
+            peekBodyOpacity = 1.0
+            peekBodyScale = 1.0
         }
         .onReceive(mixer.$channels) { _ in syncChannels() }
         .onReceive(mixer.$controls) { _ in
@@ -96,14 +108,20 @@ struct NotchIslandView: View {
         withTransaction(tx) {
             renderedContentMode = mode
             if !reduceMotion, mode == .expanded {
-                stageOpacity = 0.16
+                stageOpacity = 0.0
+                stageOffsetY = -6
                 peekBodyOpacity = 1.0
+                peekBodyScale = 1.0
             } else if !reduceMotion, mode == .peek {
                 stageOpacity = 1.0
+                stageOffsetY = 0
                 peekBodyOpacity = 0.0
+                peekBodyScale = 0.975
             } else {
                 stageOpacity = 1.0
+                stageOffsetY = 0
                 peekBodyOpacity = 1.0
+                peekBodyScale = 1.0
             }
         }
 
@@ -112,9 +130,15 @@ struct NotchIslandView: View {
             await Task.yield()
             guard !Task.isCancelled else { return }
             if mode == .expanded {
-                withAnimation(.easeOut(duration: 0.20)) { stageOpacity = 1.0 }
+                withAnimation(.easeOut(duration: 0.22)) {
+                    stageOpacity = 1.0
+                    stageOffsetY = 0
+                }
             } else if mode == .peek {
-                withAnimation(.easeOut(duration: 0.18)) { peekBodyOpacity = 1.0 }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    peekBodyOpacity = 1.0
+                    peekBodyScale = 1.0
+                }
             }
         }
     }
@@ -127,9 +151,16 @@ struct NotchIslandView: View {
 
     @ViewBuilder
     private var stagedContent: some View {
+        let targetLayoutSize = presentation.targetContentSize
         if renderedContentMode == .expanded {
             expandedContent
+                .frame(
+                    width: targetLayoutSize?.width,
+                    height: targetLayoutSize?.height,
+                    alignment: .top
+                )
                 .opacity(stageOpacity)
+                .offset(y: stageOffsetY)
         } else {
             Button(action: presentation.expand) {
                 Group {
@@ -139,10 +170,15 @@ struct NotchIslandView: View {
                         peekContent
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(
+                    width: targetLayoutSize?.width,
+                    height: targetLayoutSize?.height,
+                    alignment: .top
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .contentShape(Rectangle())
             .buttonStyle(.plain)
             .accessibilityLabel("展开 Voice Contro1")
@@ -189,6 +225,7 @@ struct NotchIslandView: View {
                     NotchDefaultPeekBody(mixer: mixer)
                 }
             }
+            .scaleEffect(reduceMotion || peekBodyScale == 1.0 ? 1.0 : peekBodyScale, anchor: .top)
             .opacity(peekBodyOpacity)
         }
     }
@@ -209,37 +246,13 @@ struct NotchIslandView: View {
                 .foregroundStyle(accent)
                 .padding(.horizontal, 9)
                 .frame(height: 24)
-                .background(Color.black.opacity(0.38), in: Capsule())
-                .overlay {
-                    Capsule()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(0.24), .white.opacity(0.06), .white.opacity(0.14)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.75
-                        )
-                        .allowsHitTesting(false)
-                }
+                .mixerGlassControl(Capsule(), fillOpacity: 0.22)
                 .animation(AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion), value: activePlugin?.id),
                 trailing: Button(action: presentation.collapse) {
                     Image(systemName: "chevron.up")
                         .font(.system(size: 10, weight: .bold))
                         .frame(width: 28, height: 28)
-                        .background(Color.black.opacity(0.38), in: Circle())
-                        .overlay {
-                            Circle()
-                                .strokeBorder(
-                                    LinearGradient(
-                                        colors: [.white.opacity(0.24), .white.opacity(0.07), .white.opacity(0.15)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    ),
-                                    lineWidth: 0.75
-                                )
-                                .allowsHitTesting(false)
-                        }
+                        .mixerGlassControl(Circle(), fillOpacity: 0.22)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.appleTactile(scale: 0.92))

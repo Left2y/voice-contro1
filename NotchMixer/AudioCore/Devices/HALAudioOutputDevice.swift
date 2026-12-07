@@ -2,6 +2,9 @@ import CoreAudio
 import Foundation
 
 enum HALAudioOutputDevice {
+    static let ownedAggregateDeviceUIDPrefix = "com.cyleft.NotchMixer."
+    static let ownedGraphDeviceName = "Voice Contro1 · Shared Audio Graph"
+
     enum Kind: String, Equatable, Sendable {
         case laptop
         case display
@@ -222,6 +225,39 @@ enum HALAudioOutputDevice {
 
     private static func containsAny(_ value: String, _ candidates: [String]) -> Bool {
         candidates.contains(where: value.contains)
+    }
+
+    static func isOwnedAggregateDevice(uid: String?, name: String?) -> Bool {
+        if let uid, uid.hasPrefix(ownedAggregateDeviceUIDPrefix) {
+            return true
+        }
+        if let name, name == ownedGraphDeviceName {
+            return true
+        }
+        return false
+    }
+
+    static func isOwnedAggregateDevice(objectID: AudioObjectID) -> Bool {
+        guard objectID != kAudioObjectUnknown else { return false }
+        let transportType: UInt32 = (try? CoreAudioPropertyReader.value(
+            objectID: objectID,
+            selector: kAudioDevicePropertyTransportType,
+            initialValue: UInt32(kAudioDeviceTransportTypeUnknown)
+        )) ?? kAudioDeviceTransportTypeUnknown
+        guard transportType == kAudioDeviceTransportTypeAggregate else { return false }
+        let uid = (try? CoreAudioPropertyReader.ownedString(
+            objectID: objectID,
+            selector: kAudioDevicePropertyDeviceUID
+        )) ?? nil
+        let name = (try? CoreAudioPropertyReader.ownedString(
+            objectID: objectID,
+            selector: kAudioObjectPropertyName
+        )) ?? nil
+        return isOwnedAggregateDevice(uid: uid, name: name)
+    }
+
+    static func externalOutputDeviceIDs() -> [AudioObjectID] {
+        available().map(\.objectID).sorted()
     }
 }
 

@@ -2,7 +2,11 @@ import AppKit
 import Combine
 import SwiftUI
 
-enum MixerSurfaceStyle: Sendable { case notch, menuBar }
+enum MixerSurfaceStyle: Sendable {
+    case notch, menuBar, desktopWindow
+
+    var usesSpaciousLayout: Bool { self != .notch }
+}
 
 private struct MixerSurfaceStyleKey: EnvironmentKey { static let defaultValue: MixerSurfaceStyle = .notch }
 private struct MixerSurfaceActiveKey: EnvironmentKey { static let defaultValue: Bool = true }
@@ -44,8 +48,10 @@ final class AudioMixerPlugin: IslandPlugin {
     init(model: AppModel, nowPlayingProvider: (any NowPlayingProviding)? = nil, takeoverReleaseDelay: Duration = .milliseconds(2500)) {
         self.model = model
         self.takeoverReleaseDelay = takeoverReleaseDelay
-        let resolvedProvider = nowPlayingProvider ?? (ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ? UnavailableNowPlayingProvider() : SystemMediaNowPlayingProvider())
-        self.nowPlayingMonitor = NowPlayingMonitor(provider: resolvedProvider)
+        let isTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let resolvedProvider = nowPlayingProvider ?? (isTest ? UnavailableNowPlayingProvider() : SystemMediaNowPlayingProvider())
+        let settleDelay: Duration = (nowPlayingProvider == nil && !isTest) ? .milliseconds(260) : .zero
+        self.nowPlayingMonitor = NowPlayingMonitor(provider: resolvedProvider, transitionSettleDelay: settleDelay)
     }
 
     var panelLayoutSpec: PluginPanelLayoutSpec? {
@@ -54,7 +60,7 @@ final class AudioMixerPlugin: IslandPlugin {
 
     static func notchBodyHeight(channelCount: Int) -> CGFloat {
         let c = max(0, channelCount)
-        return c == 0 ? 336 : min(660, 186 + CGFloat(c) * 75)
+        return c == 0 ? 336 : min(660, 212 + CGFloat(c) * 80)
     }
 
     func onEnable(context: PluginContext) {
@@ -122,11 +128,11 @@ struct AudioMixerCompactLeadingView: View {
         HStack(spacing: 4) {
             if let track {
                 if let fallback, track.bundleID == nil || track.bundleID?.caseInsensitiveCompare(fallback.bundleID ?? "") == .orderedSame {
-                    AppIconView(channel: fallback, size: 15).clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                } else if let bundleID = track.bundleID, let icon = AppIconCache.shared.icon(for: bundleID) {
-                    Image(nsImage: icon).resizable().interpolation(.high).frame(width: 15, height: 15).clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    PluginAppIconView(bundleID: fallback.bundleID, fallbackTitle: fallback.displayName, size: 15, cornerRadius: 4)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 } else {
-                    Image(systemName: "music.note").font(.system(size: 10, weight: .semibold)).foregroundStyle(accent).frame(width: 15, height: 15)
+                    PluginAppIconView(bundleID: track.bundleID, fallbackTitle: track.appDisplayName ?? track.title, size: 15, cornerRadius: 4, useMusicSymbolFallback: true, accent: accent)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 }
                 AudioReactiveWaveform(mixer: mixer, accent: accent, size: CGSize(width: 24, height: 18))
             } else {
@@ -181,7 +187,11 @@ struct AudioMixerCompactPeekView: View {
         HStack(spacing: 10) {
             if !visible.isEmpty {
                 HStack(spacing: -5) {
-                    ForEach(Array(visible.prefix(3))) { AppIconView(channel: $0, size: 24).background(Circle().fill(Color.black)).clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous)) }
+                    ForEach(Array(visible.prefix(3))) {
+                        PluginAppIconView(bundleID: $0.bundleID, fallbackTitle: $0.displayName, size: 24, cornerRadius: 6)
+                            .background(Circle().fill(Color.black))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
                 }
             } else {
                 Image(systemName: (track?.isPlaying ?? false) ? "music.note" : "waveform").font(.system(size: 13, weight: .semibold))
@@ -206,7 +216,7 @@ struct AudioMixerTabView: View {
 
     var body: some View {
         let visible = mixer.visibleChannels
-        let isMenuBar = surfaceStyle == .menuBar
+        let isMenuBar = surfaceStyle.usesSpaciousLayout
         VStack(spacing: 0) {
             header(isMenuBar: isMenuBar)
             NowPlayingStripView(monitor: nowPlayingMonitor, fallbackChannel: AudioMediaChannelResolver.activeMediaChannel(in: mixer.channels), accent: accent)
@@ -216,8 +226,8 @@ struct AudioMixerTabView: View {
             separator(isMenuBar: isMenuBar)
             footer(isMenuBar: isMenuBar)
         }
-        .onAppear { AppIconCache.shared.prewarm(visible) }
-        .onChange(of: visible.map(\.id)) { _, _ in AppIconCache.shared.prewarm(mixer.visibleChannels) }
+        .onAppear { PluginAppIconCache.shared.prewarmAsync(bundleIDs: visible.compactMap(\.bundleID)) }
+        .onChange(of: visible.map(\.id)) { _, _ in PluginAppIconCache.shared.prewarmAsync(bundleIDs: mixer.visibleChannels.compactMap(\.bundleID)) }
     }
 
     private func header(isMenuBar: Bool) -> some View {
@@ -231,7 +241,7 @@ struct AudioMixerTabView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("应用音量").font(.system(size: isMenuBar ? 17 : 18, weight: .bold, design: .rounded)).foregroundStyle(.white)
                 Text(mixer.activeChannelCount > 0 ? "\(mixer.outputDeviceName) · 独立调音中" : mixer.outputDeviceName)
-                    .font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(isMenuBar ? 0.46 : 0.48)).lineLimit(1)
+                    .font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(isMenuBar ? 0.60 : 0.62)).lineLimit(1)
             }
             Spacer(minLength: isMenuBar ? 10 : 4)
             if isMenuBar {
@@ -276,7 +286,9 @@ struct AudioMixerTabView: View {
                 }
                 .padding(.horizontal, isMenuBar ? 12 : 0).padding(.vertical, isMenuBar ? 8 : 4)
             }
-            .scrollIndicators(.never).frame(maxHeight: .infinity)
+            .scrollIndicators(.never)
+            .softEdgeScrollFade(top: 6, bottom: 12)
+            .frame(maxHeight: .infinity)
         }
     }
 
@@ -301,14 +313,26 @@ struct AudioMixerTabView: View {
                 }
                 .menuStyle(.borderlessButton).fixedSize().help("恢复被忽略的应用").accessibilityLabel("恢复被忽略的应用")
             }
-            if !isMenuBar { Text("⇧⌘M").foregroundStyle(.white.opacity(0.34)) }
+            if !isMenuBar {
+                Text("⇧⌘M")
+                    .foregroundStyle(.white.opacity(0.72))
+                    .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 1)
+            }
             Spacer(minLength: 4)
             if mixer.hasControlledChannels {
                 Button(action: mixer.restoreAllNative) {
-                    Text("全部原声").padding(.horizontal, isMenuBar ? 9 : 8).frame(height: 28).background(Color.orange.opacity(isMenuBar ? 0.11 : 0.1), in: Capsule()).contentShape(Capsule())
-                }.buttonStyle(.appleTactile(scale: 0.94)).foregroundStyle(Color.orange.opacity(0.95)).help("恢复所有应用的原始输出")
+                    Text("全部原声")
+                        .padding(.horizontal, isMenuBar ? 9 : 8)
+                        .frame(height: 28)
+                        .mixerGlassControl(Capsule(), fillOpacity: 0.22, accentTint: .orange)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.appleTactile(scale: 0.94))
+                .foregroundStyle(Color.orange.opacity(0.95))
+                .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 1)
+                .help("恢复所有应用的原始输出")
             }
-            if isMenuBar {
+            if surfaceStyle == .menuBar {
                 Button { NSApplication.shared.terminate(nil) } label: {
                     Image(systemName: "power").frame(width: 28, height: 28).background(Color.white.opacity(0.06), in: Circle()).contentShape(Circle())
                 }.buttonStyle(.appleTactile(scale: 0.92)).foregroundStyle(.white.opacity(0.58)).help("退出 Voice Contro1").accessibilityLabel("退出 Voice Contro1")
@@ -335,22 +359,30 @@ private struct MixerChannelRowView: View {
     }
 
     var body: some View {
-        let control = mixer.control(for: channel), isSoloed = mixer.soloedChannelID == channel.id, isFav = mixer.isFavorite(channel), isMenuBar = surfaceStyle == .menuBar
+        let control = mixer.control(for: channel), isSoloed = mixer.soloedChannelID == channel.id, isFav = mixer.isFavorite(channel), isMenuBar = surfaceStyle.usesSpaciousLayout
         let healthText: String = switch control.health { case .native: "原声"; case .starting: "正在接管"; case .active: "独立控制"; case .recovering: "正在恢复"; case .failed(let m): m }
-        let healthColor: Color = switch control.health { case .native: .white.opacity(0.34); case .starting, .recovering: .blue.opacity(0.9); case .active: accent; case .failed: .orange }
+        let healthColor: Color = switch control.health { case .native: .white.opacity(0.56); case .starting, .recovering: .blue.opacity(0.9); case .active: accent; case .failed: .orange }
         let volSymbol: String = switch control.volume { case ...0.01: "speaker.slash"; case ..<0.34: "speaker.wave.1"; case ..<0.67: "speaker.wave.2"; default: "speaker.wave.3" }
         let snappyMotion = AppleMotion.resolve(AppleMotion.snappy, reduceMotion: reduceMotion)
 
         VStack(spacing: isMenuBar ? 8 : 5) {
             HStack(spacing: 10) {
-                AppIconView(channel: channel, size: isMenuBar ? 32 : 26)
+                PluginAppIconView(bundleID: channel.bundleID, fallbackTitle: channel.displayName, size: isMenuBar ? 32 : 26)
                 VStack(alignment: .leading, spacing: isMenuBar ? 2 : 1) {
                     HStack(spacing: 5) {
-                        Text(channel.displayName).font(.system(size: isMenuBar ? 12 : 11.5, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.93)).lineLimit(1)
+                        Text(channel.displayName)
+                            .font(.system(size: isMenuBar ? 12 : 11.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.93))
+                            .lineLimit(1)
+                            .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 0.5)
                         Circle().fill(channel.isRunningOutput ? accent : .white.opacity(0.2)).frame(width: 5, height: 5)
                             .animation(snappyMotion, value: channel.isRunningOutput)
                     }
-                    Text(healthText).font(.system(size: 8.5, weight: .medium, design: .rounded)).foregroundStyle(healthColor).lineLimit(1)
+                    Text(healthText)
+                        .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(healthColor)
+                        .lineLimit(1)
+                        .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 0.5)
                         .animation(snappyMotion, value: healthText)
                 }
                 Spacer(minLength: 6)
@@ -375,6 +407,7 @@ private struct MixerChannelRowView: View {
                 Text(control.isMuted ? "静音" : "\(Int(control.volume * 100))%").font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .contentTransition(.numericText())
                     .foregroundStyle(control.isMuted ? Color.orange : .white.opacity(0.62)).frame(width: 38, alignment: .trailing)
+                    .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 0.5)
                     .animation(snappyMotion, value: control.isMuted)
             }
 

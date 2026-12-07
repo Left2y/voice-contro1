@@ -7,11 +7,9 @@ struct AICodingTabView: View {
     @State private var selectedProviderFilter: AIProviderKind?
 
     var body: some View {
-        let smoothMotion = AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion)
         VStack(spacing: 10) { headerBar; PluginHairline(); dualColumnBody }
             .padding(.horizontal, 12).padding(.vertical, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .animation(smoothMotion, value: store.hasWaitingApproval)
             .accessibilityElement(children: .contain).accessibilityLabel("AI 编程监控面板")
     }
 
@@ -102,8 +100,8 @@ struct AICodingTabView: View {
     }
 
     private var rightSessionColumn: some View {
-        let counts = Dictionary(grouping: store.sessions, by: \.provider).mapValues(\.count)
-        let providers = counts.keys.sorted { $0.sortPriority != $1.sortPriority ? $0.sortPriority < $1.sortPriority : $0.rawValue < $1.rawValue }
+        let counts = store.sessionCountsByProvider
+        let providers = store.sortedSessionProviders
         let activeFilter = selectedProviderFilter.flatMap { counts[$0] != nil ? $0 : nil }
         let filtered = activeFilter.map { p in store.sessions.filter { $0.provider == p } } ?? store.sessions
 
@@ -140,7 +138,6 @@ struct AICodingTabView: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: 7) { ForEach(filtered) { s in AISessionRowView(session: s, currency: store.currency, pricingCatalog: store.pricingCatalog) { store.activateSession(s) } } }.padding(.bottom, 4)
                 }.scrollIndicators(.never)
-                .animation(AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion), value: activeFilter)
             }
         }.frame(maxHeight: .infinity, alignment: .top)
     }
@@ -330,7 +327,7 @@ private struct AISessionRowView: View {
     }
 }
 
-private struct AIQuotaRingCanvas: View, @MainActor Animatable {
+fileprivate struct AIQuotaRingCanvas: View {
     var renderedFraction: Double; let accent: Color; let isAvailable: Bool
 
     init(fraction: Double?, accent: Color, isAvailable: Bool) {
@@ -358,7 +355,13 @@ private struct AIQuotaRingCanvas: View, @MainActor Animatable {
     }
 }
 
-private struct AIHorizontalBarCanvas: View, @MainActor Animatable {
+#if compiler(>=6.2)
+extension AIQuotaRingCanvas: @MainActor Animatable {}
+#else
+extension AIQuotaRingCanvas: @preconcurrency Animatable {}
+#endif
+
+fileprivate struct AIHorizontalBarCanvas: View {
     var renderedFraction: Double; let accent: Color; let isAvailable: Bool
 
     init(fraction: Double?, accent: Color, isAvailable: Bool) {
@@ -384,3 +387,9 @@ private struct AIHorizontalBarCanvas: View, @MainActor Animatable {
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }
+
+#if compiler(>=6.2)
+extension AIHorizontalBarCanvas: @MainActor Animatable {}
+#else
+extension AIHorizontalBarCanvas: @preconcurrency Animatable {}
+#endif

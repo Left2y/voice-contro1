@@ -277,7 +277,7 @@ private struct ScreenCleanOverlayView: View {
     }
 }
 
-private struct ScreenCleanCountdownRing: View, @MainActor Animatable {
+fileprivate struct ScreenCleanCountdownRing: View {
     var progress: Double
 
     var animatableData: Double {
@@ -297,7 +297,7 @@ private struct ScreenCleanCountdownRing: View, @MainActor Animatable {
     }
 }
 
-private struct ScreenCleanHoldFill: View, @MainActor Animatable {
+fileprivate struct ScreenCleanHoldFill: View {
     var progress: Double
 
     var animatableData: Double {
@@ -313,6 +313,14 @@ private struct ScreenCleanHoldFill: View, @MainActor Animatable {
         .allowsHitTesting(false)
     }
 }
+
+#if compiler(>=6.2)
+extension ScreenCleanCountdownRing: @MainActor Animatable {}
+extension ScreenCleanHoldFill: @MainActor Animatable {}
+#else
+extension ScreenCleanCountdownRing: @preconcurrency Animatable {}
+extension ScreenCleanHoldFill: @preconcurrency Animatable {}
+#endif
 
 @MainActor
 final class ScreenCleanOverlayController: ObservableObject {

@@ -881,6 +881,92 @@ final class QuickSwitchesTests: XCTestCase {
         XCTAssertFalse(c2.isMuted)
         XCTAssertEqual(backend2.currentScalarVolume, 0.72, accuracy: 0.001)
     }
+
+    func testLiveSystemToggleServiceRefreshesOffMainActorAndDefersTabSettle() async throws {
+        let suiteName = "QuickSwitchesTests.OffMain.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let spyPrefs = SpyOffMainSystemPreferencesBackend()
+        spyPrefs.setDarkMode(true)
+        let store = QuickSwitchesStore(
+            keepAwake: KeepAwakeController(backend: MockPowerAssertionBackend()),
+            microphoneMute: MicrophoneMuteController(backend: MockMicrophoneMuteBackend(), defaults: defaults),
+            systemToggles: SystemToggleService(commandRunner: MockCommandRunner(), preferences: spyPrefs),
+            screenClean: ScreenCleanOverlayController(presenter: MockScreenCleanPresenter()),
+            trackpadRatchet: TrackpadRatchetController(hapticPerformer: MockTrackpadHapticPerformer(), monitor: MockTrackpadScrollMonitor()),
+            preferencesStore: UserDefaultsQuickSwitchesPreferencesStore(defaults: defaults, key: "prefs"),
+            transitionSettleDelay: .milliseconds(80)
+        )
+        defer { store.onDisable() }
+
+        store.onEnable()
+        XCTAssertEqual(spyPrefs.mainThreadReads, 0)
+        XCTAssertEqual(spyPrefs.totalReads, 0, "onEnable with live backends must not synchronously block @MainActor")
+
+        for _ in 0..<40 where spyPrefs.totalReads < 4 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThanOrEqual(spyPrefs.totalReads, 4)
+        XCTAssertEqual(spyPrefs.mainThreadReads, 0)
+        XCTAssertTrue(store.isDarkModeEnabled)
+
+        // Fresh tab switch reuses recent observer-backed state without blocking @MainActor.
+        let readsBeforeSwitch = spyPrefs.totalReads
+        store.setSurfaceVisibility(isVisible: true, isSelectedTab: true)
+        XCTAssertEqual(spyPrefs.totalReads, readsBeforeSwitch)
+
+        spyPrefs.setDarkMode(false)
+        store.scheduleSystemStatesRefresh(afterSettle: false, includeMicrophone: true)
+        for _ in 0..<40 where store.isDarkModeEnabled {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(store.isDarkModeEnabled)
+        XCTAssertEqual(spyPrefs.mainThreadReads, 0)
+    }
+}
+
+private final class SpyOffMainSystemPreferencesBackend: SystemPreferencesBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var total = 0
+    private var mainReads = 0
+    private var darkMode = false
+    private var lowPower = false
+
+    var totalReads: Int { lock.withLock { total } }
+    var mainThreadReads: Int { lock.withLock { mainReads } }
+
+    func setDarkMode(_ value: Bool) {
+        lock.withLock { darkMode = value }
+    }
+
+    private func recordRead() {
+        let isMain = Thread.isMainThread
+        lock.withLock {
+            total += 1
+            if isMain { mainReads += 1 }
+        }
+    }
+
+    func readBool(domain _: String, key _: String, defaultValue: Bool) -> Bool {
+        recordRead()
+        return defaultValue
+    }
+
+    func writeBool(domain _: String, key _: String, value _: Bool) {}
+
+    func isDarkModeEnabled() -> Bool {
+        recordRead()
+        return lock.withLock { darkMode }
+    }
+
+    func isLowPowerModeEnabled() -> Bool {
+        recordRead()
+        return lock.withLock { lowPower }
+    }
+
+    @MainActor func isFinderRunning() -> Bool { false }
+    @MainActor func openURL(_ url: URL) -> Bool { false }
 }
 
 // MARK: - Test Doubles

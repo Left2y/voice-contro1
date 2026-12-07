@@ -298,7 +298,7 @@ struct BatteryChargeCapsuleBar: View {
     }
 }
 
-private struct BatteryChargeFillCanvas: View, @MainActor Animatable {
+fileprivate struct BatteryChargeFillCanvas: View {
     var fraction: Double
     var animatableData: Double {
         get { fraction }
@@ -319,6 +319,12 @@ private struct BatteryChargeFillCanvas: View, @MainActor Animatable {
         }
     }
 }
+
+#if compiler(>=6.2)
+extension BatteryChargeFillCanvas: @MainActor Animatable {}
+#else
+extension BatteryChargeFillCanvas: @preconcurrency Animatable {}
+#endif
 
 struct PowerFlowSankeyCanvas: View {
     let power: PowerSnapshot; let compact: Bool
@@ -398,7 +404,7 @@ struct PowerFlowSankeyCanvas: View {
     }
 }
 
-private struct AnimatedSankeyCanvas: View, @MainActor Animatable {
+fileprivate struct AnimatedSankeyCanvas: View {
     let mode: PowerFlowMode
     var primaryFraction: Double
     var secondaryFraction: Double
@@ -452,6 +458,12 @@ private struct AnimatedSankeyCanvas: View, @MainActor Animatable {
         ctx.fill(path, with: .linearGradient(Gradient(colors: [tint.opacity(0.42), .white.opacity(0.14), .white.opacity(0.11)]), startPoint: CGPoint(x: r.startX, y: r.centerPoint.y), endPoint: CGPoint(x: r.endX, y: r.centerPoint.y)))
     }
 }
+
+#if compiler(>=6.2)
+extension AnimatedSankeyCanvas: @MainActor Animatable {}
+#else
+extension AnimatedSankeyCanvas: @preconcurrency Animatable {}
+#endif
 
 private struct SankeyRibbon {
     let startX, endX, startTop, startBottom, endTop, endBottom: CGFloat

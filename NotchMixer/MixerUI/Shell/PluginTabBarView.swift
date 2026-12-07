@@ -9,15 +9,14 @@ struct PluginTabBarView: View {
     private let accent = AudioMixerPlugin.accent
 
     var body: some View {
+        let pillMotion = AppleMotion.resolve(AppleMotion.snappy, reduceMotion: reduceMotion)
         HStack(spacing: 6) {
             HStack(spacing: 3) {
                 ForEach(registry.tabPlugins, id: \.id) { plugin in
                     let isSelected = !registry.isShowingSettings
                         && registry.selectedPlugin?.id == plugin.id
                     Button {
-                        withAnimation(AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion)) {
-                            registry.selectTab(plugin.id)
-                        }
+                        registry.selectTab(plugin.id)
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: plugin.metadata.symbolName)
@@ -79,13 +78,29 @@ struct PluginTabBarView: View {
                     )
                     .allowsHitTesting(false)
             }
+            .animation(pillMotion, value: registry.selectedTabID)
+            .animation(pillMotion, value: registry.isShowingSettings)
 
             Spacer(minLength: 6)
 
-            Button {
-                withAnimation(AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion)) {
-                    registry.isShowingSettings.toggle()
+            if surfaceStyle != .desktopWindow {
+                Button {
+                    registry.requestOpenControlCenter()
+                } label: {
+                    Image(systemName: "macwindow")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.76))
+                        .frame(width: 28, height: 28)
+                        .mixerGlassControl(Circle(), fillOpacity: 0.20)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.appleTactile(scale: 0.90))
+                .help("在独立窗口中打开控制中心")
+                .accessibilityLabel("在独立窗口中打开控制中心")
+            }
+
+            Button {
+                registry.isShowingSettings.toggle()
             } label: {
                 Image(systemName: registry.isShowingSettings ? "gearshape.fill" : "gearshape")
                     .font(.system(size: 11, weight: .semibold))
@@ -97,30 +112,15 @@ struct PluginTabBarView: View {
                             : Color.white.opacity(0.76)
                     )
                     .frame(width: 28, height: 28)
-                    .background(
-                        registry.isShowingSettings
-                            ? accent.opacity(0.22)
-                            : Color.black.opacity(0.36),
-                        in: Circle()
+                    .mixerGlassControl(
+                        Circle(),
+                        fillOpacity: registry.isShowingSettings ? 0.24 : 0.20,
+                        accentTint: registry.isShowingSettings ? accent : nil
                     )
-                    .overlay {
-                        Circle()
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        (registry.isShowingSettings ? accent : Color.white).opacity(0.28),
-                                        .white.opacity(0.08)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 0.75
-                            )
-                            .allowsHitTesting(false)
-                    }
                     .contentShape(Circle())
             }
             .buttonStyle(.appleTactile(scale: 0.90))
+            .animation(pillMotion, value: registry.isShowingSettings)
             .help("插件与刘海槽位设置")
             .accessibilityLabel("插件与刘海槽位设置")
         }

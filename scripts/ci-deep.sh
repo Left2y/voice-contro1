@@ -108,6 +108,7 @@ xcodebuild -project NotchMixer.xcodeproj -scheme NotchMixer -destination 'platfo
   -only-testing:NotchMixerTests/MixerVisualRefreshCoordinatorTests \
   -only-testing:NotchMixerTests/SystemMonitorTests \
   -only-testing:NotchMixerTests/SmartCleanerTests \
+  -only-testing:NotchMixerTests/AppUpdateManagerTests \
   -only-testing:NotchMixerTests/PluginCoreTests test 2>&1 | tee "$TSAN_LOG"
 assert_zero_source_warnings "$TSAN_LOG"
 echo "[PASS] Stage 4 TSan passed."

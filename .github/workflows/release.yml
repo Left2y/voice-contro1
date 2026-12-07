@@ -1,0 +1,84 @@
+name: Release Assets
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print environment info
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Run Deep CI Pipeline (headless)
+        run: ./scripts/ci-deep.sh --ci-headless
+
+      - name: Package Universal DMG, ZIP & SHA256SUMS
+        run: ./scripts/package-release.sh '.build/ReleaseDerivedData/Build/Products/Release/Voice Contro1.app'
+
+      - name: Determine Release Tag & Prerelease Flag
+        id: meta
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          INFO_PLIST=".build/ReleaseDerivedData/Build/Products/Release/Voice Contro1.app/Contents/Info.plist"
+          SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INFO_PLIST")
+          BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$INFO_PLIST")
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v${SHORT_VER}"
+          fi
+          IS_PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "title=Voice Contro1 ${TAG} (Build ${BUILD_VER})" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "dmg_path=build/Voice.Contro1-${SHORT_VER}-build${BUILD_VER}.dmg" >> "$GITHUB_OUTPUT"
+          echo "zip_path=build/Voice.Contro1-${SHORT_VER}-build${BUILD_VER}.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TITLE="${{ steps.meta.outputs.title }}"
+          DMG_PATH="${{ steps.meta.outputs.dmg_path }}"
+          ZIP_PATH="${{ steps.meta.outputs.zip_path }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$DMG_PATH" \
+              "$ZIP_PATH" \
+              build/SHA256SUMS.txt \
+              --clobber
+          else
+            EXTRA_ARGS=""
+            if [[ "${{ steps.meta.outputs.prerelease }}" == "true" ]]; then
+              EXTRA_ARGS="--prerelease"
+            fi
+            gh release create "$TAG" \
+              "$DMG_PATH" \
+              "$ZIP_PATH" \
+              build/SHA256SUMS.txt \
+              --title "$TITLE" \
+              --generate-notes \
+              $EXTRA_ARGS
+          fi

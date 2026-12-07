@@ -70,7 +70,7 @@ private struct OutputDevicePopUpButton: NSViewRepresentable {
         button.alignment = .left
         button.imagePosition = .imageLeading
         button.imageScaling = .scaleProportionallyDown
-        button.contentTintColor = NSColor.white.withAlphaComponent(0.68)
+        button.contentTintColor = NSColor.white.withAlphaComponent(0.92)
         button.refusesFirstResponder = true
         button.setAccessibilityIdentifier(
             "notch-mixer.output-device-menu"

@@ -33,10 +33,13 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             )
         }
         let sliderFrame = view.convert(slider.bounds, from: slider)
-        let hit = try XCTUnwrap(view.hitTest(NSPoint(
-            x: sliderFrame.midX,
-            y: sliderFrame.midY
-        )))
+        let hit = try XCTUnwrap(hitTest(
+            NSPoint(
+                x: sliderFrame.midX,
+                y: sliderFrame.midY
+            ),
+            in: view
+        ))
         assertSliderHit(hit, matches: slider, in: view)
 
         driveSliderControl(slider, in: view, to: 0.73)
@@ -72,11 +75,12 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             in: sliderFrame.width
         )
         let hit = try XCTUnwrap(
-            host.hitTest(
+            hitTest(
                 CGPoint(
                     x: sliderFrame.minX + thumbX,
                     y: sliderFrame.midY
-                )
+                ),
+                in: host
             )
         )
 
@@ -164,10 +168,13 @@ final class SegmentedVolumeSliderTests: XCTestCase {
 
         let slider = try XCTUnwrap(nativeSliderControl(in: host))
         let sliderFrame = host.convert(slider.bounds, from: slider)
-        let hit = try XCTUnwrap(host.hitTest(CGPoint(
-            x: sliderFrame.midX,
-            y: sliderFrame.midY
-        )))
+        let hit = try XCTUnwrap(hitTest(
+            CGPoint(
+                x: sliderFrame.midX,
+                y: sliderFrame.midY
+            ),
+            in: host
+        ))
         assertSliderHit(hit, matches: slider, in: host)
     }
 
@@ -297,8 +304,9 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             OutputDeviceMenu.minimumHitHeight
         )
         let menuHit = try XCTUnwrap(
-            host.hitTest(
-                NSPoint(x: menuFrame.midX, y: menuFrame.midY)
+            hitTest(
+                NSPoint(x: menuFrame.midX, y: menuFrame.midY),
+                in: host
             )
         )
         XCTAssertTrue(
@@ -358,10 +366,13 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             (firstSlider, firstFrame),
             (secondSlider, secondFrame)
         ] {
-            let hit = try XCTUnwrap(host.hitTest(NSPoint(
-                x: frame.midX,
-                y: frame.midY
-            )))
+            let hit = try XCTUnwrap(hitTest(
+                NSPoint(
+                    x: frame.midX,
+                    y: frame.midY
+                ),
+                in: host
+            ))
             assertSliderHit(hit, matches: slider, in: host)
         }
 
@@ -505,10 +516,13 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             XCTAssertFalse(sliderFrame.intersects(menuFrame))
         }
 
-        let hit = try XCTUnwrap(host.hitTest(NSPoint(
-            x: menuFrame.midX,
-            y: menuFrame.midY
-        )))
+        let hit = try XCTUnwrap(hitTest(
+            NSPoint(
+                x: menuFrame.midX,
+                y: menuFrame.midY
+            ),
+            in: host
+        ))
         XCTAssertFalse(sliders.contains { slider in
             hit === slider || hit.isDescendant(of: slider)
         })
@@ -1106,6 +1120,16 @@ final class SegmentedVolumeSliderTests: XCTestCase {
             result.append(contentsOf: nativeButtons(in: subview))
         }
         return result
+    }
+
+    private func hitTest(
+        _ pointInView: NSPoint,
+        in view: NSView
+    ) -> NSView? {
+        let superviewPoint = view.superview.map {
+            view.convert(pointInView, to: $0)
+        } ?? pointInView
+        return view.hitTest(superviewPoint)
     }
 
 }

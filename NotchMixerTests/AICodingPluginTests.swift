@@ -1735,6 +1735,44 @@ final class AICodingPluginTests: XCTestCase {
         XCTAssertTrue([3.0, 4.5].contains(resolved?.inputPerMillionUSD ?? -1))
     }
 
+    @MainActor
+    func testAICodingStorePrecomputesProviderCountsAndDefersTabSettle() async throws {
+        let suiteName = "AICodingPluginTests.TabSettle.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let now = Date()
+        let sessions = [
+            AISessionSummary(id: "claude:s1", provider: .claude, title: "Claude 1", state: .running, updatedAt: now),
+            AISessionSummary(id: "claude:s2", provider: .claude, title: "Claude 2", state: .completed, updatedAt: now.addingTimeInterval(-10)),
+            AISessionSummary(id: "codex:s3", provider: .codex, title: "Codex 1", state: .running, updatedAt: now.addingTimeInterval(-5))
+        ]
+        let store = AICodingStore(
+            defaults: defaults,
+            magpieClient: MockMagpieClient(result: .disconnected(reason: "offline")),
+            localParser: MockLocalAgentParser(
+                result: LocalAgentScanResult(sessions: sessions, providerTokens: [:], providerCostsUSD: [:], scannedAt: now)
+            ),
+            directQuotaProvider: MockDirectQuotaProvider(quotas: []),
+            transitionSettleDelay: .milliseconds(80),
+            nowProvider: { now }
+        )
+        store.useMagpieGateway = false
+        defer { store.stop() }
+
+        store.start()
+        store.setSurfaceVisibility(isVisible: true, isSelectedTab: true)
+        XCTAssertTrue(store.isTimerRunning)
+        XCTAssertTrue(store.snapshots.isEmpty, "Initial tab-switch refresh should defer past transition settle")
+
+        for _ in 0..<40 where store.snapshots.isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(store.sessionCountsByProvider[.claude], 2)
+        XCTAssertEqual(store.sessionCountsByProvider[.codex], 1)
+        XCTAssertEqual(Set(store.sortedSessionProviders), [.claude, .codex])
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory() throws -> URL {

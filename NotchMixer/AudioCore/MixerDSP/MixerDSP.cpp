@@ -80,6 +80,27 @@ void MixerDSP::syncRampTarget() noexcept {
     gainStep_ = rampFrameCount_ > 0 ? (activeTargetGain_ - currentGain_) / static_cast<float>(rampFrameCount_) : 0.0F;
 }
 
+float MixerDSP::advanceRampSample(float& gainState, std::uint32_t& rampRemainingState) noexcept {
+    if (rampRemainingState > 0) {
+        if (rampRemainingState == 1) {
+            gainState = activeTargetGain_;
+            rampRemainingState = 0;
+        } else {
+            gainState += gainStep_;
+            --rampRemainingState;
+        }
+    } else {
+        gainState = activeTargetGain_;
+    }
+    return gainState;
+}
+
+void MixerDSP::recordSilentCallbackAt(std::uint64_t hostTime) noexcept {
+    callbackCount_.fetch_add(1, std::memory_order_relaxed);
+    lastCallbackHostTime_.store(hostTime, std::memory_order_relaxed);
+    recordSilentCallback();
+}
+
 void MixerDSP::process(const AudioBufferList* input, AudioBufferList* output, UInt32 frameCount, std::uint64_t hostTime) noexcept {
     if (output == nullptr) return;
     for (UInt32 i = 0; i < output->mNumberBuffers; ++i) {
@@ -88,49 +109,22 @@ void MixerDSP::process(const AudioBufferList* input, AudioBufferList* output, UI
         }
     }
     if (input == nullptr || frameCount == 0 || output->mNumberBuffers == 0 || input->mNumberBuffers == 0) {
-        callbackCount_.fetch_add(1, std::memory_order_relaxed);
-        lastCallbackHostTime_.store(hostTime, std::memory_order_relaxed);
-        recordSilentCallback();
+        recordSilentCallbackAt(hostTime);
         return;
     }
-
-    const UInt32 bufferCount = std::min(input->mNumberBuffers, output->mNumberBuffers);
-    if (bufferCount == 1) { mix(input->mBuffers[0], output->mBuffers[0], frameCount, hostTime); return; }
-
-    callbackCount_.fetch_add(1, std::memory_order_relaxed);
-    lastCallbackHostTime_.store(hostTime, std::memory_order_relaxed);
-    bool anyValid = false;
-    for (UInt32 i = 0; i < bufferCount; ++i) {
-        if (input->mBuffers[i].mData != nullptr && output->mBuffers[i].mData != nullptr) { anyValid = true; break; }
-    }
-    if (!anyValid) { recordSilentCallback(); return; }
-
-    validFrameCount_.fetch_add(frameCount, std::memory_order_relaxed);
-    lastValidHostTime_.store(hostTime, std::memory_order_relaxed);
-    syncRampTarget();
-
-    MixStats totalStats{};
-    const float startGain = currentGain_;
-    const std::uint32_t startRamp = rampFramesRemaining_;
-    float endGain = startGain;
-    std::uint32_t endRamp = startRamp;
-
-    for (UInt32 i = 0; i < bufferCount; ++i) {
-        float branchGain = startGain;
-        std::uint32_t branchRamp = startRamp;
-        mixSingleBuffer(input->mBuffers[i], output->mBuffers[i], frameCount, i + 1 == bufferCount, totalStats, branchGain, branchRamp);
-        endGain = branchGain;
-        endRamp = branchRamp;
-    }
-    currentGain_ = endGain;
-    rampFramesRemaining_ = endRamp;
-    commitCallbackMetrics(totalStats);
+    mixBuffers(input->mBuffers, input->mNumberBuffers, output->mBuffers, output->mNumberBuffers, frameCount, hostTime);
 }
 
 void MixerDSP::mix(const AudioBuffer& input, AudioBuffer& output, UInt32 frameCount, std::uint64_t hostTime) noexcept {
     callbackCount_.fetch_add(1, std::memory_order_relaxed);
     lastCallbackHostTime_.store(hostTime, std::memory_order_relaxed);
-    if (frameCount == 0 || input.mData == nullptr || output.mData == nullptr) { recordSilentCallback(); return; }
+    const UInt32 inChannels = input.mNumberChannels;
+    const UInt32 outChannels = output.mNumberChannels;
+    if (frameCount == 0 || inChannels == 0 || outChannels == 0 || input.mData == nullptr || output.mData == nullptr
+        || input.mDataByteSize < inChannels * sizeof(float) || output.mDataByteSize < outChannels * sizeof(float)) {
+        recordSilentCallback();
+        return;
+    }
     validFrameCount_.fetch_add(frameCount, std::memory_order_relaxed);
     lastValidHostTime_.store(hostTime, std::memory_order_relaxed);
     syncRampTarget();
@@ -138,6 +132,142 @@ void MixerDSP::mix(const AudioBuffer& input, AudioBuffer& output, UInt32 frameCo
     MixStats stats{};
     mixSingleBuffer(input, output, frameCount, true, stats, currentGain_, rampFramesRemaining_);
     commitCallbackMetrics(stats);
+}
+
+void MixerDSP::mixBuffers(
+    const AudioBuffer* inputBuffers,
+    UInt32 inputBufferCount,
+    AudioBuffer* outputBuffers,
+    UInt32 outputBufferCount,
+    UInt32 frameCount,
+    std::uint64_t hostTime
+) noexcept {
+    if (inputBuffers == nullptr || outputBuffers == nullptr || inputBufferCount == 0 || outputBufferCount == 0 || frameCount == 0) {
+        recordSilentCallbackAt(hostTime);
+        return;
+    }
+    if (inputBufferCount == 1 && outputBufferCount == 1) {
+        mix(inputBuffers[0], outputBuffers[0], frameCount, hostTime);
+        return;
+    }
+
+    callbackCount_.fetch_add(1, std::memory_order_relaxed);
+    lastCallbackHostTime_.store(hostTime, std::memory_order_relaxed);
+
+    const bool inIsInterleaved = (inputBufferCount == 1);
+    const bool outIsInterleaved = (outputBufferCount == 1);
+    const UInt32 inTotalChannels = inIsInterleaved ? inputBuffers[0].mNumberChannels : inputBufferCount;
+    const UInt32 outTotalChannels = outIsInterleaved ? outputBuffers[0].mNumberChannels : outputBufferCount;
+    if (inTotalChannels == 0 || outTotalChannels == 0) {
+        recordSilentCallback();
+        return;
+    }
+
+    UInt32 availableFrames = frameCount;
+    bool anyValidIn = false;
+    for (UInt32 b = 0; b < inputBufferCount; ++b) {
+        const auto& buf = inputBuffers[b];
+        if (buf.mData == nullptr || buf.mNumberChannels == 0 || buf.mDataByteSize < buf.mNumberChannels * sizeof(float)) {
+            continue;
+        }
+        anyValidIn = true;
+        const auto maxF = static_cast<UInt32>((buf.mDataByteSize / sizeof(float)) / buf.mNumberChannels);
+        availableFrames = std::min(availableFrames, maxF);
+    }
+    bool anyValidOut = false;
+    for (UInt32 b = 0; b < outputBufferCount; ++b) {
+        const auto& buf = outputBuffers[b];
+        if (buf.mData == nullptr || buf.mNumberChannels == 0 || buf.mDataByteSize < buf.mNumberChannels * sizeof(float)) {
+            continue;
+        }
+        anyValidOut = true;
+        const auto maxF = static_cast<UInt32>((buf.mDataByteSize / sizeof(float)) / buf.mNumberChannels);
+        availableFrames = std::min(availableFrames, maxF);
+    }
+    if (!anyValidIn || !anyValidOut || availableFrames == 0) {
+        recordSilentCallback();
+        return;
+    }
+
+    validFrameCount_.fetch_add(availableFrames, std::memory_order_relaxed);
+    lastValidHostTime_.store(hostTime, std::memory_order_relaxed);
+    syncRampTarget();
+
+    MixStats totalStats{};
+    const UInt32 mixChannels = (inTotalChannels == 1) ? outTotalChannels : std::min(inTotalChannels, outTotalChannels);
+
+    for (UInt32 frame = 0; frame < availableFrames; ++frame) {
+        const float gain = advanceRampSample(currentGain_, rampFramesRemaining_);
+        float fInPeak = 0.0F, fOutPeak = 0.0F;
+        double fInEnergy = 0.0, fOutEnergy = 0.0;
+        std::uint64_t fSamples = 0;
+
+        for (UInt32 ch = 0; ch < mixChannels; ++ch) {
+            const UInt32 srcCh = (inTotalChannels == 1) ? 0 : ch;
+            const float* srcPtr = nullptr;
+            std::size_t srcIdx = 0;
+            std::size_t srcFloatLimit = 0;
+            if (inIsInterleaved) {
+                const auto& buf = inputBuffers[0];
+                if (buf.mData != nullptr && srcCh < buf.mNumberChannels) {
+                    srcPtr = static_cast<const float*>(buf.mData);
+                    srcIdx = static_cast<std::size_t>(frame) * buf.mNumberChannels + srcCh;
+                    srcFloatLimit = buf.mDataByteSize / sizeof(float);
+                }
+            } else if (srcCh < inputBufferCount) {
+                const auto& buf = inputBuffers[srcCh];
+                if (buf.mData != nullptr && buf.mNumberChannels >= 1) {
+                    srcPtr = static_cast<const float*>(buf.mData);
+                    srcIdx = static_cast<std::size_t>(frame) * buf.mNumberChannels;
+                    srcFloatLimit = buf.mDataByteSize / sizeof(float);
+                }
+            }
+
+            float* dstPtr = nullptr;
+            std::size_t dstIdx = 0;
+            std::size_t dstFloatLimit = 0;
+            if (outIsInterleaved) {
+                const auto& buf = outputBuffers[0];
+                if (buf.mData != nullptr && ch < buf.mNumberChannels) {
+                    dstPtr = static_cast<float*>(buf.mData);
+                    dstIdx = static_cast<std::size_t>(frame) * buf.mNumberChannels + ch;
+                    dstFloatLimit = buf.mDataByteSize / sizeof(float);
+                }
+            } else if (ch < outputBufferCount) {
+                const auto& buf = outputBuffers[ch];
+                if (buf.mData != nullptr && buf.mNumberChannels >= 1) {
+                    dstPtr = static_cast<float*>(buf.mData);
+                    dstIdx = static_cast<std::size_t>(frame) * buf.mNumberChannels;
+                    dstFloatLimit = buf.mDataByteSize / sizeof(float);
+                }
+            }
+
+            if (srcPtr == nullptr || dstPtr == nullptr || srcIdx >= srcFloatLimit || dstIdx >= dstFloatLimit) {
+                continue;
+            }
+            float sample = srcPtr[srcIdx];
+            if (!std::isfinite(sample)) {
+                sample = 0.0F;
+                ++totalStats.invalidSamples;
+            }
+            const float processed = sample * gain;
+            dstPtr[dstIdx] += processed;
+            fInPeak = std::max(fInPeak, std::abs(sample));
+            fOutPeak = std::max(fOutPeak, std::abs(processed));
+            fInEnergy += static_cast<double>(sample) * sample;
+            fOutEnergy += static_cast<double>(processed) * processed;
+            ++fSamples;
+        }
+
+        totalStats.inputPeak = std::max(totalStats.inputPeak, fInPeak);
+        totalStats.outputPeak = std::max(totalStats.outputPeak, fOutPeak);
+        totalStats.inputEnergy += fInEnergy;
+        totalStats.outputEnergy += fOutEnergy;
+        totalStats.measuredSamples += fSamples;
+        accumulateMeterChunk(fInPeak, fOutPeak, fInEnergy, fOutEnergy, fSamples, 1);
+    }
+
+    commitCallbackMetrics(totalStats);
 }
 
 void MixerDSP::mixScalarFrame(const float* source, float* destination, std::size_t baseIndex, UInt32 channels, float gain, bool accumulateMeters, MixStats& stats) noexcept {
@@ -164,19 +294,52 @@ void MixerDSP::mixScalarFrame(const float* source, float* destination, std::size
 
 void MixerDSP::mixSingleBuffer(const AudioBuffer& input, AudioBuffer& output, UInt32 frameCount, bool accumulateMeters, MixStats& stats, float& gainState, std::uint32_t& rampRemainingState) noexcept {
     if (input.mData == nullptr || output.mData == nullptr) return;
-    const UInt32 channels = std::min(input.mNumberChannels, output.mNumberChannels);
-    if (channels == 0) return;
+    const UInt32 inChannels = input.mNumberChannels;
+    const UInt32 outChannels = output.mNumberChannels;
+    if (inChannels == 0 || outChannels == 0) return;
 
-    const auto maxFrames = static_cast<UInt32>(std::min(input.mDataByteSize / sizeof(float), output.mDataByteSize / sizeof(float)) / channels);
-    const UInt32 availableFrames = std::min(frameCount, maxFrames);
+    const auto inMaxFrames = static_cast<UInt32>((input.mDataByteSize / sizeof(float)) / inChannels);
+    const auto outMaxFrames = static_cast<UInt32>((output.mDataByteSize / sizeof(float)) / outChannels);
+    const UInt32 availableFrames = std::min(frameCount, std::min(inMaxFrames, outMaxFrames));
+    if (availableFrames == 0) return;
+
     const auto* source = static_cast<const float*>(input.mData);
     auto* destination = static_cast<float*>(output.mData);
 
+    if (inChannels != outChannels) {
+        const UInt32 copyChannels = (inChannels == 1) ? outChannels : std::min(inChannels, outChannels);
+        for (UInt32 frame = 0; frame < availableFrames; ++frame) {
+            const float gain = advanceRampSample(gainState, rampRemainingState);
+            float fInPeak = 0.0F, fOutPeak = 0.0F;
+            double fInEnergy = 0.0, fOutEnergy = 0.0;
+            const std::size_t inBase = static_cast<std::size_t>(frame) * inChannels;
+            const std::size_t outBase = static_cast<std::size_t>(frame) * outChannels;
+            for (UInt32 ch = 0; ch < copyChannels; ++ch) {
+                const UInt32 srcCh = (inChannels == 1) ? 0 : ch;
+                float sample = source[inBase + srcCh];
+                if (!std::isfinite(sample)) { sample = 0.0F; ++stats.invalidSamples; }
+                const float processed = sample * gain;
+                destination[outBase + ch] += processed;
+                fInPeak = std::max(fInPeak, std::abs(sample));
+                fOutPeak = std::max(fOutPeak, std::abs(processed));
+                fInEnergy += static_cast<double>(sample) * sample;
+                fOutEnergy += static_cast<double>(processed) * processed;
+            }
+            stats.inputPeak = std::max(stats.inputPeak, fInPeak);
+            stats.outputPeak = std::max(stats.outputPeak, fOutPeak);
+            stats.inputEnergy += fInEnergy;
+            stats.outputEnergy += fOutEnergy;
+            stats.measuredSamples += copyChannels;
+            if (accumulateMeters) accumulateMeterChunk(fInPeak, fOutPeak, fInEnergy, fOutEnergy, copyChannels, 1);
+        }
+        return;
+    }
+
+    const UInt32 channels = inChannels;
     UInt32 frameOffset = 0;
     while (frameOffset < availableFrames && rampRemainingState > 0) {
-        if (rampRemainingState == 1) { gainState = activeTargetGain_; rampRemainingState = 0; }
-        else { gainState += gainStep_; --rampRemainingState; }
-        mixScalarFrame(source, destination, static_cast<std::size_t>(frameOffset) * channels, channels, gainState, accumulateMeters, stats);
+        const float gain = advanceRampSample(gainState, rampRemainingState);
+        mixScalarFrame(source, destination, static_cast<std::size_t>(frameOffset) * channels, channels, gain, accumulateMeters, stats);
         ++frameOffset;
     }
     if (frameOffset >= availableFrames) return;

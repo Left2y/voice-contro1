@@ -777,6 +777,211 @@ final class PluginCoreTests: XCTestCase {
     private func frontmostWindowNumber(at point: CGPoint) -> Int {
         NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
     }
+
+    func testPluginRegistryPersistsAndClampsGlassAppearancePreferences() throws {
+        let suiteName = "PluginCoreTests.GlassPrefs.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let registry = PluginRegistry(userDefaults: defaults)
+        XCTAssertEqual(registry.surfaceMaterial, .liquidGlass)
+        XCTAssertEqual(registry.glassClarity, MixerGlassAppearanceConfig.defaultClarity, accuracy: 0.0001)
+        XCTAssertEqual(registry.glassDarkTint, MixerGlassAppearanceConfig.defaultDarkTint, accuracy: 0.0001)
+        XCTAssertEqual(registry.glassAppearanceConfig, MixerGlassAppearanceConfig())
+
+        registry.setSurfaceMaterial(.classic)
+        registry.setGlassClarity(9.0)
+        registry.setGlassDarkTint(-2.0)
+        XCTAssertEqual(registry.glassClarity, MixerGlassAppearanceConfig.clarityRange.upperBound, accuracy: 0.0001)
+        XCTAssertEqual(registry.glassDarkTint, MixerGlassAppearanceConfig.darkTintRange.lowerBound, accuracy: 0.0001)
+
+        registry.setGlassClarity(.nan)
+        registry.setGlassDarkTint(.infinity)
+
+        let reloaded = PluginRegistry(userDefaults: defaults)
+        XCTAssertEqual(reloaded.surfaceMaterial, .classic)
+        XCTAssertEqual(reloaded.glassClarity, MixerGlassAppearanceConfig.defaultClarity, accuracy: 0.0001)
+        XCTAssertEqual(reloaded.glassDarkTint, MixerGlassAppearanceConfig.defaultDarkTint, accuracy: 0.0001)
+
+        reloaded.setSurfaceMaterial(.liquidGlass)
+        reloaded.setGlassClarity(0.20)
+        reloaded.setGlassDarkTint(0.45)
+
+        let reloadedClamped = PluginRegistry(userDefaults: defaults)
+        XCTAssertEqual(reloadedClamped.surfaceMaterial, .liquidGlass)
+        XCTAssertEqual(reloadedClamped.glassClarity, 0.20, accuracy: 0.0001)
+        XCTAssertEqual(reloadedClamped.glassDarkTint, 0.45, accuracy: 0.0001)
+        XCTAssertTrue(reloadedClamped.glassAppearanceConfig.usesLiquidGlass)
+    }
+
+    func testPluginRegistryPersistsAndResetsNativeGlassOptions() throws {
+        let suiteName = "PluginCoreTests.NativeGlass.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let registry = PluginRegistry(userDefaults: defaults)
+        XCTAssertEqual(registry.nativeGlassStyle, .clear)
+        XCTAssertEqual(registry.glassAppearanceMode, .dark)
+        XCTAssertEqual(registry.glassTintPreset, .none)
+        XCTAssertEqual(registry.glassBlur, MixerGlassAppearanceConfig.defaultBlur, accuracy: 0.0001)
+        XCTAssertEqual(registry.glassAppearanceConfig, MixerGlassAppearanceConfig())
+
+        registry.setNativeGlassStyle(.regular)
+        registry.setGlassAppearanceMode(.light)
+        registry.setGlassTintPreset(.mint)
+        registry.setGlassBlur(2.5)
+        XCTAssertEqual(registry.glassBlur, MixerGlassAppearanceConfig.blurRange.upperBound, accuracy: 0.0001)
+
+        registry.setGlassBlur(-0.5)
+        XCTAssertEqual(registry.glassBlur, MixerGlassAppearanceConfig.blurRange.lowerBound, accuracy: 0.0001)
+
+        registry.setGlassBlur(.nan)
+        XCTAssertEqual(registry.glassBlur, MixerGlassAppearanceConfig.defaultBlur, accuracy: 0.0001)
+
+        registry.setGlassBlur(0.65)
+        XCTAssertEqual(registry.glassAppearanceConfig.nativeStyle, .regular)
+        XCTAssertEqual(registry.glassAppearanceConfig.appearanceMode, .light)
+        XCTAssertEqual(registry.glassAppearanceConfig.tintPreset, .mint)
+        XCTAssertEqual(registry.glassAppearanceConfig.blurAmount, 0.65, accuracy: 0.0001)
+
+        let reloaded = PluginRegistry(userDefaults: defaults)
+        XCTAssertEqual(reloaded.nativeGlassStyle, .regular)
+        XCTAssertEqual(reloaded.glassAppearanceMode, .light)
+        XCTAssertEqual(reloaded.glassTintPreset, .mint)
+        XCTAssertEqual(reloaded.glassBlur, 0.65, accuracy: 0.0001)
+
+        reloaded.resetGlassAppearanceToDefaults()
+        XCTAssertEqual(reloaded.surfaceMaterial, .liquidGlass)
+        XCTAssertEqual(reloaded.nativeGlassStyle, .clear)
+        XCTAssertEqual(reloaded.glassAppearanceMode, .dark)
+        XCTAssertEqual(reloaded.glassTintPreset, .none)
+        XCTAssertEqual(reloaded.glassBlur, MixerGlassAppearanceConfig.defaultBlur, accuracy: 0.0001)
+        XCTAssertEqual(reloaded.glassAppearanceConfig, MixerGlassAppearanceConfig())
+    }
+
+    func testControlCenterWindowControllerLifecycleAndSurfaceVisibility() throws {
+        let suiteName = "PluginCoreTests.ControlCenter.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = AppModel(
+            startsMonitoring: false,
+            restoresStoredChannels: false,
+            pluginDefaults: defaults,
+            registersDefaultPlugins: false
+        )
+        for plugin in NotchMixerAppDelegate.makeBuiltInPlugins(for: model, userDefaults: defaults) {
+            model.pluginRegistry.register(plugin)
+        }
+
+        let controller = ControlCenterWindowController(model: model)
+        defer { controller.invalidate() }
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(MixerSurfaceStyle.desktopWindow.usesSpaciousLayout)
+        XCTAssertFalse(MixerSurfaceStyle.notch.usesSpaciousLayout)
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertFalse(model.pluginRegistry.isSurfaceActive(.desktopWindow))
+        XCTAssertEqual(model.visualRefreshCoordinator.activeMonitorCount, 0)
+        XCTAssertFalse(model.visualRefreshCoordinator.isTimerRunning)
+
+        controller.show(destination: .appearance)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertEqual(controller.destinationForTesting, .appearance)
+        XCTAssertTrue(model.pluginRegistry.isSurfaceActive(.desktopWindow))
+
+        controller.show(destination: .plugin(AICodingPlugin.pluginID))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(controller.destinationForTesting, .plugin(AICodingPlugin.pluginID))
+        XCTAssertEqual(model.pluginRegistry.selectedPlugin?.id, AICodingPlugin.pluginID)
+
+        controller.closeWindow()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertFalse(model.pluginRegistry.isSurfaceActive(.desktopWindow))
+        XCTAssertEqual(model.visualRefreshCoordinator.activeMonitorCount, 0)
+        XCTAssertFalse(model.visualRefreshCoordinator.isTimerRunning)
+    }
+
+    func testBottomBarTrackSelectionPrefersRealDockOverFeedCardsAndFiltersChrome() throws {
+        // 1. Standard 1049x722 window: feed cards in the 68%-82% vertical band must be excluded,
+        // dock chrome badges must be filtered, and combined track+artist in the bottom dock must win.
+        let qqWindow = CGRect(x: 204, y: 39, width: 1049, height: 722)
+        let dockTop = SystemAccessibilityMediaPlayerBridge.dockTopY(for: qqWindow)
+        XCTAssertGreaterThan(dockTop, qqWindow.minY + qqWindow.height * 0.82)
+
+        let nodesWithFeedAndCombinedDock: [SystemAccessibilityMediaPlayerBridge.BottomBarTextNode] = [
+            .init(role: "AXStaticText", frame: CGRect(x: 280, y: 560, width: 180, height: 22), candidates: ["你的歌单补给站"]),
+            .init(role: "AXStaticText", frame: CGRect(x: 280, y: 590, width: 220, height: 18), candidates: ["热门节目，听点不一样的🌿"]),
+            .init(role: "AXButton", frame: CGRect(x: 420, y: 690, width: 32, height: 18), candidates: ["VIP"]),
+            .init(role: "AXButton", frame: CGRect(x: 340, y: 716, width: 40, height: 18), candidates: ["999+"]),
+            .init(role: "AXStaticText", frame: CGRect(x: 610, y: 720, width: 42, height: 16), candidates: ["00:21"]),
+            .init(role: "AXStaticText", frame: CGRect(x: 1020, y: 720, width: 42, height: 16), candidates: ["05:01"]),
+            .init(role: "AXButton", frame: CGRect(x: 1180, y: 702, width: 30, height: 18), candidates: ["SQ"]),
+            .init(role: "AXStaticText", frame: CGRect(x: 274, y: 702, width: 220, height: 20), candidates: ["永远不回头 - 沈腾 / 尹正"])
+        ]
+        let combinedResult = try XCTUnwrap(
+            SystemAccessibilityMediaPlayerBridge.selectTrackFromBottomBarNodes(
+                nodesWithFeedAndCombinedDock,
+                windowFrame: qqWindow,
+                appDisplayName: "QQ音乐"
+            )
+        )
+        XCTAssertEqual(combinedResult.title, "永远不回头")
+        XCTAssertEqual(combinedResult.artist, "沈腾 / 尹正")
+
+        // 2. Split sibling nodes in the bottom dock (AXButton title + AXStaticText leading-dash artist).
+        let splitDockNodes: [SystemAccessibilityMediaPlayerBridge.BottomBarTextNode] = [
+            .init(role: "AXStaticText", frame: CGRect(x: 280, y: 575, width: 180, height: 22), candidates: ["你的歌单补给站"]),
+            .init(role: "AXButton", frame: CGRect(x: 430, y: 688, width: 32, height: 16), candidates: ["VIP"]),
+            .init(role: "AXButton", frame: CGRect(x: 340, y: 714, width: 40, height: 16), candidates: ["999+"]),
+            .init(role: "AXButton", frame: CGRect(x: 274, y: 688, width: 88, height: 20), candidates: ["永远不回头"]),
+            .init(role: "AXStaticText", frame: CGRect(x: 364, y: 689, width: 96, height: 18), candidates: ["- 沈腾 / 尹正"])
+        ]
+        let splitResult = try XCTUnwrap(
+            SystemAccessibilityMediaPlayerBridge.selectTrackFromBottomBarNodes(
+                splitDockNodes,
+                windowFrame: qqWindow,
+                appDisplayName: "QQ音乐"
+            )
+        )
+        XCTAssertEqual(splitResult.title, "永远不回头")
+        XCTAssertEqual(splitResult.artist, "沈腾 / 尹正")
+
+        // 3. Mini-player window (< 140pt height) inspects full window bounds.
+        let miniWindow = CGRect(x: 500, y: 400, width: 320, height: 72)
+        let miniNodes: [SystemAccessibilityMediaPlayerBridge.BottomBarTextNode] = [
+            .init(role: "AXStaticText", frame: CGRect(x: 556, y: 416, width: 160, height: 18), candidates: ["永远不回头 - 沈腾"])
+        ]
+        let miniResult = try XCTUnwrap(
+            SystemAccessibilityMediaPlayerBridge.selectTrackFromBottomBarNodes(
+                miniNodes,
+                windowFrame: miniWindow,
+                appDisplayName: "QQ音乐"
+            )
+        )
+        XCTAssertEqual(miniResult.title, "永远不回头")
+        XCTAssertEqual(miniResult.artist, "沈腾")
+
+        // 4. Compact CJK hyphen splits while English hyphenated title stays intact and chrome/ranges return nil.
+        let compactCJK = try XCTUnwrap(
+            SystemMediaNowPlayingProvider.parseTrackTitleAndArtist("晴天-周杰伦", appDisplayName: "QQ音乐")
+        )
+        XCTAssertEqual(compactCJK.title, "晴天")
+        XCTAssertEqual(compactCJK.artist, "周杰伦")
+
+        let englishHyphen = try XCTUnwrap(
+            SystemMediaNowPlayingProvider.parseTrackTitleAndArtist("Anti-Hero", appDisplayName: "Spotify")
+        )
+        XCTAssertEqual(englishHyphen.title, "Anti-Hero")
+        XCTAssertNil(englishHyphen.artist)
+
+        XCTAssertNil(SystemMediaNowPlayingProvider.parseTrackTitleAndArtist("999+", appDisplayName: "QQ音乐"))
+        XCTAssertNil(SystemMediaNowPlayingProvider.parseTrackTitleAndArtist("00:21 / 05:01", appDisplayName: "QQ音乐"))
+        XCTAssertNil(SystemMediaNowPlayingProvider.parseTrackTitleAndArtist("VIP", appDisplayName: "QQ音乐"))
+        XCTAssertNil(SystemMediaNowPlayingProvider.parseTrackTitleAndArtist("SQ", appDisplayName: "QQ音乐"))
+    }
 }
 
 @MainActor
@@ -1789,6 +1994,146 @@ extension PluginCoreTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertEqual(postedMediaKeys, [.nextTrack])
+    }
+
+    func testSelectTabNotifiesListenersBeforeVisibilityAndKeepsCachedTabListsConsistent() {
+        let suiteName = "PluginCoreTests.TabSwitchOrder.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Expected suite defaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let registry = PluginRegistry(userDefaults: defaults, keyPrefix: "test.taborder")
+        var events: [String] = []
+
+        let spyA = TabOrderSpyPlugin(id: "spy.a", name: "Spy A", order: 0) { events.append($0) }
+        let spyB = TabOrderSpyPlugin(id: "spy.b", name: "Spy B", order: 1) { events.append($0) }
+        registry.register(spyA)
+        registry.register(spyB)
+        registry.setSurface(.menuBarPanel, active: true)
+        XCTAssertEqual(registry.tabPlugins.map(\.id), ["spy.a", "spy.b"])
+
+        events.removeAll()
+        let token = registry.addTabSelectionListener { newID in
+            events.append("listener:\(newID ?? "nil")")
+            registry.notifyInteractionSuspensionChanged(true)
+        }
+        defer { registry.removeTabSelectionListener(token) }
+
+        var settingsChanges = 0
+        let cancellable = registry.$isShowingSettings.dropFirst().sink { _ in settingsChanges += 1 }
+        defer { cancellable.cancel() }
+
+        registry.selectTab("spy.b")
+        XCTAssertEqual(settingsChanges, 0, "Selecting a tab while settings are closed must not publish redundant isShowingSettings changes")
+        XCTAssertEqual(
+            Array(events.prefix(2)),
+            ["listener:spy.b", "suspend:spy.a:true"]
+        )
+        XCTAssertTrue(events.contains("suspend:spy.b:true"))
+        let listenerIdx = events.firstIndex(of: "listener:spy.b") ?? .max
+        let bVisIdx = events.firstIndex(of: "vis:spy.b:true:true") ?? -1
+        XCTAssertLessThan(listenerIdx, bVisIdx)
+
+        registry.setEnabled(false, for: "spy.a")
+        XCTAssertEqual(registry.tabPlugins.map(\.id), ["spy.b"])
+        XCTAssertEqual(registry.enabledPlugins.map(\.id), ["spy.b"])
+
+        registry.disableAllForTermination()
+        XCTAssertTrue(registry.enabledPlugins.isEmpty)
+        XCTAssertTrue(registry.tabPlugins.isEmpty)
+    }
+
+    func testNowPlayingMonitorDefersPermissionCheckOffVisibilityTickAndResumesOnUnsuspend() async throws {
+        let trustState = LockedTrustSpy(initial: true)
+        let mockBridge = MockAccessibilityMediaPlayerBridge()
+        mockBridge.snapshotToReturn = NowPlayingSnapshot(
+            title: "稻香",
+            artist: "周杰伦",
+            appDisplayName: "QQ音乐",
+            bundleID: "com.tencent.QQMusicMac",
+            isPlaying: true
+        )
+        let provider = SystemMediaNowPlayingProvider(
+            commandRunner: NoOpPluginCommandRunner(),
+            runningBundleIDsProvider: { ["com.tencent.QQMusicMac"] },
+            automationPermissionChecker: { _ in false },
+            mediaKeyPoster: { _ in true },
+            accessibilityTrustedProvider: { trustState.checkTrust() },
+            accessibilityPromptHandler: {},
+            settingsURLOpener: { _ in },
+            axBridge: mockBridge
+        )
+        let monitor = NowPlayingMonitor(provider: provider, transitionSettleDelay: .milliseconds(60))
+        let checksAfterInit = trustState.totalChecks
+
+        monitor.setSuspended(true)
+        monitor.setVisibility(isVisible: true, isSelectedTab: true)
+        XCTAssertEqual(trustState.totalChecks, checksAfterInit, "Visibility tick must not block @MainActor checking accessibility trust")
+
+        monitor.setSuspended(false)
+        for _ in 0..<40 where monitor.currentTrack == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(monitor.currentTrack?.title, "稻香")
+        XCTAssertGreaterThan(trustState.totalChecks, checksAfterInit)
+        XCTAssertGreaterThan(trustState.offMainThreadChecks, 0)
+    }
+
+    func testPluginAppIconCacheReturnsNilSynchronouslyOnMiss() {
+        let missing = PluginAppIconCache.shared.cachedIcon(bundleID: "com.example.nonexistent.\(UUID().uuidString)")
+        XCTAssertNil(missing)
+    }
+}
+
+private final class LockedTrustSpy: @unchecked Sendable {
+    private let lock = NSLock()
+    private var trusted: Bool
+    private var total = 0
+    private var offMain = 0
+
+    init(initial: Bool) {
+        self.trusted = initial
+    }
+
+    var totalChecks: Int { lock.withLock { total } }
+    var offMainThreadChecks: Int { lock.withLock { offMain } }
+
+    func checkTrust() -> Bool {
+        let isMain = Thread.isMainThread
+        return lock.withLock {
+            total += 1
+            if !isMain { offMain += 1 }
+            return trusted
+        }
+    }
+}
+
+@MainActor
+private final class TabOrderSpyPlugin: IslandPlugin {
+    let id: String
+    let metadata: PluginMetadata
+    let panelLayoutSpec: PluginPanelLayoutSpec?
+    let hasCompactLeadingView = false
+    let hasCompactTrailingView = false
+    let hasSettingsView = false
+    private let record: (String) -> Void
+
+    init(id: String, name: String, order: Int, record: @escaping (String) -> Void) {
+        self.id = id
+        self.metadata = PluginMetadata(name: name, symbolName: "sparkles", summary: name, defaultEnabled: true, defaultOrder: order)
+        self.panelLayoutSpec = PluginPanelLayoutSpec(preferredWidth: 468) { 300 }
+        self.record = record
+    }
+
+    func onEnable(context _: PluginContext) {}
+    func onDisable() {}
+    func onSurfaceVisibilityChanged(isVisible: Bool, isSelectedTab: Bool) {
+        record("vis:\(id):\(isVisible):\(isSelectedTab)")
+    }
+    func onInteractionSuspensionChanged(isSuspended: Bool) {
+        record("suspend:\(id):\(isSuspended)")
     }
 }
 

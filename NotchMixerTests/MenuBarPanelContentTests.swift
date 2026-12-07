@@ -137,7 +137,8 @@ final class MenuBarPanelContentTests: XCTestCase {
             mixer: model,
             targetScreenProvider: { screen },
             geometryResolver: { _ in geometry },
-            notchCenterResolver: { $0.frame.midX }
+            notchCenterResolver: { $0.frame.midX },
+            isApplicationActiveProvider: { true }
         )
         defer { controller.invalidate() }
 
@@ -170,6 +171,32 @@ final class MenuBarPanelContentTests: XCTestCase {
         try assertTwoSlidersAndOutputMenu(in: reopenedHost)
     }
 
+    func testActualNotchControllerShowsThreeChannelsCompletelyWithoutClipping() throws {
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let model = makeModel(channelCount: 3)
+        let geometry = NotchScreenGeometry(
+            notchWidth: 200,
+            notchHeight: 32,
+            hasPhysicalNotch: true
+        )
+        let controller = NotchIslandWindowController(
+            mixer: model,
+            targetScreenProvider: { screen },
+            geometryResolver: { _ in geometry },
+            notchCenterResolver: { $0.frame.midX },
+            isApplicationActiveProvider: { true }
+        )
+        defer { controller.invalidate() }
+
+        controller.presentation.updateChannelCount(3)
+        controller.show()
+        XCTAssertTrue(controller.revealForLaunch())
+        settle(controller)
+
+        let host = try XCTUnwrap(controller.window.contentView)
+        try assertSlidersAndOutputMenu(in: host, expectedSliderCount: 3)
+    }
+
     func testActualNotchControllerFreezesFramesAcrossChannelRefresh() throws {
         let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
         let model = makeModel()
@@ -182,7 +209,8 @@ final class MenuBarPanelContentTests: XCTestCase {
             mixer: model,
             targetScreenProvider: { screen },
             geometryResolver: { _ in geometry },
-            notchCenterResolver: { $0.frame.midX }
+            notchCenterResolver: { $0.frame.midX },
+            isApplicationActiveProvider: { true }
         )
         defer { controller.invalidate() }
 
@@ -245,7 +273,8 @@ final class MenuBarPanelContentTests: XCTestCase {
             mixer: model,
             targetScreenProvider: { screen },
             geometryResolver: { _ in geometry },
-            notchCenterResolver: { $0.frame.midX }
+            notchCenterResolver: { $0.frame.midX },
+            isApplicationActiveProvider: { true }
         )
         let menuController = MenuBarPanelController(model: model)
         defer {
@@ -286,7 +315,7 @@ final class MenuBarPanelContentTests: XCTestCase {
         )
     }
 
-    private func makeModel() -> AppModel {
+    private func makeModel(channelCount: Int = 2) -> AppModel {
         let device = HALAudioOutputDevice.Snapshot(
             objectID: 501,
             uid: "test-built-in",
@@ -294,7 +323,7 @@ final class MenuBarPanelContentTests: XCTestCase {
             isDefault: true,
             kind: .laptop
         )
-        let discovery = MenuBarTestDiscovery(processes: [
+        var allProcesses = [
             AudioProcessSnapshot(
                 objectID: 601,
                 processID: 6_001,
@@ -308,8 +337,17 @@ final class MenuBarPanelContentTests: XCTestCase {
                 bundleID: "com.example.music",
                 displayName: "QQ 音乐",
                 isRunningOutput: true
+            ),
+            AudioProcessSnapshot(
+                objectID: 603,
+                processID: 6_003,
+                bundleID: "com.example.alma",
+                displayName: "Alma",
+                isRunningOutput: true
             )
-        ])
+        ]
+        allProcesses = Array(allProcesses.prefix(max(1, channelCount)))
+        let discovery = MenuBarTestDiscovery(processes: allProcesses)
         let settings = MenuBarTestSettingsStore(settings: [
             "com.example.dia": StoredMixerSetting(
                 volume: 0.42,
@@ -318,6 +356,11 @@ final class MenuBarPanelContentTests: XCTestCase {
             ),
             "com.example.music": StoredMixerSetting(
                 volume: 0.78,
+                isMuted: false,
+                isEnabled: true
+            ),
+            "com.example.alma": StoredMixerSetting(
+                volume: 0.64,
                 isMuted: false,
                 isEnabled: true
             )
@@ -340,14 +383,25 @@ final class MenuBarPanelContentTests: XCTestCase {
     private func assertTwoSlidersAndOutputMenu(
         in host: NSView
     ) throws {
+        try assertSlidersAndOutputMenu(in: host, expectedSliderCount: 2)
+    }
+
+    private func assertSlidersAndOutputMenu(
+        in host: NSView,
+        expectedSliderCount: Int
+    ) throws {
         let sliders = nativeSliderControls(in: host)
-        XCTAssertEqual(sliders.count, 2)
-        guard sliders.count == 2 else { return }
+        XCTAssertEqual(sliders.count, expectedSliderCount)
+        guard sliders.count == expectedSliderCount else { return }
 
         let sliderFrames = sliders.map {
             host.convert($0.bounds, from: $0)
         }
-        XCTAssertFalse(sliderFrames[0].intersects(sliderFrames[1]))
+        for i in 0..<sliderFrames.count {
+            for j in (i + 1)..<sliderFrames.count {
+                XCTAssertFalse(sliderFrames[i].intersects(sliderFrames[j]))
+            }
+        }
 
         let buttons = descendants(of: host, as: NSButton.self)
         let outputMenu = try XCTUnwrap(
@@ -358,17 +412,6 @@ final class MenuBarPanelContentTests: XCTestCase {
             },
             "The status panel must expose a real native output-device menu"
         )
-
-        for (slider, frame) in zip(sliders, sliderFrames) {
-            let hit = try XCTUnwrap(
-                hitTest(
-                    CGPoint(x: frame.midX, y: frame.midY),
-                    in: host
-                )
-            )
-            XCTAssertTrue(sliderMatchesHit(hit, control: slider, in: host))
-            XCTAssertFalse(isRelated(hit, to: outputMenu))
-        }
         let outputMenuFrame = host.convert(
             outputMenu.bounds,
             from: outputMenu
@@ -379,7 +422,28 @@ final class MenuBarPanelContentTests: XCTestCase {
             outputMenuFrame.height,
             OutputDeviceMenu.minimumHitHeight
         )
-        for sliderFrame in sliderFrames {
+
+        for (slider, sliderFrame) in zip(sliders, sliderFrames) {
+            XCTAssertGreaterThanOrEqual(sliderFrame.minY, 0)
+            XCTAssertLessThanOrEqual(sliderFrame.maxY, host.bounds.maxY)
+            XCTAssertLessThanOrEqual(
+                sliderFrame.maxY,
+                outputMenuFrame.minY - 4,
+                "Slider must stay completely visible above footer output menu without clipping"
+            )
+            if let clipView = slider.enclosingScrollView?.contentView {
+                let clipFrame = host.convert(clipView.bounds, from: clipView)
+                XCTAssertGreaterThanOrEqual(sliderFrame.minY, clipFrame.minY - 1.0)
+                XCTAssertLessThanOrEqual(sliderFrame.maxY, clipFrame.maxY + 1.0)
+            }
+            let hit = try XCTUnwrap(
+                hitTest(
+                    CGPoint(x: sliderFrame.midX, y: sliderFrame.midY),
+                    in: host
+                )
+            )
+            XCTAssertTrue(sliderMatchesHit(hit, control: slider, in: host))
+            XCTAssertFalse(isRelated(hit, to: outputMenu))
             XCTAssertFalse(sliderFrame.intersects(outputMenuFrame))
         }
 
@@ -400,13 +464,47 @@ final class MenuBarPanelContentTests: XCTestCase {
         )
     }
 
-    private func settle(_ controller: NotchIslandWindowController) {
+    func testTabSwitchAwayFromAudioMixerAndBackPreservesTwoSlidersAndOutputMenuHitTesting() throws {
+        let model = makeModel()
+        let secondaryTab = SecondaryMenuBarTabSpyPlugin()
+        model.pluginRegistry.register(secondaryTab)
+        model.pluginRegistry.selectTab(AudioMixerPlugin.pluginID)
+
+        let controller = MenuBarPanelController(model: model)
+        defer { controller.invalidate() }
+
+        controller.show()
+        controller.panel.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let host = try XCTUnwrap(controller.panel.contentView)
+        try assertTwoSlidersAndOutputMenu(in: host)
+
+        model.pluginRegistry.selectTab(secondaryTab.id)
+        XCTAssertEqual(model.pluginRegistry.selectedTabID, secondaryTab.id)
         RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(nativeSliderControls(in: host).isEmpty, "Inactive AudioMixer sliders must not linger in NSHostingView on other tabs")
+
+        model.pluginRegistry.selectTab(AudioMixerPlugin.pluginID)
+        XCTAssertEqual(model.pluginRegistry.selectedTabID, AudioMixerPlugin.pluginID)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        host.layoutSubtreeIfNeeded()
+        try assertTwoSlidersAndOutputMenu(in: host)
+    }
+
+    private func settle(_ controller: NotchIslandWindowController) {
+        let deadline = Date().addingTimeInterval(2.50)
+        while (controller.transitionCoordinator.phase != .stable(controller.presentation.mode)
+            || controller.presentation.isMorphing)
+            && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         controller.window.contentView?.layoutSubtreeIfNeeded()
         controller.chromeWindow.contentView?.layoutSubtreeIfNeeded()
         controller.window.display()
         controller.chromeWindow.display()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        controller.window.contentView?.layoutSubtreeIfNeeded()
     }
 
     private func captureAuditSurfaceIfRequested(
@@ -600,5 +698,29 @@ private final class MenuBarTestOutputDevices: AudioOutputDeviceManaging {
 
     func select(uid: String) -> OSStatus {
         uid == device.uid ? noErr : kAudioHardwareBadObjectError
+    }
+}
+
+@MainActor
+private final class SecondaryMenuBarTabSpyPlugin: IslandPlugin {
+    let id = "test.secondary-tab"
+    let metadata = PluginMetadata(
+        name: "Secondary",
+        symbolName: "sparkles",
+        summary: "Test tab",
+        defaultEnabled: true,
+        defaultOrder: 1
+    )
+    let panelLayoutSpec: PluginPanelLayoutSpec? = PluginPanelLayoutSpec(
+        preferredWidth: PluginPanelLayoutSpec.wideWidth
+    ) { 456 }
+    let hasCompactLeadingView = false
+    let hasCompactTrailingView = false
+    let hasSettingsView = false
+
+    func onEnable(context _: PluginContext) {}
+    func onDisable() {}
+    func makePanelTabView() -> AnyView? {
+        AnyView(VStack { Text("Secondary Tab") }.frame(maxWidth: .infinity, maxHeight: .infinity))
     }
 }

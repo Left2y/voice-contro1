@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum AppleMotion {
@@ -61,7 +62,6 @@ struct AppleRefreshIconButton: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var spinTurns: Int = 0
-    @State private var continuousSpin = false
 
     var body: some View {
         let shouldSpin = isRefreshing && !reduceMotion
@@ -71,43 +71,41 @@ struct AppleRefreshIconButton: View {
             }
             action()
         } label: {
-            Image(systemName: "arrow.clockwise")
-                .font(.system(size: iconSize, weight: .semibold))
-                .foregroundStyle(.white.opacity(isRefreshing ? 0.42 : 0.76))
-                .rotationEffect(.degrees(Double(spinTurns) * 360))
-                .rotationEffect(.degrees(shouldSpin && continuousSpin ? 360 : 0))
-                .animation(shouldSpin ? .linear(duration: 0.9).repeatForever(autoreverses: false) : nil, value: continuousSpin)
-                .frame(width: size, height: size)
-                .background(Color.black.opacity(max(0.32, fillOpacity * 3.5)), in: Circle())
-                .overlay {
-                    Circle()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(0.24), .white.opacity(0.06), .white.opacity(0.14)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.75
-                        )
-                        .allowsHitTesting(false)
+            Group {
+                if shouldSpin {
+                    SpinningRefreshGlyph(iconSize: iconSize)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: iconSize, weight: .semibold))
+                        .foregroundStyle(.white.opacity(isRefreshing ? 0.42 : 0.80))
+                        .rotationEffect(.degrees(Double(spinTurns) * 360))
                 }
-                .contentShape(Circle())
+            }
+            .frame(width: size, height: size)
+            .mixerGlassControl(Circle(), fillOpacity: max(0.20, fillOpacity * 2.5))
+            .contentShape(Circle())
         }
         .buttonStyle(.appleTactile(scale: 0.90))
         .disabled(isRefreshing)
         .help(help)
         .accessibilityLabel(accessibilityLabel)
-        .onAppear { updateSpin(shouldSpin) }
-        .onChange(of: shouldSpin) { _, active in updateSpin(active) }
     }
+}
 
-    private func updateSpin(_ active: Bool) {
-        if active {
-            continuousSpin = true
-        } else {
-            var tx = Transaction(); tx.animation = nil
-            withTransaction(tx) { continuousSpin = false }
-        }
+private struct SpinningRefreshGlyph: View {
+    let iconSize: CGFloat
+    @State private var rotating = false
+
+    var body: some View {
+        Image(systemName: "arrow.clockwise")
+            .font(.system(size: iconSize, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.42))
+            .rotationEffect(.degrees(rotating ? 360 : 0))
+            .onAppear {
+                withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
+                    rotating = true
+                }
+            }
     }
 }
 
@@ -124,10 +122,16 @@ struct PluginCardModifier: ViewModifier {
     var strokeOpacity: Double = 0
     var padding: CGFloat = 10
 
+    @Environment(\.mixerLiquidGlassEnabled) private var liquidGlassEnabled
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let darkFillOpacity = min(max(0.30 + fillOpacity * 2.4, 0.34), 0.56)
-        let topRimAlpha = max(strokeOpacity * 2.2, 0.20)
+        let liquidActive = liquidGlassEnabled && !reduceTransparency
+        let darkFillOpacity = liquidActive
+            ? min(max(0.36 + fillOpacity * 1.4, 0.38), 0.52)
+            : min(max(0.72 + fillOpacity * 0.8, 0.74), 0.86)
+        let topRimAlpha = max(strokeOpacity * 2.0, 0.18)
         content
             .padding(padding)
             .background {
@@ -135,32 +139,116 @@ struct PluginCardModifier: ViewModifier {
                     shape.fill(Color.black.opacity(darkFillOpacity))
                     shape.fill(
                         LinearGradient(
-                            colors: [.white.opacity(0.055), .white.opacity(0.015), .clear],
+                            colors: [.white.opacity(0.045), .white.opacity(0.010), .clear],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
                 }
+                .allowsHitTesting(false)
             }
             .overlay {
                 shape.strokeBorder(
                     LinearGradient(
                         colors: [
                             .white.opacity(topRimAlpha),
-                            .white.opacity(max(strokeOpacity, 0.065)),
-                            .white.opacity(max(strokeOpacity * 1.4, 0.12))
+                            .white.opacity(max(strokeOpacity, 0.05)),
+                            .white.opacity(max(strokeOpacity * 1.2, 0.09))
                         ],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
-                    lineWidth: 0.75
+                    lineWidth: 0.5
                 )
                 .allowsHitTesting(false)
             }
     }
 }
 
+struct MixerGlassControlSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    var fillOpacity: Double = 0.22
+    var accentTint: Color? = nil
+
+    @Environment(\.mixerLiquidGlassEnabled) private var liquidGlassEnabled
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let usesLiquidGlass = liquidGlassEnabled && !reduceTransparency
+        let tintBase = accentTint ?? .black
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), usesLiquidGlass {
+            content
+                .background {
+                    shape
+                        .fill(tintBase.opacity(fillOpacity))
+                        .allowsHitTesting(false)
+                }
+                .glassEffect(.clear, in: shape)
+        } else {
+            fallbackBody(content: content, tintBase: tintBase)
+        }
+        #else
+        fallbackBody(content: content, tintBase: tintBase)
+        #endif
+    }
+
+    private func fallbackBody(content: Content, tintBase: Color) -> some View {
+        content
+            .background {
+                shape
+                    .fill(tintBase.opacity(max(fillOpacity, 0.34)))
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                shape
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.24), .white.opacity(0.06), .white.opacity(0.14)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.5
+                    )
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+struct SoftEdgeScrollFade: ViewModifier {
+    var top: CGFloat = 6
+    var bottom: CGFloat = 12
+
+    func body(content: Content) -> some View {
+        content.mask {
+            VStack(spacing: 0) {
+                if top > 0 {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: top)
+                }
+                Color.black
+                if bottom > 0 {
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: bottom)
+                }
+            }
+        }
+    }
+}
+
 extension View {
+    func mixerGlassControl<S: InsettableShape>(
+        _ shape: S,
+        fillOpacity: Double = 0.22,
+        accentTint: Color? = nil
+    ) -> some View {
+        modifier(MixerGlassControlSurface(shape: shape, fillOpacity: fillOpacity, accentTint: accentTint))
+    }
+
+    func softEdgeScrollFade(top: CGFloat = 6, bottom: CGFloat = 12) -> some View {
+        modifier(SoftEdgeScrollFade(top: top, bottom: bottom))
+    }
+
     func pluginCard(
         cornerRadius: CGFloat = 14,
         fillOpacity: Double = 0.045,
@@ -286,29 +374,47 @@ struct PluginToggleRow: View {
     }
 }
 
+@MainActor
+final class PluginTabViewCache: ObservableObject {
+    private var cachedTabViews: [String: AnyView] = [:]
+
+    func prune(keeping enabledPluginIDs: Set<String>) {
+        if cachedTabViews.keys.contains(where: { !enabledPluginIDs.contains($0) }) {
+            cachedTabViews = cachedTabViews.filter { enabledPluginIDs.contains($0.key) }
+        }
+    }
+
+    func view(for plugin: any IslandPlugin, enabledPluginIDs: Set<String>) -> AnyView? {
+        prune(keeping: enabledPluginIDs)
+        if let existing = cachedTabViews[plugin.id] {
+            return existing
+        }
+        guard let built = plugin.makePanelTabView() else { return nil }
+        cachedTabViews[plugin.id] = built
+        return built
+    }
+}
+
 struct PluginActiveTabContainer: View {
     @ObservedObject var registry: PluginRegistry
     let surfaceStyle: MixerSurfaceStyle
     let isActive: Bool
     var emptyPadding: CGFloat = 0
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var tabViewCache = PluginTabViewCache()
 
     var body: some View {
-        let transitionKey = registry.isShowingSettings ? "__settings__" : (registry.selectedPlugin?.id ?? "__empty__")
         ZStack {
             if registry.isShowingSettings {
                 PluginSettingsView(registry: registry, surfaceStyle: surfaceStyle)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity)
             } else if let activePlugin = registry.selectedPlugin,
-                      let tabView = activePlugin.makePanelTabView() {
+                      let tabView = tabViewCache.view(for: activePlugin, enabledPluginIDs: registry.enabledPluginIDs) {
                 tabView
                     .id(activePlugin.id)
                     .environment(\.mixerSurfaceStyle, surfaceStyle)
-                    .environment(\.mixerSurfaceActive, isActive)
+                    .environment(\.mixerSurfaceActive, isActive && !registry.isShowingSettings)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity)
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "puzzlepiece.extension")
@@ -318,16 +424,173 @@ struct PluginActiveTabContainer: View {
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.9))
                     PluginActionPill(title: "打开插件设置", color: PluginPalette.mint, verticalPadding: 6) {
-                        withAnimation(AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion)) {
-                            registry.isShowingSettings = true
-                        }
+                        if !registry.isShowingSettings { registry.isShowingSettings = true }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(emptyPadding)
-                .transition(.opacity)
             }
         }
-        .animation(AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion), value: transitionKey)
+        .onChange(of: registry.enabledPluginIDs) { _, ids in
+            tabViewCache.prune(keeping: ids)
+        }
+    }
+}
+
+private struct PluginSendableImageBox: @unchecked Sendable {
+    let image: NSImage
+}
+
+/// Non-blocking application icon cache shared by plugin views.
+/// O(1) in-memory lookups on `@MainActor`; misses resolve LaunchServices/IconServices off the main thread.
+@MainActor
+final class PluginAppIconCache {
+    static let shared = PluginAppIconCache()
+
+    private let images = NSCache<NSString, NSImage>()
+    private var missingKeys: Set<String> = []
+    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+
+    func cachedIcon(bundleID: String? = nil, filePath: String? = nil) -> NSImage? {
+        if let bundleID, !bundleID.isEmpty, let cached = images.object(forKey: Self.key(bundleID: bundleID) as NSString) {
+            return cached
+        }
+        if let filePath, !filePath.isEmpty, let cached = images.object(forKey: Self.key(filePath: filePath) as NSString) {
+            return cached
+        }
+        return nil
+    }
+
+    func cachedIcon(forKey key: String) -> NSImage? {
+        images.object(forKey: key as NSString)
+    }
+
+    func prewarmAsync(bundleIDs: [String] = [], filePaths: [String] = []) {
+        let filteredBundleIDs = bundleIDs.filter { !$0.isEmpty }.filter {
+            let key = Self.key(bundleID: $0)
+            return images.object(forKey: key as NSString) == nil && !missingKeys.contains(key) && inFlight[key] == nil
+        }
+        let filteredPaths = filePaths.filter { !$0.isEmpty }.filter {
+            let key = Self.key(filePath: $0)
+            return images.object(forKey: key as NSString) == nil && !missingKeys.contains(key) && inFlight[key] == nil
+        }
+        for bid in filteredBundleIDs {
+            _ = startLoadTask(key: Self.key(bundleID: bid), bundleID: bid, filePath: nil)
+        }
+        for path in filteredPaths {
+            _ = startLoadTask(key: Self.key(filePath: path), bundleID: nil, filePath: path)
+        }
+    }
+
+    func loadIcon(bundleID: String?, filePath: String? = nil) async -> NSImage? {
+        let key: String
+        if let bundleID, !bundleID.isEmpty {
+            key = Self.key(bundleID: bundleID)
+        } else if let filePath, !filePath.isEmpty {
+            key = Self.key(filePath: filePath)
+        } else {
+            return nil
+        }
+        if let cached = images.object(forKey: key as NSString) {
+            return cached
+        }
+        if let filePath, !filePath.isEmpty, let cachedByPath = images.object(forKey: Self.key(filePath: filePath) as NSString) {
+            return cachedByPath
+        }
+        if missingKeys.contains(key) {
+            return nil
+        }
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+        let task = startLoadTask(key: key, bundleID: bundleID, filePath: filePath)
+        return await task.value
+    }
+
+    private func startLoadTask(key: String, bundleID: String?, filePath: String?) -> Task<NSImage?, Never> {
+        let task = Task<NSImage?, Never> { @MainActor [weak self] in
+            let box: PluginSendableImageBox? = await Task.detached(priority: .utility) {
+                let targetPath: String? = if let bundleID, !bundleID.isEmpty,
+                                             let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                    url.path
+                } else {
+                    filePath
+                }
+                guard let targetPath, !targetPath.isEmpty else { return nil }
+                return PluginSendableImageBox(image: NSWorkspace.shared.icon(forFile: targetPath))
+            }.value
+
+            guard let self else { return box?.image }
+            self.inFlight.removeValue(forKey: key)
+            if let image = box?.image {
+                self.images.setObject(image, forKey: key as NSString)
+                if let filePath, !filePath.isEmpty {
+                    self.images.setObject(image, forKey: Self.key(filePath: filePath) as NSString)
+                }
+                return image
+            } else {
+                self.missingKeys.insert(key)
+                return nil
+            }
+        }
+        inFlight[key] = task
+        return task
+    }
+
+    private static func key(bundleID: String) -> String { "bid:\(bundleID)" }
+    private static func key(filePath: String) -> String { "path:\(filePath)" }
+}
+
+struct PluginAppIconView: View {
+    let bundleID: String?
+    var filePath: String? = nil
+    let fallbackTitle: String
+    var size: CGFloat = 28
+    var cornerRadius: CGFloat = 7
+    var useMusicSymbolFallback: Bool = false
+    var accent: Color = PluginPalette.mint
+
+    @State private var loadedIcon: NSImage?
+
+    private var lookupKey: String {
+        "\(bundleID ?? "")|\(filePath ?? "")"
+    }
+
+    var body: some View {
+        let cached = loadedIcon ?? PluginAppIconCache.shared.cachedIcon(bundleID: bundleID, filePath: filePath)
+        Group {
+            if let cached {
+                Image(nsImage: cached)
+                    .resizable()
+                    .scaledToFit()
+            } else if useMusicSymbolFallback {
+                ZStack {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(accent.opacity(0.16))
+                    Image(systemName: "music.note")
+                        .font(.system(size: max(10, size * 0.43), weight: .semibold))
+                        .foregroundStyle(accent)
+                }
+            } else {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(.quaternary)
+                    .overlay {
+                        Text(fallbackTitle.prefix(1).uppercased())
+                            .font(.caption.weight(.semibold))
+                    }
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .task(id: lookupKey) {
+            if let immediate = PluginAppIconCache.shared.cachedIcon(bundleID: bundleID, filePath: filePath) {
+                if loadedIcon !== immediate { loadedIcon = immediate }
+                return
+            }
+            let resolved = await PluginAppIconCache.shared.loadIcon(bundleID: bundleID, filePath: filePath)
+            if !Task.isCancelled, let resolved {
+                loadedIcon = resolved
+            }
+        }
     }
 }

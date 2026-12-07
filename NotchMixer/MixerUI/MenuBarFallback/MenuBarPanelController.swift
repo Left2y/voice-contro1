@@ -33,6 +33,8 @@ final class MenuBarPanelChromeNSView: MixerChromeSilhouetteNSView {
 @MainActor
 final class MenuBarPanelViewState: ObservableObject {
     @Published var isPresented = false
+    @Published var isMorphing = false
+    @Published var targetContentSize: CGSize?
 }
 
 enum MenuBarPanelPlacement {
@@ -108,7 +110,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     static func contentSize(forChannelCount count: Int) -> CGSize {
         let normalized = max(count, 0)
         guard normalized > 0 else { return CGSize(width: preferredContentSize.width, height: minimumContentHeight) }
-        let requested = 202 + 16 + CGFloat(normalized) * 90 + CGFloat(normalized - 1) * 8
+        let requested = 222 + 16 + CGFloat(normalized) * 90 + CGFloat(normalized - 1) * 8
         return CGSize(width: preferredContentSize.width, height: min(preferredContentSize.height, max(minimumContentHeight, requested)))
     }
 
@@ -132,7 +134,10 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     let panel: MenuBarPanel
     let chromeWindow: MenuBarPanelChromeWindow
     var onWillShow: (() -> Void)?
+    var onOpenControlCenter: ((ControlCenterDestination) -> Void)?
     var isPresented: Bool { viewState.isPresented }
+    var isMorphing: Bool { viewState.isMorphing }
+    var targetContentSizeForTesting: CGSize? { viewState.targetContentSize }
 
     private let model: AppModel
     private let reduceMotionProvider: @MainActor () -> Bool
@@ -140,6 +145,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     private let menuTracker = MixerSurfaceMenuTracker()
     private let frameAnimator = DualWindowFrameAnimator()
     private var modelSubscription: AnyCancellable?
+    private var appearanceSubscriptions: Set<AnyCancellable> = []
     private var tabSelectionListenerToken: UUID?
     private var notificationObservers: [NSObjectProtocol] = []
     private var localKeyMonitor: Any?
@@ -154,6 +160,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     private var tabTransitionRevision: UInt64 = 0
     private var hasActiveTabTransitionSuspension = false
     private var revealRevision: UInt64 = 0
+    private var hostingView: (any MixerSurfaceHostingInspectable)?
 
     init(
         model: AppModel,
@@ -237,6 +244,9 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
 
     func hide() {
         frameAnimator.cancel(notifyIncomplete: true)
+        hostingView?.isWindowMorphing = false
+        viewState.isMorphing = false
+        viewState.targetContentSize = nil
         dismissalTask?.cancel()
         dismissalTask = nil
         rekeyTask?.cancel()
@@ -263,6 +273,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         menuTracker.resetOnTeardown(visualRefreshCoordinator: model.visualRefreshCoordinator)
         modelSubscription?.cancel()
         modelSubscription = nil
+        appearanceSubscriptions.removeAll()
         notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
         notificationObservers.removeAll()
         if let localKeyMonitor {
@@ -286,7 +297,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         guard let button = statusItem.button else { return }
         button.target = self
         button.action = #selector(statusItemPressed(_:))
-        button.sendAction(on: [.leftMouseDown])
+        button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         button.imagePosition = .imageOnly
         button.toolTip = "Voice Contro1"
         updateStatusItem()
@@ -310,12 +321,45 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
                 MixerSurfaceWindowKit.activateForInteraction(self.panel)
             }
         }
-        chromeWindow.contentView = MenuBarPanelChromeNSView()
+        let chromeView = MenuBarPanelChromeNSView()
+        chromeView.glassConfig = model.pluginRegistry.glassAppearanceConfig
+        chromeWindow.contentView = chromeView
         let host = MenuBarPanelHostingView(
             rootView: MenuBarContentView(model: model, panelState: viewState).environment(\.colorScheme, .dark)
         )
         host.autoresizingMask = [.width, .height]
+        hostingView = host
         panel.contentView = host
+        installAppearanceSync(registry: model.pluginRegistry)
+    }
+
+    private func installAppearanceSync(registry: PluginRegistry) {
+        registry.$glassAppearanceConfig
+            .sink { [weak self] config in
+                guard let self, let chrome = self.chromeWindow.contentView as? MixerChromeSilhouetteNSView else { return }
+                chrome.glassConfig = config
+            }
+            .store(in: &appearanceSubscriptions)
+
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    (self?.chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.refreshAppearance()
+                }
+            }
+            .store(in: &appearanceSubscriptions)
+
+        DistributedNotificationCenter.default()
+            .publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    (self?.chromeWindow.contentView as? MixerChromeSilhouetteNSView)?.refreshAppearance()
+                }
+            }
+            .store(in: &appearanceSubscriptions)
     }
 
     private func observeModel() {
@@ -338,6 +382,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         presentationContentSize = Self.contentSize(for: activePlugin, channelCount: model.visibleChannels.count)
         presentationPanelSize = Self.panelSize(forContentSize: presentationContentSize)
         positionPanel(animated: true)
+        hostingView?.scheduleScrollerSuppressionIfNeeded()
     }
 
     private func updateStatusItem() {
@@ -360,7 +405,105 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         button.setAccessibilityLabel(state.accessibilitySummary)
     }
 
-    @objc private func statusItemPressed(_ sender: Any?) { toggle() }
+    @objc private func statusItemPressed(_ sender: Any?) {
+        if let event = NSApp?.currentEvent,
+           event.type == .rightMouseUp || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
+           let button = statusItem.button {
+            if isVisible { hide() }
+            let menu = NSMenu()
+            let openItem = NSMenuItem(
+                title: "打开 Voice Contro1 控制中心",
+                action: #selector(openControlCenterMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            openItem.target = self
+            menu.addItem(openItem)
+
+            let appearanceItem = NSMenuItem(
+                title: "外观与液态玻璃...",
+                action: #selector(openAppearanceMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            appearanceItem.target = self
+            menu.addItem(appearanceItem)
+
+            let updateTitle: String = if let tag = model.updateManager.availableUpdateTag {
+                "发现新版本 \(tag)..."
+            } else {
+                "检查更新..."
+            }
+            let updatesItem = NSMenuItem(
+                title: updateTitle,
+                action: #selector(openUpdatesMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            updatesItem.target = self
+            menu.addItem(updatesItem)
+
+            menu.addItem(.separator())
+
+            let panelItem = NSMenuItem(
+                title: "打开菜单栏面板",
+                action: #selector(openMenuPanelMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            panelItem.target = self
+            menu.addItem(panelItem)
+
+            menu.addItem(.separator())
+
+            let quitItem = NSMenuItem(
+                title: "退出 Voice Contro1",
+                action: #selector(quitAppMenuItem(_:)),
+                keyEquivalent: "q"
+            )
+            quitItem.target = self
+            menu.addItem(quitItem)
+
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+            return
+        }
+        toggle()
+    }
+
+    @objc private func openControlCenterMenuItem(_ sender: Any?) {
+        let destination: ControlCenterDestination = .plugin(model.pluginRegistry.selectedTabID ?? AudioMixerPlugin.pluginID)
+        if let onOpenControlCenter {
+            onOpenControlCenter(destination)
+        } else {
+            model.pluginRegistry.requestOpenControlCenter(destination)
+        }
+    }
+
+    @objc private func openAppearanceMenuItem(_ sender: Any?) {
+        if let onOpenControlCenter {
+            onOpenControlCenter(.appearance)
+        } else {
+            model.pluginRegistry.requestOpenControlCenter(.appearance)
+        }
+    }
+
+    @objc private func openUpdatesMenuItem(_ sender: Any?) {
+        if let onOpenControlCenter {
+            onOpenControlCenter(.updates)
+        } else {
+            model.pluginRegistry.requestOpenControlCenter(.updates)
+        }
+        switch model.updateManager.state {
+        case .idle, .upToDate, .failed:
+            model.updateManager.checkForUpdates(userInitiated: true)
+        case .checking, .available, .downloading, .verifying, .readyToInstall, .installing:
+            break
+        }
+    }
+
+    @objc private func openMenuPanelMenuItem(_ sender: Any?) {
+        show()
+    }
+
+    @objc private func quitAppMenuItem(_ sender: Any?) {
+        NSApplication.shared.terminate(nil)
+    }
 
     private func positionPanel(animated: Bool = false) {
         let anchorFrame = statusItemAnchorFrame()
@@ -382,12 +525,15 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
                 hasActiveTabTransitionSuspension = true
                 model.visualRefreshCoordinator.suspend(.surfaceTransition)
             }
+            hostingView?.isWindowMorphing = true
+            viewState.targetContentSize = contentTargetFrame.size
+            viewState.isMorphing = true
             let visibleFrame = targetScreen.visibleFrame
             let startPanelSize = chromeWindow.frame.size
             frameAnimator.start(
                 hostWindow: chromeWindow,
                 from: startPanelSize,
-                to: presentationPanelSize,
+                to: targetFrame.size,
                 duration: 0.22,
                 kind: .tabMorph,
                 onStep: { [weak self] stepSize in
@@ -398,17 +544,25 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
                     let stepContent = stepChrome.insetBy(dx: stepInset, dy: 0)
                     self.commitPairedFrames(chromeFrame: stepChrome, contentFrame: stepContent, reorderChrome: false)
                 },
-                completion: { [weak self] _ in
+                completion: { [weak self] completed in
                     guard let self, self.tabTransitionRevision == revision else { return }
                     if self.panel.isVisible, self.chromeWindow.isVisible {
                         self.chromeWindow.order(.below, relativeTo: self.panel.windowNumber)
                     }
                     if sizeChanged, self.chromeWindow.isVisible { self.chromeWindow.invalidateShadow() }
+                    if completed {
+                        self.hostingView?.isWindowMorphing = false
+                        self.viewState.isMorphing = false
+                        self.viewState.targetContentSize = nil
+                    }
                     self.endTabTransitionSuspensionIfNeeded()
                 }
             )
         } else {
             frameAnimator.cancel(notifyIncomplete: true)
+            hostingView?.isWindowMorphing = false
+            viewState.isMorphing = false
+            viewState.targetContentSize = nil
             tabTransitionRevision &+= 1
             endTabTransitionSuspensionIfNeeded()
             commitPairedFrames(chromeFrame: targetFrame, contentFrame: contentTargetFrame, reorderChrome: true)

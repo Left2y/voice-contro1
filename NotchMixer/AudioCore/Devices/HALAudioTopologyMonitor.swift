@@ -1,18 +1,55 @@
 import CoreAudio
 import Dispatch
 
-final class HALAudioTopologyMonitor: @unchecked Sendable {
+protocol AudioTopologyMonitoring: AnyObject, Sendable {
+    func start(onEvent: @escaping @Sendable (HALAudioTopologyMonitor.TopologyChangeKind) -> Void) throws
+    func stop()
+}
+
+final class HALAudioTopologyMonitor: AudioTopologyMonitoring, @unchecked Sendable {
+    enum TopologyChangeKind: Equatable, Sendable {
+        case availableDevicesChanged
+        case outputTopologyChanged
+        case serviceRestarted
+    }
+
+    struct TopologySnapshot: Equatable, Sendable {
+        let defaultOutputDeviceID: AudioObjectID
+        let defaultOutputDeviceUID: String?
+        let isDefaultDeviceAlive: Bool
+        let nominalSampleRate: Double
+        let outputChannelCounts: [UInt32]
+        let externalOutputDeviceIDs: [AudioObjectID]
+    }
+
     private let queue = DispatchQueue(label: "com.cyleft.NotchMixer.audio-topology", qos: .utility)
+    private let snapshotProvider: @Sendable () -> TopologySnapshot
     private var systemListener: AudioObjectPropertyListenerBlock?
     private var deviceListener: AudioObjectPropertyListenerBlock?
     private var observedDeviceID = AudioObjectID(kAudioObjectUnknown)
     private var registeredDeviceAddresses: [AudioObjectPropertyAddress] = []
-    private var onChangeHandler: (@Sendable () -> Void)?
+    private var lastSnapshot: TopologySnapshot?
+    private var onEventHandler: (@Sendable (TopologyChangeKind) -> Void)?
+
+    init(snapshotProvider: @escaping @Sendable () -> TopologySnapshot = HALAudioTopologyMonitor.liveSnapshot) {
+        self.snapshotProvider = snapshotProvider
+    }
 
     func start(onChange: @escaping @Sendable () -> Void) throws {
+        try start { event in
+            switch event {
+            case .outputTopologyChanged, .serviceRestarted:
+                onChange()
+            case .availableDevicesChanged:
+                break
+            }
+        }
+    }
+
+    func start(onEvent: @escaping @Sendable (TopologyChangeKind) -> Void) throws {
         try queue.sync {
             guard systemListener == nil else { return }
-            self.onChangeHandler = onChange
+            self.onEventHandler = onEvent
 
             let systemBlock: AudioObjectPropertyListenerBlock = { [weak self] count, addresses in
                 self?.handleSystemCallback(count: Int(count), addresses: addresses)
@@ -33,8 +70,10 @@ final class HALAudioTopologyMonitor: @unchecked Sendable {
                 }
                 systemListener = systemBlock
                 bindCurrentDevice()
+                lastSnapshot = snapshotProvider()
             } catch {
-                self.onChangeHandler = nil
+                self.onEventHandler = nil
+                self.lastSnapshot = nil
                 for var address in registeredSystemAddresses {
                     AudioObjectRemovePropertyListenerBlock(
                         AudioObjectID(kAudioObjectSystemObject),
@@ -61,12 +100,82 @@ final class HALAudioTopologyMonitor: @unchecked Sendable {
                 )
             }
             self.systemListener = nil
-            self.onChangeHandler = nil
+            self.lastSnapshot = nil
+            self.onEventHandler = nil
         }
     }
 
     deinit {
         stop()
+    }
+
+    static func evaluateChange(
+        previous: TopologySnapshot?,
+        current: TopologySnapshot,
+        serviceRestarted: Bool
+    ) -> TopologyChangeKind? {
+        if serviceRestarted {
+            return .serviceRestarted
+        }
+        guard let previous else { return nil }
+        if previous.defaultOutputDeviceID != current.defaultOutputDeviceID
+            || previous.defaultOutputDeviceUID != current.defaultOutputDeviceUID
+            || previous.isDefaultDeviceAlive != current.isDefaultDeviceAlive
+            || abs(previous.nominalSampleRate - current.nominalSampleRate) >= 0.5
+            || previous.outputChannelCounts != current.outputChannelCounts {
+            return .outputTopologyChanged
+        }
+        if previous.externalOutputDeviceIDs != current.externalOutputDeviceIDs {
+            return .availableDevicesChanged
+        }
+        return nil
+    }
+
+    static func liveSnapshot() -> TopologySnapshot {
+        let defaultID = defaultOutputDeviceID()
+        guard defaultID != kAudioObjectUnknown, !HALAudioOutputDevice.isOwnedAggregateDevice(objectID: defaultID) else {
+            return TopologySnapshot(
+                defaultOutputDeviceID: kAudioObjectUnknown,
+                defaultOutputDeviceUID: nil,
+                isDefaultDeviceAlive: false,
+                nominalSampleRate: 0,
+                outputChannelCounts: [],
+                externalOutputDeviceIDs: HALAudioOutputDevice.externalOutputDeviceIDs()
+            )
+        }
+        let uid = (try? CoreAudioPropertyReader.ownedString(
+            objectID: defaultID,
+            selector: kAudioDevicePropertyDeviceUID
+        )) ?? nil
+        let alive: UInt32 = (try? CoreAudioPropertyReader.value(
+            objectID: defaultID,
+            selector: kAudioDevicePropertyDeviceIsAlive,
+            initialValue: UInt32(0)
+        )) ?? 0
+        let sampleRate = (try? CoreAudioPropertyReader.float64(
+            objectID: defaultID,
+            selector: kAudioDevicePropertyNominalSampleRate
+        )) ?? 0
+        let channelCounts = CoreAudioPropertyReader.outputChannelCounts(deviceID: defaultID)
+        return TopologySnapshot(
+            defaultOutputDeviceID: defaultID,
+            defaultOutputDeviceUID: uid,
+            isDefaultDeviceAlive: alive != 0,
+            nominalSampleRate: sampleRate,
+            outputChannelCounts: channelCounts,
+            externalOutputDeviceIDs: HALAudioOutputDevice.externalOutputDeviceIDs()
+        )
+    }
+
+    func evaluateSnapshotTransitionForTesting(_ current: TopologySnapshot, serviceRestarted: Bool = false) -> TopologyChangeKind? {
+        queue.sync {
+            let change = Self.evaluateChange(previous: lastSnapshot, current: current, serviceRestarted: serviceRestarted)
+            lastSnapshot = current
+            if let change {
+                onEventHandler?(change)
+            }
+            return change
+        }
     }
 
     private func handleSystemCallback(count: Int, addresses: UnsafePointer<AudioObjectPropertyAddress>) {
@@ -77,19 +186,41 @@ final class HALAudioTopologyMonitor: @unchecked Sendable {
             reinstallSystemListeners()
         }
         bindCurrentDevice()
-        onChangeHandler?()
+        emitIfTopologyChanged(serviceRestarted: serviceRestarted)
+    }
+
+    private func handleDeviceCallback() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        emitIfTopologyChanged(serviceRestarted: false)
+    }
+
+    private func emitIfTopologyChanged(serviceRestarted: Bool) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let current = snapshotProvider()
+        let change = Self.evaluateChange(
+            previous: lastSnapshot,
+            current: current,
+            serviceRestarted: serviceRestarted
+        )
+        lastSnapshot = current
+        if let change {
+            onEventHandler?(change)
+        }
     }
 
     private func bindCurrentDevice() {
         dispatchPrecondition(condition: .onQueue(queue))
         let deviceID = Self.defaultOutputDeviceID()
+        guard deviceID == kAudioObjectUnknown || !HALAudioOutputDevice.isOwnedAggregateDevice(objectID: deviceID) else {
+            return
+        }
         guard deviceID != observedDeviceID else { return }
 
         unbindCurrentDevice()
         guard deviceID != kAudioObjectUnknown else { return }
 
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.onChangeHandler?()
+            self?.handleDeviceCallback()
         }
         var registered: [AudioObjectPropertyAddress] = []
         for var address in Self.deviceAddresses {

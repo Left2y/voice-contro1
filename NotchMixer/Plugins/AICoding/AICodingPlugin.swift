@@ -53,7 +53,9 @@ final class AICodingPlugin: IslandPlugin {
         store.stop()
     }
 
-    func onSurfaceVisibilityChanged(isVisible: Bool, isSelectedTab: Bool) { store.setVisible(isVisible) }
+    func onSurfaceVisibilityChanged(isVisible: Bool, isSelectedTab: Bool) {
+        store.setSurfaceVisibility(isVisible: isVisible, isSelectedTab: isSelectedTab)
+    }
     func onInteractionSuspensionChanged(isSuspended: Bool) { store.setSuspended(isSuspended) }
 
     func makeCompactLeadingView() -> AnyView? { AnyView(AICompactLeadingView(store: store)) }

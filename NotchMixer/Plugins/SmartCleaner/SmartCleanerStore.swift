@@ -32,14 +32,16 @@ final class SmartCleanerStore: ObservableObject {
     private let devCacheScanner: DevCacheScanner, appResidualScanner: AppResidualScanner
     private let auditLogStore: CleanerAuditLogStore, moCLIDetector: any MoCLIDetecting
     private let defaults: UserDefaults, categoriesDefaultsKey: String
-    private var cacheScanTask, appAnalysisTask: Task<Void, Never>?, compactRefreshTimer: Timer?
+    private let transitionSettleDelay: Duration
+    private var cacheScanTask, appAnalysisTask, compactStatusTask: Task<Void, Never>?, compactRefreshTimer: Timer?
     private var cacheScanGeneration: UInt64 = 0, appAnalysisGeneration: UInt64 = 0, needsScanOnResume = false, lastRootMtimes: [String: Date] = [:]
 
     init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser, devCacheScanner: DevCacheScanner? = nil,
         appResidualScanner: AppResidualScanner? = nil, whitelistStore: CleanerWhitelistStore? = nil,
         auditLogStore: CleanerAuditLogStore = CleanerAuditLogStore(), moCLIDetector: (any MoCLIDetecting)? = nil,
-        defaults: UserDefaults = .standard, categoriesDefaultsKey: String = "smartCleaner.enabledCategories.v1"
+        defaults: UserDefaults = .standard, categoriesDefaultsKey: String = "smartCleaner.enabledCategories.v1",
+        transitionSettleDelay: Duration? = nil
     ) {
         let wl = whitelistStore ?? CleanerWhitelistStore(homeDirectory: homeDirectory)
         self.homeDirectory = homeDirectory; self.whitelistStore = wl
@@ -47,6 +49,8 @@ final class SmartCleanerStore: ObservableObject {
         self.appResidualScanner = appResidualScanner ?? AppResidualScanner(homeDirectory: homeDirectory, whitelistStore: wl)
         self.auditLogStore = auditLogStore; self.moCLIDetector = moCLIDetector ?? SystemMoCLIDetector(homeDirectory: homeDirectory)
         self.defaults = defaults; self.categoriesDefaultsKey = categoriesDefaultsKey
+        let isTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.transitionSettleDelay = transitionSettleDelay ?? (isTest ? .zero : .milliseconds(260))
         self.enabledCategories = defaults.stringArray(forKey: categoriesDefaultsKey).map { Set($0.compactMap(CleanCategory.init(rawValue:)).filter(\.isDevCache)) } ?? Set(CleanCategory.devCacheCategories)
         reloadWhitelistState(); auditEntries = auditLogStore.loadEntries(); moCLIPath = self.moCLIDetector.detectInstalledCLIPath()
     }
@@ -54,16 +58,21 @@ final class SmartCleanerStore: ObservableObject {
     func setSurfaceActive(isVisible: Bool, isSelectedTab: Bool) {
         let active = isVisible && isSelectedTab; guard active != isSurfaceActive else { return }; isSurfaceActive = active
         guard active else { if !isCompactWidgetVisible { needsScanOnResume = false; stopAllScans() }; return }
-        reloadWhitelistState(); moCLIPath = moCLIDetector.detectInstalledCLIPath(); refreshDiskStatus()
-        if isInteractionSuspended { needsScanOnResume = true } else { needsScanOnResume = false; scheduleDevCacheScan() }
+        if isInteractionSuspended {
+            needsScanOnResume = true
+        } else {
+            needsScanOnResume = false
+            scheduleDevCacheScan(afterSettle: transitionSettleDelay > .zero, skipIfFresh: true)
+        }
     }
 
     func setCompactWidgetVisible(_ visible: Bool) {
         guard visible != isCompactWidgetVisible else { return }; isCompactWidgetVisible = visible; reconcileCompactTimer()
         if visible {
-            refreshDiskStatus()
+            refreshEnvironmentStatusAsync()
             let needsFresh = lastCacheScanAt.map { Date().timeIntervalSince($0) >= Self.compactRefreshInterval } ?? true
-            if isInteractionSuspended { if needsFresh { needsScanOnResume = true } } else if needsFresh { scheduleDevCacheScan() }
+            if isInteractionSuspended { if needsFresh { needsScanOnResume = true } }
+            else if needsFresh { scheduleDevCacheScan(afterSettle: false, skipIfFresh: false) }
         } else if !isSurfaceActive { needsScanOnResume = false; stopAllScans() }
     }
 
@@ -73,23 +82,54 @@ final class SmartCleanerStore: ObservableObject {
             if (isSurfaceActive || isCompactWidgetVisible) && (isScanningCaches || devCacheCandidates.isEmpty) { needsScanOnResume = true }
             stopAllScans()
         } else if (isSurfaceActive || isCompactWidgetVisible) && (needsScanOnResume || devCacheCandidates.isEmpty) {
-            needsScanOnResume = false; scheduleDevCacheScan()
+            needsScanOnResume = false; scheduleDevCacheScan(afterSettle: false, skipIfFresh: !devCacheCandidates.isEmpty)
         }
     }
 
     func stopAllScans() {
         cacheScanGeneration &+= 1; appAnalysisGeneration &+= 1
         cacheScanTask?.cancel(); cacheScanTask = nil; appAnalysisTask?.cancel(); appAnalysisTask = nil
+        compactStatusTask?.cancel(); compactStatusTask = nil
         isScanningCaches = false; isAnalyzingApp = false
         if !isCompactWidgetVisible || isInteractionSuspended { compactRefreshTimer?.invalidate(); compactRefreshTimer = nil }
     }
 
     func scheduleDevCacheScan() {
+        scheduleDevCacheScan(afterSettle: false, skipIfFresh: false)
+    }
+
+    func scheduleDevCacheScan(afterSettle: Bool, skipIfFresh: Bool) {
         guard (isSurfaceActive || isCompactWidgetVisible), !isInteractionSuspended else {
             if (isSurfaceActive || isCompactWidgetVisible) && isInteractionSuspended { needsScanOnResume = true }; return
         }
         needsScanOnResume = false; cacheScanTask?.cancel()
-        cacheScanTask = Task { [weak self] in await self?.refreshDevCacheDryRun() }
+        let settleDelay = afterSettle ? transitionSettleDelay : .zero
+        cacheScanTask = Task { [weak self] in
+            if settleDelay > .zero { try? await Task.sleep(for: settleDelay) }
+            guard !Task.isCancelled, let self, (self.isSurfaceActive || self.isCompactWidgetVisible), !self.isInteractionSuspended else { return }
+            if skipIfFresh, !self.devCacheCandidates.isEmpty, let last = self.lastCacheScanAt, Date().timeIntervalSince(last) < 60.0 {
+                let targets = self.devCacheScanner.targets, cats = self.enabledCategories, home = self.homeDirectory
+                let wlStore = self.whitelistStore, detector = self.moCLIDetector
+                let prevMtimes = self.lastRootMtimes
+                let trashStats: (UInt64, Int) = {
+                    let t = self.devCacheCandidates.first { $0.category == .userTrash }
+                    return (t?.sizeBytes ?? 0, t?.itemCount ?? 0)
+                }()
+                let env = await Task.detached(priority: .utility) { () -> (WhitelistLoadState, String?, [String: Date], (UInt64, UInt64)) in
+                    let wl = wlStore.loadState()
+                    let cli = detector.detectInstalledCLIPath()
+                    let mtimes = Self.snapshotRootMtimes(targets: targets, enabledCategories: cats, homeDirectory: home)
+                    let caps = Self.measureDiskCapacities(homeDirectory: home)
+                    return (wl, cli, mtimes, caps)
+                }.value
+                guard !Task.isCancelled, !self.isInteractionSuspended else { return }
+                self.applyWhitelistState(env.0)
+                if self.moCLIPath != env.1 { self.moCLIPath = env.1 }
+                self.applyDiskCapacities(total: env.3.0, available: env.3.1, trashBytes: trashStats.0, trashItemCount: trashStats.1)
+                if env.2 == prevMtimes { return }
+            }
+            await self.refreshDevCacheDryRun()
+        }
     }
 
     private func reconcileCompactTimer() {
@@ -99,33 +139,69 @@ final class SmartCleanerStore: ObservableObject {
             guard self != nil else { t.invalidate(); return }
             Task { @MainActor [weak self] in
                 guard let self, self.isCompactWidgetVisible, !self.isInteractionSuspended else { return }
-                if let last = self.lastCacheScanAt, Date().timeIntervalSince(last) < 300, !self.haveCacheRootsChangedSinceLastScan() { self.refreshDiskStatus(); return }
-                self.scheduleDevCacheScan()
+                let lastScan = self.lastCacheScanAt
+                let prevMtimes = self.lastRootMtimes
+                let targets = self.devCacheScanner.targets, cats = self.enabledCategories, home = self.homeDirectory
+                let rootsChanged = await Task.detached(priority: .utility) {
+                    Self.snapshotRootMtimes(targets: targets, enabledCategories: cats, homeDirectory: home) != prevMtimes
+                }.value
+                guard self.isCompactWidgetVisible, !self.isInteractionSuspended else { return }
+                if let last = lastScan, Date().timeIntervalSince(last) < 300, !rootsChanged {
+                    self.refreshEnvironmentStatusAsync()
+                    return
+                }
+                self.scheduleDevCacheScan(afterSettle: false, skipIfFresh: false)
             }
         }
         timer.tolerance = 5.0; RunLoop.main.add(timer, forMode: Self.timerRunLoopMode); compactRefreshTimer = timer
     }
 
-    private func snapshotRootMtimes() -> [String: Date] {
+    nonisolated private static func snapshotRootMtimes(targets: [DevCacheTarget], enabledCategories: Set<CleanCategory>, homeDirectory: URL) -> [String: Date] {
         var map: [String: Date] = [:]
-        for t in devCacheScanner.targets where enabledCategories.contains(t.category) {
+        for t in targets where enabledCategories.contains(t.category) {
             let u = t.resolveURL(homeDirectory: homeDirectory)
             if let mod = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate { map[u.path] = mod }
         }
         return map
     }
-    private func haveCacheRootsChangedSinceLastScan() -> Bool { snapshotRootMtimes() != lastRootMtimes }
+
+    nonisolated private static func measureDiskCapacities(homeDirectory: URL) -> (total: UInt64, available: UInt64) {
+        let vals = try? homeDirectory.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        let total = UInt64(max(0, vals?.volumeTotalCapacity ?? 0))
+        let avail = UInt64(max(0, vals?.volumeAvailableCapacityForImportantUsage ?? vals?.volumeAvailableCapacity.map(Int64.init) ?? 0))
+        return (total, avail)
+    }
 
     func refreshDevCacheDryRun() async {
         guard !isCleaningCaches else { return }; cacheScanGeneration &+= 1; let gen = cacheScanGeneration
-        isScanningCaches = true; lastErrorMessage = nil; reloadWhitelistState(); moCLIPath = moCLIDetector.detectInstalledCLIPath()
+        isScanningCaches = true; lastErrorMessage = nil
+        let wlStore = self.whitelistStore, detector = self.moCLIDetector
+        let env = await Task.detached(priority: .utility) { (wlStore.loadState(), detector.detectInstalledCLIPath()) }.value
+        guard !Task.isCancelled, cacheScanGeneration == gen else {
+            if cacheScanGeneration == gen { isScanningCaches = false }
+            return
+        }
+        applyWhitelistState(env.0)
+        if moCLIPath != env.1 { moCLIPath = env.1 }
         defer { if cacheScanGeneration == gen { isScanningCaches = false } }
         do {
             let scanned = try await devCacheScanner.scan(enabledCategories: enabledCategories)
             guard !Task.isCancelled, cacheScanGeneration == gen else { return }
             let prev = Dictionary(devCacheCandidates.map { ($0.id, $0.isSelected) }, uniquingKeysWith: { _, latest in latest })
-            devCacheCandidates = scanned.map { c in var u = c; if let p = prev[c.id], c.canToggleSelection { u.isSelected = p }; return u }
-            lastCacheScanAt = Date(); lastRootMtimes = snapshotRootMtimes(); refreshDiskStatus()
+            let updatedCandidates = scanned.map { c in var u = c; if let p = prev[c.id], c.canToggleSelection { u.isSelected = p }; return u }
+            let targets = devCacheScanner.targets, cats = enabledCategories, home = homeDirectory
+            let postMeta = await Task.detached(priority: .utility) {
+                (
+                    mtimes: Self.snapshotRootMtimes(targets: targets, enabledCategories: cats, homeDirectory: home),
+                    caps: Self.measureDiskCapacities(homeDirectory: home)
+                )
+            }.value
+            guard !Task.isCancelled, cacheScanGeneration == gen else { return }
+            devCacheCandidates = updatedCandidates
+            lastCacheScanAt = Date()
+            lastRootMtimes = postMeta.mtimes
+            let trash = updatedCandidates.first { $0.category == .userTrash }
+            applyDiskCapacities(total: postMeta.caps.total, available: postMeta.caps.available, trashBytes: trash?.sizeBytes ?? 0, trashItemCount: trash?.itemCount ?? 0)
         } catch is CancellationError { return } catch { if cacheScanGeneration == gen { lastErrorMessage = error.localizedDescription } }
     }
 
@@ -181,6 +257,7 @@ final class SmartCleanerStore: ObservableObject {
             let plan = try await appResidualScanner.analyze(appURL: url)
             guard !Task.isCancelled, appAnalysisGeneration == gen else { return }
             appUninstallPlan = plan; includeAppBundleInUninstall = !plan.isProtectedSystemApp
+            PluginAppIconCache.shared.prewarmAsync(bundleIDs: plan.bundleID.map { [$0] } ?? [], filePaths: [plan.appURL.path])
         } catch is CancellationError { return } catch { if appAnalysisGeneration == gen { lastErrorMessage = error.localizedDescription } }
     }
 
@@ -207,9 +284,17 @@ final class SmartCleanerStore: ObservableObject {
     }
 
     func reloadWhitelistState() {
-        switch whitelistStore.loadState() {
-        case let .loaded(paths): whitelistPaths = paths; whitelistCorruptedMessage = nil
-        case let .corrupted(reason): whitelistPaths = []; whitelistCorruptedMessage = reason
+        applyWhitelistState(whitelistStore.loadState())
+    }
+
+    private func applyWhitelistState(_ state: WhitelistLoadState) {
+        switch state {
+        case let .loaded(paths):
+            if whitelistPaths != paths { whitelistPaths = paths }
+            if whitelistCorruptedMessage != nil { whitelistCorruptedMessage = nil }
+        case let .corrupted(reason):
+            if !whitelistPaths.isEmpty { whitelistPaths = [] }
+            if whitelistCorruptedMessage != reason { whitelistCorruptedMessage = reason }
         }
     }
     func addWhitelistPath(_ path: String) { performWhitelistEdit { try whitelistStore.addPath(path) } }
@@ -232,10 +317,29 @@ final class SmartCleanerStore: ObservableObject {
     }
 
     func refreshDiskStatus() {
-        let vals = try? homeDirectory.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        let total = UInt64(max(0, vals?.volumeTotalCapacity ?? 0)), avail = UInt64(max(0, vals?.volumeAvailableCapacityForImportantUsage ?? vals?.volumeAvailableCapacity.map(Int64.init) ?? 0))
+        let caps = Self.measureDiskCapacities(homeDirectory: homeDirectory)
         let trash = devCacheCandidates.first { $0.category == .userTrash }
-        diskStatus = DiskSpaceStatus(volumePath: homeDirectory.path, totalBytes: total, availableBytes: avail, trashBytes: trash?.sizeBytes ?? 0, trashItemCount: trash?.itemCount ?? 0, moCLIPath: moCLIPath)
+        applyDiskCapacities(total: caps.total, available: caps.available, trashBytes: trash?.sizeBytes ?? 0, trashItemCount: trash?.itemCount ?? 0)
+    }
+
+    private func applyDiskCapacities(total: UInt64, available: UInt64, trashBytes: UInt64, trashItemCount: Int) {
+        let updated = DiskSpaceStatus(volumePath: homeDirectory.path, totalBytes: total, availableBytes: available, trashBytes: trashBytes, trashItemCount: trashItemCount, moCLIPath: moCLIPath)
+        if diskStatus != updated { diskStatus = updated }
+    }
+
+    private func refreshEnvironmentStatusAsync() {
+        compactStatusTask?.cancel()
+        let home = homeDirectory, detector = moCLIDetector
+        let trash = devCacheCandidates.first { $0.category == .userTrash }
+        let trashBytes = trash?.sizeBytes ?? 0, trashCount = trash?.itemCount ?? 0
+        compactStatusTask = Task { @MainActor [weak self] in
+            let res = await Task.detached(priority: .utility) {
+                (Self.measureDiskCapacities(homeDirectory: home), detector.detectInstalledCLIPath())
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            if self.moCLIPath != res.1 { self.moCLIPath = res.1 }
+            self.applyDiskCapacities(total: res.0.total, available: res.0.available, trashBytes: trashBytes, trashItemCount: trashCount)
+        }
     }
 
     func exportAuditLogJSON() throws -> Data { try auditLogStore.exportJSON() }

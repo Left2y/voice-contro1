@@ -18,6 +18,24 @@ struct StereoBufferList {
     }
 };
 
+struct NonInterleavedStereoBufferList {
+    AudioBufferList* list = nullptr;
+    std::vector<std::byte> storage;
+
+    NonInterleavedStereoBufferList(float* left, float* right, UInt32 frameCount) {
+        const std::size_t bytes = offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer);
+        storage.resize(bytes);
+        list = reinterpret_cast<AudioBufferList*>(storage.data());
+        list->mNumberBuffers = 2;
+        list->mBuffers[0].mNumberChannels = 1;
+        list->mBuffers[0].mDataByteSize = static_cast<UInt32>(frameCount * sizeof(float));
+        list->mBuffers[0].mData = left;
+        list->mBuffers[1].mNumberChannels = 1;
+        list->mBuffers[1].mDataByteSize = static_cast<UInt32>(frameCount * sizeof(float));
+        list->mBuffers[1].mData = right;
+    }
+};
+
 } // namespace
 
 @interface MixerDSPTests : XCTestCase
@@ -277,6 +295,93 @@ struct StereoBufferList {
         0.5F,
         0.0001F
     );
+}
+
+- (void)testNonInterleavedStereoBuffersMixAndMeterAllChannels {
+    constexpr UInt32 frameCount = 1'600;
+    std::vector<float> leftIn(frameCount, 0.8F);
+    std::vector<float> rightIn(frameCount, 0.0F);
+    std::vector<float> leftOut(frameCount, 99.0F);
+    std::vector<float> rightOut(frameCount, 99.0F);
+    NonInterleavedStereoBufferList inList(leftIn.data(), rightIn.data(), frameCount);
+    NonInterleavedStereoBufferList outList(leftOut.data(), rightOut.data(), frameCount);
+    notchmixer::MixerDSP dsp(48'000.0, 0.5F);
+
+    dsp.process(inList.list, outList.list, frameCount, 42);
+
+    XCTAssertEqualWithAccuracy(leftOut[0], 0.4F, 0.0001F);
+    XCTAssertEqualWithAccuracy(leftOut.back(), 0.4F, 0.0001F);
+    XCTAssertEqualWithAccuracy(rightOut[0], 0.0F, 0.0001F);
+    XCTAssertEqualWithAccuracy(rightOut.back(), 0.0F, 0.0001F);
+    const auto m = dsp.metrics();
+    XCTAssertEqual(m.validFrameCount, static_cast<std::uint64_t>(frameCount));
+    XCTAssertEqualWithAccuracy(m.meterInputPeak, 0.8F, 0.0001F);
+    XCTAssertEqualWithAccuracy(m.meterOutputPeak, 0.4F, 0.0001F);
+}
+
+- (void)testCrossLayoutMonoInterleavedToStereoNonInterleaved {
+    constexpr UInt32 frameCount = 4;
+    std::vector<float> monoIn{0.2F, 0.4F, -0.6F, 0.8F};
+    std::vector<float> leftOut(frameCount, 12.0F);
+    std::vector<float> rightOut(frameCount, 12.0F);
+    AudioBufferList monoList{};
+    monoList.mNumberBuffers = 1;
+    monoList.mBuffers[0].mNumberChannels = 1;
+    monoList.mBuffers[0].mDataByteSize = static_cast<UInt32>(frameCount * sizeof(float));
+    monoList.mBuffers[0].mData = monoIn.data();
+    NonInterleavedStereoBufferList outList(leftOut.data(), rightOut.data(), frameCount);
+    notchmixer::MixerDSP dsp(48'000.0, 0.5F);
+
+    dsp.process(&monoList, outList.list, frameCount, 99);
+
+    XCTAssertEqualWithAccuracy(leftOut[0], 0.1F, 0.0001F);
+    XCTAssertEqualWithAccuracy(rightOut[0], 0.1F, 0.0001F);
+    XCTAssertEqualWithAccuracy(leftOut[2], -0.3F, 0.0001F);
+    XCTAssertEqualWithAccuracy(rightOut[2], -0.3F, 0.0001F);
+    XCTAssertEqualWithAccuracy(leftOut[3], 0.4F, 0.0001F);
+    XCTAssertEqualWithAccuracy(rightOut[3], 0.4F, 0.0001F);
+}
+
+- (void)testZeroByteInputBufferCountsEmptyCallbackWithoutAdvancingValidFrames {
+    float dummy = 0.0F;
+    std::vector<float> output(8, 1.0F);
+    AudioBuffer emptyIn{
+        .mNumberChannels = 2,
+        .mDataByteSize = 0,
+        .mData = &dummy
+    };
+    StereoBufferList outList(output.data(), 4);
+    notchmixer::MixerDSP dsp(48'000.0, 1.0F);
+
+    dsp.mix(emptyIn, outList.list.mBuffers[0], 4, 77);
+
+    const auto m = dsp.metrics();
+    XCTAssertEqual(m.callbackCount, 1ULL);
+    XCTAssertEqual(m.emptyBufferCount, 1ULL);
+    XCTAssertEqual(m.validFrameCount, 0ULL);
+}
+
+- (void)testProcessZeroesUnusedExtraOutputBuffers {
+    constexpr UInt32 frameCount = 2;
+    std::vector<float> inLeft{0.6F, -0.4F};
+    std::vector<float> outLeft(frameCount, 88.0F);
+    std::vector<float> outRight(frameCount, 88.0F);
+    NonInterleavedStereoBufferList partialInList(inLeft.data(), nullptr, frameCount);
+    partialInList.list->mBuffers[1].mDataByteSize = 0;
+    NonInterleavedStereoBufferList outList(outLeft.data(), outRight.data(), frameCount);
+    notchmixer::MixerDSP dsp(48'000.0, 1.0F);
+
+    dsp.process(nullptr, outList.list, frameCount, 10);
+    XCTAssertEqual(outLeft[0], 0.0F);
+    XCTAssertEqual(outRight[0], 0.0F);
+
+    std::fill(outLeft.begin(), outLeft.end(), 77.0F);
+    std::fill(outRight.begin(), outRight.end(), 77.0F);
+    dsp.process(partialInList.list, outList.list, frameCount, 11);
+    XCTAssertEqualWithAccuracy(outLeft[0], 0.6F, 0.0001F);
+    XCTAssertEqualWithAccuracy(outLeft[1], -0.4F, 0.0001F);
+    XCTAssertEqual(outRight[0], 0.0F);
+    XCTAssertEqual(outRight[1], 0.0F);
 }
 
 @end

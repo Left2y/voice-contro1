@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/macOS-15.0%2B%20%7C%2026%20Liquid%20Glass-111827?style=flat-square&logo=apple" alt="macOS 15+" />
   <img src="https://img.shields.io/badge/Arch-Universal%20(arm64%20%2B%20x86__64)-0F766E?style=flat-square" alt="Universal Binary" />
   <img src="https://img.shields.io/badge/Audio-Core%20Audio%20Process%20Tap-2563EB?style=flat-square" alt="Core Audio Process Tap" />
-  <img src="https://img.shields.io/badge/Version-v0.7.3%20(Build%2043)-059669?style=flat-square" alt="v0.7.3 Build 43" />
+  <img src="https://img.shields.io/badge/Version-v0.7.4%20(Build%2044)-059669?style=flat-square" alt="v0.7.4 Build 44" />
 </p>
 
 ![Voice Contro1 液态玻璃刘海混音主控台](./docs/images/hero-audio-mixer-notch.png)
@@ -129,20 +129,20 @@ flowchart LR
 
 ## 下载与安装
 
-### 直接下载安装包（v0.7.3 · Build 43）
+### 直接下载安装包（v0.7.4 · Build 44）
 
-前往 [**GitHub Releases (v0.7.3)**](https://github.com/Left2y/voice-contro1/releases/tag/v0.7.3) 下载通用二进制安装包（支持 Apple Silicon 与 Intel 处理器，要求 macOS 15.0 及以上，macOS 26 及以上自动启用原生 `NSGlassEffectView` 液态玻璃）：
+前往 [**GitHub Releases (v0.7.4)**](https://github.com/Left2y/voice-contro1/releases/tag/v0.7.4) 下载通用二进制安装包（支持 Apple Silicon 与 Intel 处理器，要求 macOS 15.0 及以上，macOS 26 及以上自动启用原生 `NSGlassEffectView` 液态玻璃）：
 
 | 安装包文件 | 格式 | 适用架构 | 文件大小 | SHA-256 校验值 |
 | :--- | :--- | :--- | :--- | :--- |
-| `Voice.Contro1-0.7.3-build43.dmg` | 磁盘镜像 | Universal (`arm64` + `x86_64`) | `7.0M` | `2a57f5cf256aff8c4930bcb945114c8bde303a0abc97b39332e9068d20a15718` |
-| `Voice.Contro1-0.7.3-build43.zip` | 应用压缩包 | Universal (`arm64` + `x86_64`) | `6.9M` | `0860b3eb67c415987bf8a0c8bb735c69965f182503c981625366332edaa58637` |
+| `Voice.Contro1-0.7.4-build44.dmg` | 磁盘镜像 | Universal (`arm64` + `x86_64`) | `8.0M` | `cee043c78c0df94615378a063e1716a5c165b0909640e7e167c634f74b789709` |
+| `Voice.Contro1-0.7.4-build44.zip` | 应用压缩包 | Universal (`arm64` + `x86_64`) | `7.9M` | `f67062f2a06dc1ba702a16df9e6336cb33c14068e76d19587beaa3ad5b431d4e` |
 
 下载后可在终端校验文件完整性：
 
 ```bash
-shasum -a 256 Voice.Contro1-0.7.3-build43.dmg
-# 期望输出：2a57f5cf256aff8c4930bcb945114c8bde303a0abc97b39332e9068d20a15718
+shasum -a 256 Voice.Contro1-0.7.4-build44.dmg
+# 期望输出：cee043c78c0df94615378a063e1716a5c165b0909640e7e167c634f74b789709
 ```
 
 ### 安装与首次启动授权指引
@@ -179,8 +179,9 @@ make test
 make build
 make release
 
-# 4. 打包校验通用二进制 DMG 镜像（输出至 ./build/）
+# 4. 打包校验通用二进制 DMG / Release 产物（输出至 ./build/）
 make dmg
+make release-assets
 
 # 5. 编译 Release 并本地重签安装至用户目录
 make install-local
@@ -189,10 +190,10 @@ make install-local
 make ci
 ```
 
-> `0.7.3 (Build 43)` 发布前自动化与深度 CI 验证结果：
-> - 全量 Debug（**285 项运行、4 项按环境条件跳过、0 失败、0 源码警告**）与 **ASan + UBSan**（285 项运行、0 失败）全通过；
-> - **ThreadSanitizer** 92 项并发与 120 Hz 全插件压力测试连续 3 轮通过（0 数据竞争、0 布局异常）；
-> - Release `analyze` 静态分析 0 源码警告、Universal 构建 (`arm64` + `x86_64`) 严格代码签名与动态库依赖审计通过，本地 15 秒冷启动无新增崩溃报告，并配置 GitHub Actions `macos-15` + `macos-26` 双系统云端 CI 矩阵。
+> `0.7.4 (Build 44)` 发布前自动化与深度 CI 验证结果：
+> - 全量 Debug（**326 项运行、4 项按环境条件跳过、0 失败、0 源码警告**）与 **ASan + UBSan**（326 项运行、4 项跳过、0 失败、0 源码警告）全通过；
+> - **ThreadSanitizer** 111 项并发与压测（含 `AppUpdateManagerTests`、`DeepStabilityStressTests`、`PluginCoreTests`）全通过（0 数据竞争、0 失败、0 源码警告）；
+> - Release `analyze` 静态分析 0 源码警告、Universal 构建 (`arm64` + `x86_64`) 严格代码签名与动态库依赖审计通过，本地 15 秒冷启动无新增崩溃报告且系统音量保持不变。
 
 ---
 
@@ -200,8 +201,10 @@ make ci
 
 ```text
 .
-├── .github/workflows/ci.yml         # macOS 15 + macOS 26 双环境 GitHub Actions 深度 CI 工作流
-├── Makefile                         # project / build / release / test / dmg / install-local / ci 入口
+├── .github/workflows/
+│   ├── ci.yml                       # macOS 15 + macOS 26 双环境 GitHub Actions 深度 CI 工作流
+│   └── release.yml                  # v* 标签触发通用 DMG / ZIP / SHA256SUMS.txt GitHub Release 发布流
+├── Makefile                         # project / build / release / dmg / release-assets / install-local / ci
 ├── project.yml                      # XcodeGen 工程声明与构建配置（macOS 15.0+, Swift 6.0）
 ├── CHANGELOG.md                     # 累计版本更新日志
 ├── AGENTS.md                        # 双窗交互架构约束与发布门禁规范
@@ -209,12 +212,13 @@ make ci
 ├── scripts/
 │   ├── ci-deep.sh                   # 7 阶段深度 CI（静态/隐私门禁 + Sanitizer + 严签 + 冷启动观测）
 │   ├── package-dmg.sh               # Release Universal .dmg 打包、验签与 SHA-256 输出脚本
+│   ├── package-release.sh           # 生成 Universal .dmg / .zip 与 build/SHA256SUMS.txt
 │   └── sign-local.sh                # Ad-hoc 与 Designated Requirement 本地重签脚本
 ├── docs/
 │   ├── images/                      # README 全态高分截图资源
 │   └── *.md                         # 产品规格、技术探针、交互审计与插件架构文档
 ├── NotchMixer/
-│   ├── App/                         # AppDelegate、AppModel 单例音频图与全局快捷键设置
+│   ├── App/                         # AppDelegate、AppModel 单例音频图、GitHub 在线更新与全局快捷键
 │   ├── AudioCore/                   # Core Audio Process Tap 引擎、进程发现与设备拓扑监听
 │   ├── MixerDomain/                 # 应用音轨实体、Solo 状态机与按设备偏好持久化模型
 │   ├── Diagnostics/                 # 音频状态健康诊断与 Fail-Safe 自愈观察器
@@ -228,6 +232,7 @@ make ci
 │   ├── MixerUI/
 │   │   ├── MixerSurfaceWindowKit.swift      # 双窗基类与 NSGlassEffectView 液态玻璃外壳绘制
 │   │   ├── MixerVisualRefreshCoordinator.swift # 全局唯一 30 Hz 视觉时钟与动画/跟踪互斥暂停
+│   │   ├── ControlCenter/           # 独立桌面控制中心窗口、液态玻璃调节工作室与软件更新工作区
 │   │   ├── NotchIsland/             # 刘海 120 Hz CADisplayLink 动效、连续圆角与原生 Slider
 │   │   ├── MenuBarFallback/         # 无刘海屏与外接屏幕独立菜单栏液态玻璃窗口控制器
 │   │   └── Shell/                   # 插件导航胶囊条与统一设置视图

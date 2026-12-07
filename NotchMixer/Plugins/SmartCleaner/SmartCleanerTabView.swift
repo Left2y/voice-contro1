@@ -8,7 +8,6 @@ struct SmartCleanerTabView: View {
     @State private var isDropTargeted = false
 
     var body: some View {
-        let smoothMotion = AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion)
         VStack(spacing: 10) {
             if let c = store.whitelistCorruptedMessage { corruptedBanner(c).transition(.opacity) }
             else if let err = store.lastErrorMessage { feedbackBanner(err, tint: PluginPalette.coral, symbol: "exclamationmark.triangle.fill").transition(.opacity) }
@@ -30,11 +29,6 @@ struct SmartCleanerTabView: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(.horizontal, 14).padding(.vertical, 10).frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(smoothMotion, value: store.whitelistCorruptedMessage != nil)
-        .animation(smoothMotion, value: store.lastErrorMessage != nil)
-        .animation(smoothMotion, value: store.lastStatusMessage != nil)
-        .animation(smoothMotion, value: store.appUninstallPlan?.appURL)
-        .animation(smoothMotion, value: store.dryRunPreview != nil)
         .accessibilityElement(children: .contain).accessibilityLabel("SmartCleaner 安全清理与卸载面板")
     }
 
@@ -155,14 +149,13 @@ struct SmartCleanerTabView: View {
     }
 
     private func appUninstallPreviewCard(_ plan: AppUninstallPlan) -> some View {
-        let icon = plan.bundleID.flatMap { AppIconCache.shared.icon(for: $0) } ?? NSWorkspace.shared.icon(forFile: plan.appURL.path)
         let selectedBytes = plan.selectedTrashBytes(includeAppBundle: store.includeAppBundleInUninstall)
         let totalCount = plan.safeResiduals.count(where: { $0.isSelected && $0.status.isReady }) + plan.personalData.count(where: { $0.isSelected && $0.status.isReady }) + ((store.includeAppBundleInUninstall && !plan.isProtectedSystemApp) ? 1 : 0)
         let canTrash = !plan.isProtectedSystemApp && totalCount > 0 && store.whitelistCorruptedMessage == nil
 
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
-                Image(nsImage: icon).resizable().scaledToFit().frame(width: 26, height: 26)
+                PluginAppIconView(bundleID: plan.bundleID, filePath: plan.appURL.path, fallbackTitle: plan.appName, size: 26)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(plan.appName).font(.system(size: 11.5, weight: .bold, design: .rounded)).foregroundStyle(.white.opacity(0.94)).lineLimit(1)
                     Text("\(plan.bundleID ?? "未知 Bundle ID") · \(CleanerFormatting.formatBytes(plan.appSizeBytes))").font(.system(size: 8.5, design: .monospaced)).foregroundStyle(.white.opacity(0.48)).lineLimit(1).truncationMode(.middle)
@@ -290,7 +283,7 @@ struct SmartCleanerTabView: View {
     }
 }
 
-private struct DiskUsageBarCanvas: View, @MainActor Animatable {
+fileprivate struct DiskUsageBarCanvas: View {
     var usedFraction: Double
 
     var animatableData: Double {
@@ -307,3 +300,9 @@ private struct DiskUsageBarCanvas: View, @MainActor Animatable {
         }
     }
 }
+
+#if compiler(>=6.2)
+extension DiskUsageBarCanvas: @MainActor Animatable {}
+#else
+extension DiskUsageBarCanvas: @preconcurrency Animatable {}
+#endif
