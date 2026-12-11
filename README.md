@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/macOS-15.0%2B%20%7C%2026%20Liquid%20Glass-111827?style=flat-square&logo=apple" alt="macOS 15+" />
   <img src="https://img.shields.io/badge/Arch-Universal%20(arm64%20%2B%20x86__64)-0F766E?style=flat-square" alt="Universal Binary" />
   <img src="https://img.shields.io/badge/Audio-Core%20Audio%20Process%20Tap-2563EB?style=flat-square" alt="Core Audio Process Tap" />
-  <img src="https://img.shields.io/badge/Version-v0.7.4%20(Build%2044)-059669?style=flat-square" alt="v0.7.4 Build 44" />
+  <img src="https://img.shields.io/badge/Version-v0.7.5%20(Build%2045)-059669?style=flat-square" alt="v0.7.5 Build 45" />
 </p>
 
 ![Voice Contro1 液态玻璃刘海混音主控台](./docs/images/hero-audio-mixer-notch.png)
@@ -129,20 +129,20 @@ flowchart LR
 
 ## 下载与安装
 
-### 直接下载安装包（v0.7.4 · Build 44）
+### 直接下载安装包（v0.7.5 · Build 45）
 
-前往 [**GitHub Releases (v0.7.4)**](https://github.com/Left2y/voice-contro1/releases/tag/v0.7.4) 下载通用二进制安装包（支持 Apple Silicon 与 Intel 处理器，要求 macOS 15.0 及以上，macOS 26 及以上自动启用原生 `NSGlassEffectView` 液态玻璃）：
+前往 [**GitHub Releases (v0.7.5)**](https://github.com/Left2y/voice-contro1/releases/tag/v0.7.5) 下载通用二进制安装包（支持 Apple Silicon 与 Intel 处理器，要求 macOS 15.0 及以上，macOS 26 及以上自动启用原生 `NSGlassEffectView` 液态玻璃）：
 
 | 安装包文件 | 格式 | 适用架构 | 文件大小 | SHA-256 校验值 |
 | :--- | :--- | :--- | :--- | :--- |
-| `Voice.Contro1-0.7.4-build44.dmg` | 磁盘镜像 | Universal (`arm64` + `x86_64`) | `8.0M` | `cee043c78c0df94615378a063e1716a5c165b0909640e7e167c634f74b789709` |
-| `Voice.Contro1-0.7.4-build44.zip` | 应用压缩包 | Universal (`arm64` + `x86_64`) | `7.9M` | `f67062f2a06dc1ba702a16df9e6336cb33c14068e76d19587beaa3ad5b431d4e` |
+| `Voice.Contro1-0.7.5-build45.dmg` | 磁盘镜像 | Universal (`arm64` + `x86_64`) | `8.1M` | `b68173a5baf3fb667dd9357cb79d2a128804413b96be3903b859e6460db33a6f` |
+| `Voice.Contro1-0.7.5-build45.zip` | 应用压缩包 | Universal (`arm64` + `x86_64`) | `8.0M` | `2d85281b7bf2c1d34b62a68803ffd1a0365d3b889f02c519eb5b7c261ad56bab` |
 
 下载后可在终端校验文件完整性：
 
 ```bash
-shasum -a 256 Voice.Contro1-0.7.4-build44.dmg
-# 期望输出：cee043c78c0df94615378a063e1716a5c165b0909640e7e167c634f74b789709
+shasum -a 256 Voice.Contro1-0.7.5-build45.dmg
+# 期望输出：b68173a5baf3fb667dd9357cb79d2a128804413b96be3903b859e6460db33a6f
 ```
 
 ### 安装与首次启动授权指引
@@ -190,10 +190,10 @@ make install-local
 make ci
 ```
 
-> `0.7.4 (Build 44)` 发布前自动化与深度 CI 验证结果：
-> - 全量 Debug（**326 项运行、4 项按环境条件跳过、0 失败、0 源码警告**）与 **ASan + UBSan**（326 项运行、4 项跳过、0 失败、0 源码警告）全通过；
-> - **ThreadSanitizer** 111 项并发与压测（含 `AppUpdateManagerTests`、`DeepStabilityStressTests`、`PluginCoreTests`）全通过（0 数据竞争、0 失败、0 源码警告）；
-> - Release `analyze` 静态分析 0 源码警告、Universal 构建 (`arm64` + `x86_64`) 严格代码签名与动态库依赖审计通过，本地 15 秒冷启动无新增崩溃报告且系统音量保持不变。
+> `0.7.5 (Build 45)` 发布前构建与自动化回归验证结果：
+> - 静态崩溃模式与隐私门禁通过（0 处禁用模式、0 源码编译告警）；
+> - 核心回归套件 5 组 **75 项运行（0 失败、0 源码告警）**，覆盖在线更新 `AppUpdateManagerTests`、刘海与液态玻璃 `NotchIslandPresentationTests`、滑杆与点击隔离 `SegmentedVolumeSliderTests`、状态栏与核心交互 `MenuBarPanelContentTests` / `PluginCoreTests`（注：锁屏状态运行跳过 3 项依赖桌面前景激活的 WindowServer 命中/缩放用例，实际触控板手感与桌面窗口交互待解锁实机复验）；
+> - Universal Release 构建 (`arm64` + `x86_64`) 0 源码告警，严格 `codesign --verify --deep --strict`、非系统动态库审计、`hdiutil verify`、ZIP 解包验签、`SHA256SUMS.txt` 校验全通过，本地安装冷启动存活超 85 秒（0 新增崩溃报告，系统音量保持不变）。
 
 ---
 

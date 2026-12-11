@@ -1,6 +1,28 @@
 # 版本记录
 
-本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.4 (Build 44)**。
+本项目按累计版本发布：后一个版本完整包含前一个版本的修复与能力。当前正式发布版本为 **0.7.5 (Build 45)**。
+
+## 0.7.5 (Build 45)
+
+依据 Liquid Glass 设计规范全面重构原生液态玻璃组件层与设计令牌，并修复 macOS 26+ 下刘海岛底部圆角外缘 `NSGlassEffectView` 阴影溢出的矩形暗框问题：
+
+### 视觉体验升级与 Bug 修复
+- **原生 Liquid Glass 设计令牌与四态降级体系（`PluginUIKit` / `MixerSurfaceWindowKit`）**：
+  - 统一升级控件材质为 macOS 26+ 原生 `.glassEffect(.clear.tint(...).interactive(...))` 与 `MixerGlassGroup`（`GlassEffectContainer`），并保留 macOS 26 增强对比度、macOS 15 `.ultraThinMaterial` 与经典/降透明四态退化路径；
+  - 将全界面发丝分割线收细至 `0.5pt`，卡片背板改为单层哑光深色嵌底 + `0.5pt` 描边，补充 `.mixerGlassTextShadow()` 与 `.monospacedDigit()`，并在“增强对比度”开启外隐藏原生液态玻璃壳体上的假白边；
+  - 引入 27 阶 Hermite 平滑羽化函数 `MixerLiquidGlassFeather`，在完整常规模糊（`regularWeight >= 0.999`）时将底层主玻璃 `alphaValue` 归零避免双重玻璃叠灰，并为控制中心窗口补充零计时器 GPU `AmbientAuroraOverlayNSView` 极光氛围层与真实分壳体实时预览窗。
+- **彻底消除刘海岛底部圆角外的矩形微弱阴影框（`ChromeOverlayNSView` / `ControlCenterMainView`）**：
+  - 修复 macOS 26+ `NSGlassEffectView` 默认未裁剪边缘导致 `CASDFLayer` 环境阴影向两侧 `7pt` 边距与底部圆角透明区外溢、在装饰窗边界被硬截成矩形浅框的问题；通过 `applyGlassClip(_:radius:)` 强制同步 `clipsToBounds`、`layer.masksToBounds` 与连续圆角 `.cornerCurve = .continuous`（同步覆盖控制中心预览玻璃壳 `.clipShape`）。
+- **新增回归测试**：
+  - 在 `NotchIslandPresentationTests` 与 `PluginCoreTests` 中补充壳体假白边策略、27 阶羽化单调性、`NSGlassEffectView` 连续圆角裁剪属性、控制中心极光层可见性及 `MixerGlassGroup` 按钮命中回归测试。
+
+### 构建校验与发布产物
+- **本地门禁与回归验证**：
+  - Stage 1 静态崩溃模式与隐私门禁通过（`git diff --check` 干净，0 禁用模式，0 本地路径泄露）；
+  - 核心回归测试 **5 组 75 项运行（0 失败、0 源码告警）**；在远程锁屏会话（`CGSSessionScreenIsLocked = 1`）下跳过 3 项依赖桌面前景激活的 WindowServer 命中/缩放用例，实机解锁全量回归及触控板手感待解锁后复验；
+  - Universal Release（`arm64` + `x86_64`）0 源码告警，严格签名、系统动态库依赖审计、`hdiutil verify`、ZIP 解包验签、`SHA256SUMS.txt` 校验全部通过；本地安装冷启动存活超 85 秒，0 新增崩溃报告，系统音量保持不变。
+  - `Voice.Contro1-0.7.5-build45.dmg`（`8.1M` / `8,535,427` bytes）：SHA-256 `b68173a5baf3fb667dd9357cb79d2a128804413b96be3903b859e6460db33a6f`
+  - `Voice.Contro1-0.7.5-build45.zip`（`8.0M` / `8,363,054` bytes）：SHA-256 `2d85281b7bf2c1d34b62a68803ffd1a0365d3b889f02c519eb5b7c261ad56bab`
 
 ## 0.7.4 (Build 44)
 
