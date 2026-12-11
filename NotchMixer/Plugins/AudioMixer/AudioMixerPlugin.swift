@@ -239,28 +239,42 @@ struct AudioMixerTabView: View {
                 }.frame(width: 34, height: 34)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text("应用音量").font(.system(size: isMenuBar ? 17 : 18, weight: .bold, design: .rounded)).foregroundStyle(.white)
+                Text("应用音量")
+                    .font(.system(size: isMenuBar ? 17 : 18, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .mixerGlassTextShadow()
                 Text(mixer.activeChannelCount > 0 ? "\(mixer.outputDeviceName) · 独立调音中" : mixer.outputDeviceName)
-                    .font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(isMenuBar ? 0.60 : 0.62)).lineLimit(1)
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(isMenuBar ? 0.60 : 0.62))
+                    .lineLimit(1)
+                    .mixerGlassTextShadow()
             }
             Spacer(minLength: isMenuBar ? 10 : 4)
-            if isMenuBar {
-                HStack(spacing: 6) {
-                    Circle().fill(mixer.hasRunningOutput ? accent : .white.opacity(0.24)).frame(width: 6, height: 6)
-                    Text(mixer.hasRunningOutput ? "LIVE" : "IDLE").font(.system(size: 8, weight: .bold, design: .rounded)).tracking(0.8).foregroundStyle(.white.opacity(0.48))
+            MixerGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    if isMenuBar {
+                        HStack(spacing: 6) {
+                            Circle().fill(mixer.hasRunningOutput ? accent : .white.opacity(0.24)).frame(width: 6, height: 6)
+                            Text(mixer.hasRunningOutput ? "LIVE" : "IDLE")
+                                .font(.system(size: 8, weight: .bold, design: .rounded))
+                                .tracking(0.8)
+                                .foregroundStyle(.white.opacity(0.48))
+                                .mixerGlassTextShadow()
+                        }
+                    } else if mixer.soloedChannelID != nil {
+                        PluginActionPill(title: "独奏中", color: PluginPalette.amber, fontSize: 9, horizontalPadding: 8, verticalPadding: 4, action: mixer.clearSolo)
+                            .help("取消独奏").accessibilityLabel("取消独奏")
+                    }
+                    AppleRefreshIconButton(
+                        size: 28,
+                        iconSize: isMenuBar ? 11 : 12,
+                        fillOpacity: isMenuBar ? 0.07 : 0.08,
+                        help: "刷新音频应用",
+                        accessibilityLabel: "刷新音频应用",
+                        action: mixer.refresh
+                    )
                 }
-            } else if mixer.soloedChannelID != nil {
-                PluginActionPill(title: "独奏中", color: PluginPalette.amber, fontSize: 9, horizontalPadding: 8, verticalPadding: 4, action: mixer.clearSolo)
-                    .help("取消独奏").accessibilityLabel("取消独奏")
             }
-            AppleRefreshIconButton(
-                size: 28,
-                iconSize: isMenuBar ? 11 : 12,
-                fillOpacity: isMenuBar ? 0.07 : 0.08,
-                help: "刷新音频应用",
-                accessibilityLabel: "刷新音频应用",
-                action: mixer.refresh
-            )
         }
         .padding(.horizontal, isMenuBar ? 18 : 2).padding(.top, isMenuBar ? 8 : 6).padding(.bottom, 6)
     }
@@ -295,8 +309,8 @@ struct AudioMixerTabView: View {
     private func emptyState(_ symbol: String, _ title: String, _ detail: String, isMenuBar: Bool) -> some View {
         VStack(spacing: 9) {
             Image(systemName: symbol).font(.system(size: isMenuBar ? 25 : 24, weight: .medium)).foregroundStyle(accent.opacity(0.8))
-            Text(title).font(.system(size: 13, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.9))
-            Text(detail).font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.42)).multilineTextAlignment(.center).lineLimit(3)
+            Text(title).font(.system(size: 13, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(0.9)).mixerGlassTextShadow()
+            Text(detail).font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.42)).multilineTextAlignment(.center).lineLimit(3).mixerGlassTextShadow()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.horizontal, isMenuBar ? 24 : 30).padding(.vertical, 12)
     }
@@ -316,26 +330,43 @@ struct AudioMixerTabView: View {
             if !isMenuBar {
                 Text("⇧⌘M")
                     .foregroundStyle(.white.opacity(0.72))
-                    .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 1)
+                    .mixerGlassTextShadow()
             }
             Spacer(minLength: 4)
-            if mixer.hasControlledChannels {
-                Button(action: mixer.restoreAllNative) {
-                    Text("全部原声")
-                        .padding(.horizontal, isMenuBar ? 9 : 8)
-                        .frame(height: 28)
-                        .mixerGlassControl(Capsule(), fillOpacity: 0.22, accentTint: .orange)
-                        .contentShape(Capsule())
+            if mixer.hasControlledChannels || surfaceStyle == .menuBar {
+                MixerGlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        if mixer.hasControlledChannels {
+                            Button(action: mixer.restoreAllNative) {
+                                Text("全部原声")
+                                    .padding(.horizontal, isMenuBar ? 9 : 8)
+                                    .frame(height: 28)
+                                    .mixerGlassControl(
+                                        Capsule(),
+                                        prominence: .tinted(.orange, opacity: 0.24),
+                                        interactive: true
+                                    )
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.appleTactile(scale: 0.96, hoverScale: 1.01))
+                            .foregroundStyle(Color.orange.opacity(0.95))
+                            .mixerGlassTextShadow()
+                            .help("恢复所有应用的原始输出")
+                        }
+                        if surfaceStyle == .menuBar {
+                            Button { NSApplication.shared.terminate(nil) } label: {
+                                Image(systemName: "power")
+                                    .frame(width: 28, height: 28)
+                                    .mixerGlassControl(Circle(), prominence: .secondary, interactive: true)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.appleTactile(scale: 0.96, hoverScale: 1.04))
+                            .foregroundStyle(.white.opacity(0.72))
+                            .help("退出 Voice Contro1")
+                            .accessibilityLabel("退出 Voice Contro1")
+                        }
+                    }
                 }
-                .buttonStyle(.appleTactile(scale: 0.94))
-                .foregroundStyle(Color.orange.opacity(0.95))
-                .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 1)
-                .help("恢复所有应用的原始输出")
-            }
-            if surfaceStyle == .menuBar {
-                Button { NSApplication.shared.terminate(nil) } label: {
-                    Image(systemName: "power").frame(width: 28, height: 28).background(Color.white.opacity(0.06), in: Circle()).contentShape(Circle())
-                }.buttonStyle(.appleTactile(scale: 0.92)).foregroundStyle(.white.opacity(0.58)).help("退出 Voice Contro1").accessibilityLabel("退出 Voice Contro1")
             }
         }
         .font(.system(size: 9, weight: .semibold, design: .rounded)).foregroundStyle(.white.opacity(isMenuBar ? 0.62 : 0.58))
@@ -351,6 +382,9 @@ private struct MixerChannelRowView: View {
     @Environment(\.mixerSurfaceStyle) private var surfaceStyle
     @Environment(\.mixerSurfaceActive) private var isSurfaceActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.mixerLiquidGlassEnabled) private var liquidGlassEnabled
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @StateObject private var levelMonitor: ChannelLevelMonitor
 
     init(mixer: AppModel, channel: AppChannelSnapshot, accent: Color) {
@@ -374,7 +408,7 @@ private struct MixerChannelRowView: View {
                             .font(.system(size: isMenuBar ? 12 : 11.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white.opacity(0.93))
                             .lineLimit(1)
-                            .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 0.5)
+                            .mixerGlassTextShadow()
                         Circle().fill(channel.isRunningOutput ? accent : .white.opacity(0.2)).frame(width: 5, height: 5)
                             .animation(snappyMotion, value: channel.isRunningOutput)
                     }
@@ -382,7 +416,7 @@ private struct MixerChannelRowView: View {
                         .font(.system(size: 8.5, weight: .medium, design: .rounded))
                         .foregroundStyle(healthColor)
                         .lineLimit(1)
-                        .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 0.5)
+                        .mixerGlassTextShadow()
                         .animation(snappyMotion, value: healthText)
                 }
                 Spacer(minLength: 6)
@@ -404,10 +438,12 @@ private struct MixerChannelRowView: View {
                 .animation(snappyMotion, value: isFav)
                 .help(isFav ? "取消置顶" : "收藏并置顶").accessibilityLabel(isFav ? "取消收藏 \(channel.displayName)" : "收藏 \(channel.displayName)")
 
-                Text(control.isMuted ? "静音" : "\(Int(control.volume * 100))%").font(.system(size: 10, weight: .semibold, design: .monospaced))
+                Text(control.isMuted ? "静音" : "\(Int(control.volume * 100))%")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
                     .contentTransition(.numericText())
                     .foregroundStyle(control.isMuted ? Color.orange : .white.opacity(0.62)).frame(width: 38, alignment: .trailing)
-                    .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 0.5)
+                    .mixerGlassTextShadow()
                     .animation(snappyMotion, value: control.isMuted)
             }
 
@@ -444,8 +480,35 @@ private struct MixerChannelRowView: View {
             }
         }
         .padding(.horizontal, isMenuBar ? 12 : 2).padding(.vertical, isMenuBar ? 10 : 7)
-        .background { if isMenuBar { RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Color.white.opacity(0.045)) } }
-        .overlay { if isMenuBar { RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(Color.white.opacity(0.055), lineWidth: 1).allowsHitTesting(false) } }
+        .background {
+            if isMenuBar {
+                let liquidActive = liquidGlassEnabled && !reduceTransparency
+                Group {
+                    if liquidActive {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.black.opacity(MixerLiquidGlassTokens.insetCardFillOpacity))
+                    } else if reduceTransparency {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.black.opacity(MixerLiquidGlassTokens.insetCardReducedTransparencyOpacity))
+                    } else {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color(white: MixerLiquidGlassTokens.insetCardClassicWhite, opacity: 0.92))
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            if isMenuBar {
+                let liquidActive = liquidGlassEnabled && !reduceTransparency
+                let hairlineAlpha = colorSchemeContrast == .increased
+                    ? MixerLiquidGlassTokens.highContrastBorderOpacity
+                    : (liquidActive ? MixerLiquidGlassTokens.cardSubtleBorderOpacity : MixerLiquidGlassTokens.classicBorderOpacity)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.white.opacity(hairlineAlpha), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .onAppear { if isSurfaceActive { levelMonitor.start() } else { levelMonitor.stop() } }
         .onChange(of: isSurfaceActive) { _, active in if active { levelMonitor.start() } else { levelMonitor.stop() } }
         .onDisappear { levelMonitor.stop() }

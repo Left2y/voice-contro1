@@ -15,6 +15,8 @@ struct SegmentedVolumeSlider: View {
     private let staticWaveformSamples: [CGFloat]
     private let staticScrollProgress: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.mixerLiquidGlassEnabled) private var liquidGlassEnabled
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var dragOverrideValue: Double?
     @State private var isDragging = false
     @State private var isHovering = false
@@ -279,6 +281,8 @@ fileprivate struct SegmentedVolumeThumb: View {
     let accent: Color
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.mixerLiquidGlassEnabled) private var liquidGlassEnabled
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var animatableData: Double {
         get { Double(value) }
@@ -301,21 +305,30 @@ fileprivate struct SegmentedVolumeThumb: View {
 
     @ViewBuilder
     private var thumbBody: some View {
+        let usesLiquidGlass = liquidGlassEnabled && !reduceTransparency
         let rim = Circle().strokeBorder(.white.opacity(isDragging ? min(SegmentedVolumeTrackDrawing.thumbHighlightOpacity + 0.18, 0.72) : SegmentedVolumeTrackDrawing.thumbHighlightOpacity), lineWidth: 0.65)
         #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), usesLiquidGlass {
             Circle().fill(.white.opacity(SegmentedVolumeTrackDrawing.thumbWhiteContentOpacity))
-                .glassEffect(.regular.tint(.white.opacity(SegmentedVolumeTrackDrawing.thumbWhiteTintOpacity)).interactive(false), in: Circle())
+                .glassEffect(.clear.tint(.white.opacity(SegmentedVolumeTrackDrawing.thumbWhiteTintOpacity)).interactive(false), in: Circle())
                 .overlay { rim }
-        } else {
+        } else if usesLiquidGlass {
             Circle().fill(.ultraThinMaterial)
                 .overlay { Circle().fill(.white.opacity(SegmentedVolumeTrackDrawing.thumbFallbackWhiteOpacity)) }
                 .overlay { rim }
+        } else {
+            Circle().fill(Color(white: 0.88))
+                .overlay { rim }
         }
         #else
-        Circle().fill(.ultraThinMaterial)
-            .overlay { Circle().fill(.white.opacity(SegmentedVolumeTrackDrawing.thumbFallbackWhiteOpacity)) }
-            .overlay { rim }
+        if usesLiquidGlass {
+            Circle().fill(.ultraThinMaterial)
+                .overlay { Circle().fill(.white.opacity(SegmentedVolumeTrackDrawing.thumbFallbackWhiteOpacity)) }
+                .overlay { rim }
+        } else {
+            Circle().fill(Color(white: 0.88))
+                .overlay { rim }
+        }
         #endif
     }
 }

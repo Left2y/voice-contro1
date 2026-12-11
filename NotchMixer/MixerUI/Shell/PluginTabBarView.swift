@@ -5,6 +5,8 @@ struct PluginTabBarView: View {
     var surfaceStyle: MixerSurfaceStyle = .notch
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Namespace private var tabPillNamespace
     private let accent = AudioMixerPlugin.accent
 
@@ -65,16 +67,23 @@ struct PluginTabBarView: View {
                 }
             }
             .padding(2)
-            .background(Color.black.opacity(0.36), in: Capsule())
+            .background(
+                Color.black.opacity(
+                    reduceTransparency
+                        ? MixerLiquidGlassTokens.segmentTrackReducedTransparencyOpacity
+                        : MixerLiquidGlassTokens.segmentTrackFillOpacity
+                ),
+                in: Capsule()
+            )
             .overlay {
                 Capsule()
                     .strokeBorder(
-                        LinearGradient(
-                            colors: [.white.opacity(0.16), .white.opacity(0.06)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                        Color.white.opacity(
+                            colorSchemeContrast == .increased
+                                ? MixerLiquidGlassTokens.highContrastBorderOpacity
+                                : MixerLiquidGlassTokens.cardSubtleBorderOpacity
                         ),
-                        lineWidth: 0.75
+                        lineWidth: 0.5
                     )
                     .allowsHitTesting(false)
             }
@@ -83,46 +92,52 @@ struct PluginTabBarView: View {
 
             Spacer(minLength: 6)
 
-            if surfaceStyle != .desktopWindow {
-                Button {
-                    registry.requestOpenControlCenter()
-                } label: {
-                    Image(systemName: "macwindow")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.76))
-                        .frame(width: 28, height: 28)
-                        .mixerGlassControl(Circle(), fillOpacity: 0.20)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.appleTactile(scale: 0.90))
-                .help("在独立窗口中打开控制中心")
-                .accessibilityLabel("在独立窗口中打开控制中心")
-            }
+            MixerGlassGroup(spacing: MixerLiquidGlassTokens.compactGroupSpacing) {
+                HStack(spacing: MixerLiquidGlassTokens.compactGroupSpacing) {
+                    if surfaceStyle != .desktopWindow {
+                        Button {
+                            registry.requestOpenControlCenter()
+                        } label: {
+                            Image(systemName: "macwindow")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.76))
+                                .frame(width: 28, height: 28)
+                                .mixerGlassControl(Circle(), prominence: .secondary, interactive: true)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.appleTactile(scale: 0.96, hoverScale: 1.04))
+                        .help("在独立窗口中打开控制中心")
+                        .accessibilityLabel("在独立窗口中打开控制中心")
+                    }
 
-            Button {
-                registry.isShowingSettings.toggle()
-            } label: {
-                Image(systemName: registry.isShowingSettings ? "gearshape.fill" : "gearshape")
-                    .font(.system(size: 11, weight: .semibold))
-                    .contentTransition(.symbolEffect(.replace))
-                    .rotationEffect(.degrees(reduceMotion ? 0 : (registry.isShowingSettings ? 60 : 0)))
-                    .foregroundStyle(
-                        registry.isShowingSettings
-                            ? accent
-                            : Color.white.opacity(0.76)
-                    )
-                    .frame(width: 28, height: 28)
-                    .mixerGlassControl(
-                        Circle(),
-                        fillOpacity: registry.isShowingSettings ? 0.24 : 0.20,
-                        accentTint: registry.isShowingSettings ? accent : nil
-                    )
-                    .contentShape(Circle())
+                    Button {
+                        registry.isShowingSettings.toggle()
+                    } label: {
+                        Image(systemName: registry.isShowingSettings ? "gearshape.fill" : "gearshape")
+                            .font(.system(size: 11, weight: .semibold))
+                            .contentTransition(.symbolEffect(.replace))
+                            .rotationEffect(.degrees(reduceMotion ? 0 : (registry.isShowingSettings ? 60 : 0)))
+                            .foregroundStyle(
+                                registry.isShowingSettings
+                                    ? accent
+                                    : Color.white.opacity(0.76)
+                            )
+                            .frame(width: 28, height: 28)
+                            .mixerGlassControl(
+                                Circle(),
+                                prominence: registry.isShowingSettings
+                                    ? .tinted(accent, opacity: 0.24)
+                                    : .secondary,
+                                interactive: true
+                            )
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.appleTactile(scale: 0.96, hoverScale: 1.04))
+                    .animation(pillMotion, value: registry.isShowingSettings)
+                    .help("插件与刘海槽位设置")
+                    .accessibilityLabel("插件与刘海槽位设置")
+                }
             }
-            .buttonStyle(.appleTactile(scale: 0.90))
-            .animation(pillMotion, value: registry.isShowingSettings)
-            .help("插件与刘海槽位设置")
-            .accessibilityLabel("插件与刘海槽位设置")
         }
         .padding(.horizontal, surfaceStyle == .menuBar ? 18 : 2)
         .padding(.top, surfaceStyle == .menuBar ? 10 : 4)

@@ -33,11 +33,15 @@ struct PluginSettingsView: View {
                 }
                 Spacer()
                 if surfaceStyle != .desktopWindow {
-                    PluginActionPill(title: "独立窗口", color: .white.opacity(0.85), verticalPadding: 6) {
-                        registry.requestOpenControlCenter(.appearance)
-                    }
-                    PluginActionPill(title: "完成", color: accent, verticalPadding: 6) {
-                        if registry.isShowingSettings { registry.isShowingSettings = false }
+                    MixerGlassGroup(spacing: MixerLiquidGlassTokens.compactGroupSpacing) {
+                        HStack(spacing: MixerLiquidGlassTokens.compactGroupSpacing) {
+                            PluginActionPill(title: "独立窗口", prominence: .secondary, verticalPadding: 6) {
+                                registry.requestOpenControlCenter(.appearance)
+                            }
+                            PluginActionPill(title: "完成", color: accent, prominence: .tinted, verticalPadding: 6) {
+                                if registry.isShowingSettings { registry.isShowingSettings = false }
+                            }
+                        }
                     }
                 }
             }
@@ -234,6 +238,7 @@ struct PluginSettingsView: View {
                 Spacer()
                 Text(valueText)
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(.white.opacity(0.62))
             }
             HStack(spacing: 8) {

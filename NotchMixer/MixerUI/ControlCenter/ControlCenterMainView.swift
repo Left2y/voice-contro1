@@ -6,6 +6,8 @@ struct ControlCenterMainView: View {
     @ObservedObject var viewState: ControlCenterViewState
 
     @StateObject private var tabViewCache = PluginTabViewCache()
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let accent = PluginPalette.mint
 
@@ -16,19 +18,27 @@ struct ControlCenterMainView: View {
                     sidebar
                         .frame(width: 228)
                         .frame(maxHeight: .infinity)
-                        .background(Color.black.opacity(0.24))
+                        .background(Color.black.opacity(reduceTransparency ? 0.40 : 0.22))
 
                     Rectangle()
-                        .fill(Color.white.opacity(0.08))
-                        .frame(width: 1)
+                        .fill(
+                            Color.white.opacity(
+                                colorSchemeContrast == .increased
+                                    ? MixerLiquidGlassTokens.highContrastBorderOpacity
+                                    : MixerLiquidGlassTokens.hairlineOpacity
+                            )
+                        )
+                        .frame(width: 0.5)
                         .frame(maxHeight: .infinity)
 
                     workspace
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .environment(\.colorScheme, .dark)
                 .environment(\.mixerSurfaceStyle, .desktopWindow)
-                .environment(\.mixerLiquidGlassEnabled, registry.surfaceMaterial == .liquidGlass)
+                .environment(\.mixerGlassColorScheme, registry.glassAppearanceMode.resolvedColorScheme())
+                .environment(\.mixerLiquidGlassEnabled, registry.surfaceMaterial == .liquidGlass && !reduceTransparency)
                 .onChange(of: registry.enabledPluginIDs) { _, ids in
                     tabViewCache.prune(keeping: ids)
                 }
@@ -131,19 +141,21 @@ struct ControlCenterMainView: View {
                     .foregroundStyle(.white.opacity(0.50))
                     .lineLimit(1)
 
-                HStack(spacing: 8) {
-                    PluginActionPill(title: "唤起刘海 (⇧⌘M)", color: accent, verticalPadding: 6) {
-                        viewState.onRevealNotch?()
+                MixerGlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        PluginActionPill(title: "唤起刘海 (⇧⌘M)", color: accent, verticalPadding: 6) {
+                            viewState.onRevealNotch?()
+                        }
+                        Spacer(minLength: 4)
+                        AppleRefreshIconButton(
+                            size: 28,
+                            iconSize: 11,
+                            fillOpacity: 0.16,
+                            help: "刷新发声应用与输出设备",
+                            accessibilityLabel: "刷新发声应用与输出设备",
+                            action: { model.refresh() }
+                        )
                     }
-                    Spacer(minLength: 4)
-                    AppleRefreshIconButton(
-                        size: 28,
-                        iconSize: 11,
-                        fillOpacity: 0.16,
-                        help: "刷新发声应用与输出设备",
-                        accessibilityLabel: "刷新发声应用与输出设备",
-                        action: { model.refresh() }
-                    )
                 }
             }
             .padding(14)
@@ -185,16 +197,17 @@ struct ControlCenterMainView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(isSelected ? tint.opacity(0.18) : Color.clear)
             }
             .overlay {
                 if isSelected {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(tint.opacity(0.32), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(tint.opacity(0.32), lineWidth: 0.5)
+                        .allowsHitTesting(false)
                 }
             }
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -247,6 +260,8 @@ struct ControlCenterMainView: View {
 private struct LiquidGlassAppearanceStudioView: View {
     @ObservedObject var registry: PluginRegistry
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var previewScene: PreviewBackdropScene = .aurora
     private let accent = PluginPalette.mint
 
@@ -268,7 +283,7 @@ private struct LiquidGlassAppearanceStudioView: View {
                         .foregroundStyle(.white.opacity(0.56))
                 }
                 Spacer()
-                PluginActionPill(title: "恢复默认", color: .white.opacity(0.85), verticalPadding: 6) {
+                PluginActionPill(title: "恢复默认", prominence: .secondary, verticalPadding: 6) {
                     registry.resetGlassAppearanceToDefaults()
                 }
             }
@@ -294,7 +309,16 @@ private struct LiquidGlassAppearanceStudioView: View {
     }
 
     private var livePreviewCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let previewWidth: CGFloat = 268
+        let previewHeight: CGFloat = 116
+        let previewBodyWidth = previewWidth - NotchIslandShape.topCurl * 2
+        let previewCornerRadius = NotchIslandShape.bottomCornerRadius(
+            in: CGRect(x: 0, y: 0, width: previewWidth, height: previewHeight)
+        )
+        let config = registry.glassAppearanceConfig
+        let liquidActive = config.usesLiquidGlass && !reduceTransparency
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("刘海光学实时预览")
                     .font(.system(size: 11.5, weight: .semibold, design: .rounded))
@@ -325,44 +349,43 @@ private struct LiquidGlassAppearanceStudioView: View {
                     previewWallpaper(scene: previewScene)
                         .frame(width: geo.size.width, height: geo.size.height)
 
-                    VStack(spacing: 0) {
-                        NotchIslandShape()
-                            .fill(Color.clear)
-                            .frame(width: 268, height: 116)
-                            .background {
-                                simulatedNotchGlassBody(stageSize: geo.size)
-                                    .frame(width: 268, height: 116)
-                                    .clipShape(NotchIslandShape())
-                            }
-                            .overlay {
-                                NotchIslandShape(inset: 0.5)
-                                    .stroke(
-                                        LinearGradient(
-                                            colors: [
-                                                .clear,
-                                                .white.opacity(0.14),
-                                                .white.opacity(registry.surfaceMaterial == .liquidGlass ? 0.30 : 0.16)
-                                            ],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        ),
-                                        lineWidth: 1
-                                    )
-                            }
-                            .overlay(alignment: .top) {
-                                simulatedNotchContent
-                            }
+                    ZStack(alignment: .top) {
+                        liveNotchGlassSurface(
+                            config: config,
+                            liquidActive: liquidActive,
+                            bodyWidth: previewBodyWidth,
+                            height: previewHeight,
+                            cornerRadius: previewCornerRadius
+                        )
+                        liveNotchFeatherAndRim(
+                            config: config,
+                            liquidActive: liquidActive,
+                            width: previewWidth,
+                            height: previewHeight
+                        )
+                        simulatedNotchContent
+                            .environment(\.mixerGlassColorScheme, config.appearanceMode.resolvedColorScheme())
+                            .environment(\.mixerLiquidGlassEnabled, liquidActive)
                     }
+                    .frame(width: previewWidth, height: previewHeight, alignment: .top)
                 }
             }
             .frame(height: 136)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        Color.white.opacity(
+                            colorSchemeContrast == .increased
+                                ? MixerLiquidGlassTokens.highContrastBorderOpacity
+                                : MixerLiquidGlassTokens.cardSubtleBorderOpacity
+                        ),
+                        lineWidth: 0.5
+                    )
+                    .allowsHitTesting(false)
             }
         }
-        .pluginCard(padding: 14)
+        .pluginCard(cornerRadius: 20, padding: 10)
     }
 
     @ViewBuilder
@@ -371,20 +394,20 @@ private struct LiquidGlassAppearanceStudioView: View {
         case .aurora:
             LinearGradient(
                 colors: [
-                    Color(red: 0.08, green: 0.15, blue: 0.28),
-                    Color(red: 0.18, green: 0.34, blue: 0.42),
-                    Color(red: 0.26, green: 0.16, blue: 0.38)
+                    Color(red: 0.08, green: 0.16, blue: 0.30),
+                    Color(red: 0.18, green: 0.38, blue: 0.46),
+                    Color(red: 0.28, green: 0.18, blue: 0.42)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             .overlay {
                 HStack(spacing: 28) {
-                    Circle().fill(accent.opacity(0.45)).frame(width: 68, height: 68).blur(radius: 8)
-                    Circle().fill(PluginPalette.sky.opacity(0.55)).frame(width: 84, height: 84).blur(radius: 10)
-                    Circle().fill(Color.purple.opacity(0.48)).frame(width: 60, height: 60).blur(radius: 8)
+                    Circle().fill(accent.opacity(0.65)).frame(width: 68, height: 68)
+                    Circle().fill(PluginPalette.sky.opacity(0.72)).frame(width: 84, height: 84)
+                    Circle().fill(Color.purple.opacity(0.62)).frame(width: 60, height: 60)
                 }
-                .offset(y: 24)
+                .offset(y: 22)
             }
         case .daylight:
             LinearGradient(
@@ -398,81 +421,210 @@ private struct LiquidGlassAppearanceStudioView: View {
             )
             .overlay {
                 HStack(spacing: 34) {
-                    RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.55)).frame(width: 72, height: 42)
-                    RoundedRectangle(cornerRadius: 12).fill(Color.yellow.opacity(0.45)).frame(width: 86, height: 50)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.72)).frame(width: 72, height: 42)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.yellow.opacity(0.58)).frame(width: 86, height: 50)
                 }
-                .offset(y: 26)
+                .offset(y: 24)
             }
         case .studio:
             LinearGradient(
                 colors: [
-                    Color(red: 0.22, green: 0.10, blue: 0.24),
-                    Color(red: 0.62, green: 0.26, blue: 0.22),
-                    Color(red: 0.92, green: 0.56, blue: 0.24)
+                    Color(red: 0.24, green: 0.11, blue: 0.28),
+                    Color(red: 0.68, green: 0.28, blue: 0.24),
+                    Color(red: 0.94, green: 0.58, blue: 0.26)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             .overlay {
                 HStack(spacing: 26) {
-                    Circle().fill(Color.orange.opacity(0.65)).frame(width: 74, height: 74).blur(radius: 6)
-                    Circle().fill(Color.pink.opacity(0.55)).frame(width: 76, height: 76).blur(radius: 8)
+                    Circle().fill(Color.orange.opacity(0.76)).frame(width: 74, height: 74)
+                    Circle().fill(Color.pink.opacity(0.68)).frame(width: 76, height: 76)
                 }
-                .offset(y: 24)
+                .offset(y: 22)
             }
         }
     }
 
     @ViewBuilder
-    private func simulatedNotchGlassBody(stageSize: CGSize) -> some View {
-        let config = registry.glassAppearanceConfig
-        if !config.usesLiquidGlass {
-            LinearGradient(
-                stops: [
-                    .init(color: .black, location: 0.0),
-                    .init(color: .black, location: 0.26),
-                    .init(color: Color(red: 0.047, green: 0.055, blue: 0.075), location: 0.44),
-                    .init(color: Color(red: 0.047, green: 0.055, blue: 0.075), location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        } else {
-            let u = (0.80 - config.clarity) / 0.60
-            let blackHold = min(max(0.24 + pow(u, 1.35) * 0.28, 0.24), 0.52)
-            let floorOpacity = config.darkTint
-            let blurRadius = CGFloat(
-                config.nativeStyle == .regular
-                    ? 5.0 + config.blurAmount * 15.0
-                    : 0.75 + config.blurAmount * 17.25
-            )
-            let isLight = config.appearanceMode == .light
-            let tintOverlayColor: Color = config.tintPreset == .none
-                ? Color.clear
-                : config.tintPreset.swatchColor.opacity(0.24)
-            let glassWashOpacity = isLight ? 0.22 : (config.nativeStyle == .regular ? 0.14 : 0.05)
+    private func liveNotchGlassSurface(
+        config: MixerGlassAppearanceConfig,
+        liquidActive: Bool,
+        bodyWidth: CGFloat,
+        height: CGFloat,
+        cornerRadius: CGFloat
+    ) -> some View {
+        if liquidActive {
+            let glassShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            let resolvedScheme = config.appearanceMode.resolvedColorScheme()
+            let blur = MixerGlassAppearanceConfig.clampBlur(config.blurAmount)
+            let regularWeight: Double = {
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *) {
+                    if config.nativeStyle == .clear {
+                        return blur <= 0.005 ? 0 : min(max(blur / 0.60, 0), 1)
+                    }
+                    return 0
+                }
+                #endif
+                return 0
+            }()
+            let frostWeight: Double = {
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *) {
+                    if config.nativeStyle == .clear {
+                        return blur <= 0.45 ? 0 : min(max((blur - 0.45) / 0.55, 0), 1) * 0.72
+                    }
+                    return blur <= 0.005 ? 0 : min(max(blur, 0), 1) * 0.78
+                }
+                #endif
+                return 0.65 + blur * 0.30
+            }()
 
-            ZStack(alignment: .top) {
-                previewWallpaper(scene: previewScene)
-                    .frame(width: stageSize.width, height: stageSize.height)
-                    .blur(radius: blurRadius)
-                    .frame(width: 268, height: 116, alignment: .top)
-                    .clipped()
-                Rectangle()
-                    .fill(Color.white.opacity(glassWashOpacity))
-                Rectangle()
-                    .fill(tintOverlayColor)
-                LinearGradient(
-                    stops: [
-                        .init(color: .black, location: 0.0),
-                        .init(color: .black, location: blackHold),
-                        .init(color: Color.black.opacity(floorOpacity), location: min(blackHold + 0.30, 0.92)),
-                        .init(color: Color.black.opacity(floorOpacity), location: 1.0)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                let tintColor = config.tintPreset.nsTintColor.map { Color(nsColor: $0) }
+                let basePrimary: Glass = config.nativeStyle == .regular ? .regular : .clear
+                let primaryGlass: Glass = tintColor.map { basePrimary.tint($0) } ?? basePrimary
+                let blendGlass: Glass = tintColor.map { Glass.regular.tint($0) } ?? .regular
+
+                ZStack(alignment: .top) {
+                    if regularWeight < 0.999 {
+                        Color.clear
+                            .glassEffect(primaryGlass.interactive(false), in: glassShape)
+                    }
+                    if regularWeight > 0.005 {
+                        Color.clear
+                            .glassEffect(blendGlass.interactive(false), in: glassShape)
+                            .opacity(regularWeight)
+                    }
+                    if frostWeight > 0.005 {
+                        glassShape
+                            .fill(.ultraThinMaterial)
+                            .opacity(frostWeight)
+                    }
+                }
+                .clipShape(glassShape)
+                .frame(width: bodyWidth, height: height + cornerRadius)
+                .offset(y: -cornerRadius)
+                .environment(\.colorScheme, resolvedScheme)
+                .allowsHitTesting(false)
+            } else {
+                legacyPreviewGlass(
+                    config: config,
+                    bodyWidth: bodyWidth,
+                    height: height,
+                    cornerRadius: cornerRadius,
+                    frostWeight: frostWeight
                 )
             }
+            #else
+            legacyPreviewGlass(
+                config: config,
+                bodyWidth: bodyWidth,
+                height: height,
+                cornerRadius: cornerRadius,
+                frostWeight: frostWeight
+            )
+            #endif
+        }
+    }
+
+    private func legacyPreviewGlass(
+        config: MixerGlassAppearanceConfig,
+        bodyWidth: CGFloat,
+        height: CGFloat,
+        cornerRadius: CGFloat,
+        frostWeight: Double
+    ) -> some View {
+        let tintColor = config.tintPreset.nsTintColor.map { Color(nsColor: $0) } ?? .clear
+        return RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(.ultraThinMaterial)
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(tintColor)
+            }
+            .opacity(max(frostWeight, 0.72))
+            .frame(width: bodyWidth, height: height + cornerRadius)
+            .offset(y: -cornerRadius)
+            .environment(\.colorScheme, config.appearanceMode.resolvedColorScheme())
+            .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private func liveNotchFeatherAndRim(
+        config: MixerGlassAppearanceConfig,
+        liquidActive: Bool,
+        width: CGFloat,
+        height: CGFloat
+    ) -> some View {
+        if liquidActive {
+            let feather = MixerLiquidGlassFeather.notchStops(
+                height: 240,
+                notchHeight: 38,
+                clarity: config.clarity,
+                darkTint: config.darkTint
+            )
+            let stops = feather.stops.map {
+                Gradient.Stop(color: Color.black.opacity($0.alpha), location: $0.location)
+            }
+            let usesNativeMacOS26Glass: Bool = {
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *) { return true }
+                #endif
+                return false
+            }()
+
+            NotchIslandShape()
+                .fill(LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom))
+                .frame(width: width, height: height)
+                .overlay {
+                    if !usesNativeMacOS26Glass || colorSchemeContrast == .increased {
+                        let rimAlpha = colorSchemeContrast == .increased
+                            ? MixerLiquidGlassTokens.highContrastBorderOpacity
+                            : MixerLiquidGlassTokens.fallbackBorderOpacity
+                        NotchIslandShape(inset: 0.5)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [.clear, .clear, .white.opacity(rimAlpha * 0.55), .white.opacity(rimAlpha)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.5
+                            )
+                    }
+                }
+                .allowsHitTesting(false)
+        } else {
+            let rimAlpha = (reduceTransparency || colorSchemeContrast == .increased)
+                ? MixerLiquidGlassTokens.highContrastBorderOpacity
+                : MixerLiquidGlassTokens.classicBorderOpacity
+            NotchIslandShape()
+                .fill(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black, location: 0.26),
+                            .init(color: Color(red: 0.047, green: 0.055, blue: 0.075), location: 0.44),
+                            .init(color: Color(red: 0.047, green: 0.055, blue: 0.075), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .frame(width: width, height: height)
+                .overlay {
+                    NotchIslandShape(inset: 0.5)
+                        .stroke(
+                            LinearGradient(
+                                colors: [.clear, .clear, .white.opacity(rimAlpha * 0.65), .white.opacity(rimAlpha)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.5
+                        )
+                }
+                .allowsHitTesting(false)
         }
     }
 
@@ -502,6 +654,7 @@ private struct LiquidGlassAppearanceStudioView: View {
                     Text("应用音量 · 液态玻璃预览")
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)
+                        .mixerGlassTextShadow()
                     RoundedRectangle(cornerRadius: 3)
                         .fill(Color.white.opacity(0.24))
                         .frame(width: 140, height: 5)
@@ -514,7 +667,9 @@ private struct LiquidGlassAppearanceStudioView: View {
                 Spacer()
                 Text("72%")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(.white.opacity(0.85))
+                    .mixerGlassTextShadow()
             }
             .padding(.horizontal, 26)
         }
@@ -552,7 +707,7 @@ private struct LiquidGlassAppearanceStudioView: View {
                 }
             }
         }
-        .pluginCard(padding: 14)
+        .pluginCard(cornerRadius: 20, padding: 10)
     }
 
     private func styleChoiceCard(
@@ -582,16 +737,17 @@ private struct LiquidGlassAppearanceStudioView: View {
             .padding(11)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(isSelected ? accent.opacity(0.18) : Color.white.opacity(0.05))
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(isSelected ? accent.opacity(0.55) : Color.white.opacity(0.09), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(isSelected ? accent.opacity(0.55) : Color.white.opacity(MixerLiquidGlassTokens.cardSubtleBorderOpacity), lineWidth: 0.5)
+                    .allowsHitTesting(false)
             }
-            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.appleTactile(scale: 0.985, hoverScale: 1.01))
     }
 
     private var appearanceAndTintCard: some View {
@@ -665,7 +821,7 @@ private struct LiquidGlassAppearanceStudioView: View {
             if registry.surfaceMaterial == .liquidGlass {
                 sliderRow(
                     title: "玻璃模糊度",
-                    leadingLabel: "清透 0%",
+                    leadingLabel: "原生清透 0%",
                     trailingLabel: "强模糊 100%",
                     valueText: "\(Int((registry.glassBlur * 100).rounded()))%",
                     value: Binding(get: { registry.glassBlur }, set: { registry.setGlassBlur($0) }),
@@ -712,6 +868,7 @@ private struct LiquidGlassAppearanceStudioView: View {
                 Spacer()
                 Text(valueText)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(accent)
             }
             HStack(spacing: 10) {
@@ -819,8 +976,7 @@ private struct SoftwareUpdateWorkspaceView: View {
 
             PluginActionPill(
                 title: "GitHub Releases",
-                color: .white.opacity(0.85),
-                fillOpacity: 0.10,
+                prominence: .secondary,
                 verticalPadding: 5
             ) {
                 updateManager.openReleasesPage()
@@ -847,7 +1003,7 @@ private struct SoftwareUpdateWorkspaceView: View {
                             .foregroundStyle(.white.opacity(0.56))
                     }
                     Spacer()
-                    PluginActionPill(title: "立即检查", color: accent, verticalPadding: 6) {
+                    PluginActionPill(title: "立即检查", prominence: .primary, verticalPadding: 6) {
                         updateManager.checkForUpdates(userInitiated: true)
                     }
                 }
@@ -860,7 +1016,7 @@ private struct SoftwareUpdateWorkspaceView: View {
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.88))
                     Spacer()
-                    PluginActionPill(title: "取消", color: .white.opacity(0.75), fillOpacity: 0.08, verticalPadding: 5) {
+                    PluginActionPill(title: "取消", prominence: .secondary, verticalPadding: 5) {
                         updateManager.cancelDownload()
                     }
                 }
@@ -910,7 +1066,7 @@ private struct SoftwareUpdateWorkspaceView: View {
                                 .foregroundStyle(.white.opacity(0.52))
                         }
                         Spacer()
-                        PluginActionPill(title: "取消下载", color: .white.opacity(0.82), fillOpacity: 0.08, verticalPadding: 5) {
+                        PluginActionPill(title: "取消下载", prominence: .secondary, verticalPadding: 5) {
                             updateManager.cancelDownload()
                         }
                     }
@@ -949,17 +1105,18 @@ private struct SoftwareUpdateWorkspaceView: View {
                             .foregroundStyle(.white.opacity(0.60))
                         }
                     }
-                    HStack(spacing: 8) {
-                        PluginActionPill(
-                            title: mode == .inPlaceReplace ? "立即重启并更新" : "在 Finder 中显示安装包",
-                            color: accent,
-                            fillOpacity: 0.24,
-                            verticalPadding: 6
-                        ) {
-                            updateManager.installPreparedUpdate()
-                        }
-                        PluginActionPill(title: "稍后再说", color: .white.opacity(0.78), fillOpacity: 0.08, verticalPadding: 6) {
-                            updateManager.cancelDownload()
+                    MixerGlassGroup(spacing: 10) {
+                        HStack(spacing: 10) {
+                            PluginActionPill(
+                                title: mode == .inPlaceReplace ? "立即重启并更新" : "在 Finder 中显示安装包",
+                                prominence: .primary,
+                                verticalPadding: 6
+                            ) {
+                                updateManager.installPreparedUpdate()
+                            }
+                            PluginActionPill(title: "稍后再说", prominence: .secondary, verticalPadding: 6) {
+                                updateManager.cancelDownload()
+                            }
                         }
                     }
                 }
@@ -987,19 +1144,21 @@ private struct SoftwareUpdateWorkspaceView: View {
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.76))
                         .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 8) {
-                        PluginActionPill(title: "重试", color: accent, verticalPadding: 5) {
-                            if release != nil {
-                                updateManager.downloadAndPrepareUpdate()
-                            } else {
-                                updateManager.checkForUpdates(userInitiated: true)
+                    MixerGlassGroup(spacing: 10) {
+                        HStack(spacing: 10) {
+                            PluginActionPill(title: "重试", prominence: .primary, verticalPadding: 5) {
+                                if release != nil {
+                                    updateManager.downloadAndPrepareUpdate()
+                                } else {
+                                    updateManager.checkForUpdates(userInitiated: true)
+                                }
                             }
-                        }
-                        PluginActionPill(title: "前往 GitHub 手动下载", color: .white.opacity(0.84), fillOpacity: 0.10, verticalPadding: 5) {
-                            if let release {
-                                updateManager.openRelease(release)
-                            } else {
-                                updateManager.openReleasesPage()
+                            PluginActionPill(title: "前往 GitHub 手动下载", prominence: .secondary, verticalPadding: 5) {
+                                if let release {
+                                    updateManager.openRelease(release)
+                                } else {
+                                    updateManager.openReleasesPage()
+                                }
                             }
                         }
                     }
@@ -1048,24 +1207,33 @@ private struct SoftwareUpdateWorkspaceView: View {
             }
             .frame(maxHeight: 160)
             .padding(10)
-            .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(
+                Color.black.opacity(MixerLiquidGlassTokens.insetCardFillOpacity),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
             .overlay {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                    .strokeBorder(
+                        Color.white.opacity(MixerLiquidGlassTokens.cardSubtleBorderOpacity),
+                        lineWidth: 0.5
+                    )
+                    .allowsHitTesting(false)
             }
 
-            HStack(spacing: 8) {
-                if release.preferredAsset != nil {
-                    PluginActionPill(title: "下载更新", color: accent, fillOpacity: 0.24, verticalPadding: 6) {
-                        updateManager.downloadAndPrepareUpdate()
+            MixerGlassGroup(spacing: 10) {
+                HStack(spacing: 10) {
+                    if release.preferredAsset != nil {
+                        PluginActionPill(title: "下载更新", prominence: .primary, verticalPadding: 6) {
+                            updateManager.downloadAndPrepareUpdate()
+                        }
                     }
-                }
-                PluginActionPill(title: "跳过此版本", color: .white.opacity(0.76), fillOpacity: 0.08, verticalPadding: 6) {
-                    updateManager.skipRelease(release)
-                }
-                Spacer()
-                PluginActionPill(title: "在 GitHub 查看", color: .white.opacity(0.82), fillOpacity: 0.08, verticalPadding: 6) {
-                    updateManager.openRelease(release)
+                    PluginActionPill(title: "跳过此版本", prominence: .secondary, verticalPadding: 6) {
+                        updateManager.skipRelease(release)
+                    }
+                    Spacer()
+                    PluginActionPill(title: "在 GitHub 查看", prominence: .secondary, verticalPadding: 6) {
+                        updateManager.openRelease(release)
+                    }
                 }
             }
         }

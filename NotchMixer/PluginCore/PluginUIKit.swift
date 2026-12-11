@@ -18,36 +18,60 @@ enum AppleMotion {
 }
 
 struct AppleTactileButtonStyle: ButtonStyle {
-    var pressedScale: CGFloat = 0.96
-    var hoverBrightness: Double = 0.05
+    var pressedScale: CGFloat = 0.985
+    var hoverScale: CGFloat = 1.01
+    var hoverBrightness: Double = 0.04
 
     func makeBody(configuration: Configuration) -> some View {
-        TactileBody(configuration: configuration, pressedScale: pressedScale, hoverBrightness: hoverBrightness)
+        TactileBody(
+            configuration: configuration,
+            pressedScale: pressedScale,
+            hoverScale: hoverScale,
+            hoverBrightness: hoverBrightness
+        )
     }
 
     private struct TactileBody: View {
         let configuration: Configuration
         let pressedScale: CGFloat
+        let hoverScale: CGFloat
         let hoverBrightness: Double
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.isEnabled) private var isEnabled
         @State private var isHovered = false
 
         var body: some View {
+            let targetScale: CGFloat = (reduceMotion || !isEnabled)
+                ? 1.0
+                : (configuration.isPressed ? pressedScale : (isHovered ? hoverScale : 1.0))
             configuration.label
                 .brightness(!reduceMotion && isEnabled && isHovered && !configuration.isPressed ? hoverBrightness : 0)
-                .opacity(configuration.isPressed && isEnabled ? 0.86 : 1.0)
-                .scaleEffect(reduceMotion || !isEnabled ? 1.0 : (configuration.isPressed ? pressedScale : 1.0))
-                .animation(AppleMotion.resolve(AppleMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
-                .animation(AppleMotion.resolve(AppleMotion.micro, reduceMotion: reduceMotion), value: isHovered)
+                .opacity(configuration.isPressed && isEnabled ? 0.88 : 1.0)
+                .scaleEffect(targetScale)
+                .animation(
+                    reduceMotion ? .easeOut(duration: 0.12) : .easeOut(duration: 0.09),
+                    value: configuration.isPressed
+                )
+                .animation(
+                    reduceMotion ? .easeOut(duration: 0.12) : .easeOut(duration: 0.14),
+                    value: isHovered
+                )
                 .onHover { isHovered = $0 }
         }
     }
 }
 
 extension ButtonStyle where Self == AppleTactileButtonStyle {
-    static func appleTactile(scale: CGFloat = 0.96, hoverBrightness: Double = 0.05) -> AppleTactileButtonStyle {
-        AppleTactileButtonStyle(pressedScale: scale, hoverBrightness: hoverBrightness)
+    static func appleTactile(
+        scale: CGFloat = 0.985,
+        hoverScale: CGFloat = 1.01,
+        hoverBrightness: Double = 0.04
+    ) -> AppleTactileButtonStyle {
+        AppleTactileButtonStyle(
+            pressedScale: scale,
+            hoverScale: hoverScale,
+            hoverBrightness: hoverBrightness
+        )
     }
 }
 
@@ -82,10 +106,10 @@ struct AppleRefreshIconButton: View {
                 }
             }
             .frame(width: size, height: size)
-            .mixerGlassControl(Circle(), fillOpacity: max(0.20, fillOpacity * 2.5))
+            .mixerGlassControl(Circle(), prominence: .secondary, interactive: !isRefreshing)
             .contentShape(Circle())
         }
-        .buttonStyle(.appleTactile(scale: 0.90))
+        .buttonStyle(.appleTactile(scale: 0.96, hoverScale: 1.04))
         .disabled(isRefreshing)
         .help(help)
         .accessibilityLabel(accessibilityLabel)
@@ -116,6 +140,63 @@ enum PluginPalette {
     static let sky = Color(red: 0.35, green: 0.72, blue: 0.98)
 }
 
+enum MixerLiquidGlassTokens {
+    static let insetCardFillOpacity: Double = 0.22
+    static let insetCardReducedTransparencyOpacity: Double = 0.40
+    static let insetCardClassicWhite: Double = 0.065
+
+    static let cardSubtleBorderOpacity: Double = 0.07
+    static let hairlineOpacity: Double = 0.07
+    static let classicBorderOpacity: Double = 0.12
+    static let fallbackBorderOpacity: Double = 0.24
+    static let highContrastBorderOpacity: Double = 0.30
+
+    static let segmentTrackFillOpacity: Double = 0.28
+    static let segmentTrackReducedTransparencyOpacity: Double = 0.44
+
+    static let primaryButtonTintRest: Double = 0.92
+    static let primaryButtonTintHover: Double = 0.98
+    static let primaryButtonTintPressed: Double = 0.80
+    static let primaryButtonTintDisabled: Double = 0.38
+
+    static let secondaryButtonTintRest: Double = 0.06
+    static let secondaryButtonTintHover: Double = 0.12
+    static let secondaryButtonTintPressed: Double = 0.18
+    static let secondaryButtonTintDisabled: Double = 0.03
+
+    static let onPrimaryGlassInk = Color(red: 15.0 / 255.0, green: 15.0 / 255.0, blue: 15.0 / 255.0)
+    static let onPrimaryGlassDisabledInk = Color(red: 66.0 / 255.0, green: 66.0 / 255.0, blue: 66.0 / 255.0)
+
+    static let darkTextShadowOpacity: Double = 0.32
+    static let lightTextShadowOpacity: Double = 0.45
+    static let textShadowRadius: CGFloat = 2
+    static let textShadowY: CGFloat = 0.5
+
+    static let groupSpacing: CGFloat = 10
+    static let compactGroupSpacing: CGFloat = 6
+}
+
+struct MixerGlassTextShadowModifier: ViewModifier {
+    @Environment(\.mixerLiquidGlassEnabled) private var liquidGlassEnabled
+    @Environment(\.mixerGlassColorScheme) private var glassColorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if liquidGlassEnabled && !reduceTransparency {
+            content.shadow(
+                color: glassColorScheme == .light
+                    ? Color.white.opacity(MixerLiquidGlassTokens.lightTextShadowOpacity)
+                    : Color.black.opacity(MixerLiquidGlassTokens.darkTextShadowOpacity),
+                radius: MixerLiquidGlassTokens.textShadowRadius,
+                x: 0,
+                y: MixerLiquidGlassTokens.textShadowY
+            )
+        } else {
+            content.shadow(color: .clear, radius: 0, x: 0, y: 0)
+        }
+    }
+}
+
 struct PluginCardModifier: ViewModifier {
     var cornerRadius: CGFloat = 14
     var fillOpacity: Double = 0.045
@@ -124,94 +205,211 @@ struct PluginCardModifier: ViewModifier {
 
     @Environment(\.mixerLiquidGlassEnabled) private var liquidGlassEnabled
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let liquidActive = liquidGlassEnabled && !reduceTransparency
-        let darkFillOpacity = liquidActive
-            ? min(max(0.36 + fillOpacity * 1.4, 0.38), 0.52)
-            : min(max(0.72 + fillOpacity * 0.8, 0.74), 0.86)
-        let topRimAlpha = max(strokeOpacity * 2.0, 0.18)
+        let darkFillOpacity = min(
+            max(MixerLiquidGlassTokens.insetCardFillOpacity + max(fillOpacity - 0.045, 0), 0.20),
+            0.26
+        )
+        let hairlineAlpha = colorSchemeContrast == .increased
+            ? MixerLiquidGlassTokens.highContrastBorderOpacity
+            : (liquidActive
+                ? max(strokeOpacity, MixerLiquidGlassTokens.cardSubtleBorderOpacity)
+                : (reduceTransparency ? MixerLiquidGlassTokens.highContrastBorderOpacity : MixerLiquidGlassTokens.classicBorderOpacity))
         content
             .padding(padding)
             .background {
-                ZStack {
-                    shape.fill(Color.black.opacity(darkFillOpacity))
-                    shape.fill(
-                        LinearGradient(
-                            colors: [.white.opacity(0.045), .white.opacity(0.010), .clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+                Group {
+                    if liquidActive {
+                        shape.fill(Color.black.opacity(darkFillOpacity))
+                    } else if reduceTransparency {
+                        shape.fill(Color.black.opacity(MixerLiquidGlassTokens.insetCardReducedTransparencyOpacity))
+                    } else {
+                        shape.fill(Color(white: MixerLiquidGlassTokens.insetCardClassicWhite, opacity: 0.92))
+                    }
                 }
                 .allowsHitTesting(false)
             }
             .overlay {
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            .white.opacity(topRimAlpha),
-                            .white.opacity(max(strokeOpacity, 0.05)),
-                            .white.opacity(max(strokeOpacity * 1.2, 0.09))
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.5
-                )
-                .allowsHitTesting(false)
+                shape.strokeBorder(Color.white.opacity(hairlineAlpha), lineWidth: 0.5)
+                    .allowsHitTesting(false)
             }
     }
 }
 
+enum MixerGlassControlProminence: Equatable, Sendable {
+    case secondary
+    case primary
+    case tinted(Color, opacity: Double, separatesTint: Bool = false)
+}
+
 struct MixerGlassControlSurface<S: InsettableShape>: ViewModifier {
     let shape: S
-    var fillOpacity: Double = 0.22
-    var accentTint: Color? = nil
+    var prominence: MixerGlassControlProminence = .secondary
+    var isInteractive: Bool = true
 
+    @State private var isHovered = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.mixerLiquidGlassEnabled) private var liquidGlassEnabled
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         let usesLiquidGlass = liquidGlassEnabled && !reduceTransparency
-        let tintBase = accentTint ?? .black
+        surfaceBody(content: content, usesLiquidGlass: usesLiquidGlass)
+            .onHover { hovering in
+                isHovered = isInteractive ? hovering : false
+            }
+    }
+
+    @ViewBuilder
+    private func surfaceBody(content: Content, usesLiquidGlass: Bool) -> some View {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *), usesLiquidGlass {
-            content
-                .background {
-                    shape
-                        .fill(tintBase.opacity(fillOpacity))
-                        .allowsHitTesting(false)
+            nativeGlassBody(content: content)
+                .overlay {
+                    if colorSchemeContrast == .increased {
+                        shape
+                            .strokeBorder(
+                                Color.white.opacity(MixerLiquidGlassTokens.highContrastBorderOpacity),
+                                lineWidth: 0.5
+                            )
+                            .allowsHitTesting(false)
+                    }
                 }
-                .glassEffect(.clear, in: shape)
+        } else if usesLiquidGlass {
+            legacyMaterialBody(content: content)
         } else {
-            fallbackBody(content: content, tintBase: tintBase)
+            solidFallbackBody(content: content)
         }
         #else
-        fallbackBody(content: content, tintBase: tintBase)
+        if usesLiquidGlass {
+            legacyMaterialBody(content: content)
+        } else {
+            solidFallbackBody(content: content)
+        }
         #endif
     }
 
-    private func fallbackBody(content: Content, tintBase: Color) -> some View {
-        content
+    #if compiler(>=6.2)
+    @available(macOS 26.0, *)
+    @ViewBuilder
+    private func nativeGlassBody(content: Content) -> some View {
+        switch prominence {
+        case .secondary:
+            let tintOpacity = isEnabled
+                ? (isHovered && isInteractive ? MixerLiquidGlassTokens.secondaryButtonTintHover : MixerLiquidGlassTokens.secondaryButtonTintRest)
+                : MixerLiquidGlassTokens.secondaryButtonTintDisabled
+            content
+                .glassEffect(.clear.tint(.white.opacity(tintOpacity)).interactive(isInteractive), in: shape)
+
+        case .primary:
+            let tintOpacity = isEnabled
+                ? (isHovered && isInteractive ? MixerLiquidGlassTokens.primaryButtonTintHover : MixerLiquidGlassTokens.primaryButtonTintRest)
+                : MixerLiquidGlassTokens.primaryButtonTintDisabled
+            let glowOpacity = isEnabled ? (isHovered && isInteractive ? 0.24 : 0.14) : 0
+            content
+                .glassEffect(.clear.tint(.white.opacity(tintOpacity)).interactive(isInteractive), in: shape)
+                .shadow(color: .white.opacity(glowOpacity), radius: 16, x: 0, y: 4)
+
+        case let .tinted(color, opacity, separatesTint):
+            if separatesTint {
+                let fillOpacity = isEnabled ? opacity : opacity * 0.55
+                content
+                    .background {
+                        shape.fill(color.opacity(fillOpacity)).allowsHitTesting(false)
+                    }
+                    .glassEffect(.clear.interactive(isInteractive), in: shape)
+            } else {
+                let tintOpacity = isEnabled
+                    ? (isHovered && isInteractive ? min(opacity + 0.08, 0.55) : opacity)
+                    : opacity * 0.45
+                content
+                    .glassEffect(.clear.tint(color.opacity(tintOpacity)).interactive(isInteractive), in: shape)
+            }
+        }
+    }
+    #endif
+
+    private func legacyMaterialBody(content: Content) -> some View {
+        let tintFill: Color = switch prominence {
+        case .secondary:
+            .white.opacity(isEnabled ? (isHovered && isInteractive ? 0.12 : 0.06) : 0.03)
+        case .primary:
+            .white.opacity(isEnabled ? (isHovered && isInteractive ? 0.94 : 0.88) : 0.38)
+        case let .tinted(color, opacity, _):
+            color.opacity(isEnabled ? opacity : opacity * 0.45)
+        }
+        let strokeOpacity = colorSchemeContrast == .increased
+            ? MixerLiquidGlassTokens.highContrastBorderOpacity
+            : MixerLiquidGlassTokens.fallbackBorderOpacity
+        return content
             .background {
-                shape
-                    .fill(tintBase.opacity(max(fillOpacity, 0.34)))
-                    .allowsHitTesting(false)
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(tintFill)
+                }
+                .allowsHitTesting(false)
             }
             .overlay {
-                shape
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [.white.opacity(0.24), .white.opacity(0.06), .white.opacity(0.14)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.5
-                    )
+                shape.strokeBorder(Color.white.opacity(strokeOpacity), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
+    }
+
+    private func solidFallbackBody(content: Content) -> some View {
+        let fill: Color = switch prominence {
+        case .secondary:
+            .white.opacity(isEnabled ? (isHovered && isInteractive ? 0.12 : 0.08) : 0.04)
+        case .primary:
+            .white.opacity(isEnabled ? (isHovered && isInteractive ? 0.98 : 0.94) : 0.45)
+        case let .tinted(color, opacity, _):
+            color.opacity(isEnabled ? max(opacity, 0.26) : 0.14)
+        }
+        let strokeOpacity = (reduceTransparency || colorSchemeContrast == .increased)
+            ? MixerLiquidGlassTokens.highContrastBorderOpacity
+            : MixerLiquidGlassTokens.classicBorderOpacity
+        return content
+            .background {
+                shape.fill(fill).allowsHitTesting(false)
+            }
+            .overlay {
+                shape.strokeBorder(Color.white.opacity(strokeOpacity), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+struct MixerGlassGroup<Content: View>: View {
+    var spacing: CGFloat
+    @ViewBuilder private let content: Content
+
+    @Environment(\.mixerLiquidGlassEnabled) private var liquidGlassEnabled
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    init(
+        spacing: CGFloat = MixerLiquidGlassTokens.groupSpacing,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), liquidGlassEnabled && !reduceTransparency {
+            GlassEffectContainer(spacing: spacing) {
+                content
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }
 
@@ -239,10 +437,28 @@ struct SoftEdgeScrollFade: ViewModifier {
 extension View {
     func mixerGlassControl<S: InsettableShape>(
         _ shape: S,
-        fillOpacity: Double = 0.22,
-        accentTint: Color? = nil
+        prominence: MixerGlassControlProminence = .secondary,
+        interactive: Bool = true
     ) -> some View {
-        modifier(MixerGlassControlSurface(shape: shape, fillOpacity: fillOpacity, accentTint: accentTint))
+        modifier(MixerGlassControlSurface(shape: shape, prominence: prominence, isInteractive: interactive))
+    }
+
+    func mixerGlassControl<S: InsettableShape>(
+        _ shape: S,
+        fillOpacity: Double,
+        accentTint: Color? = nil,
+        interactive: Bool = true
+    ) -> some View {
+        let resolved: MixerGlassControlProminence = if let accentTint {
+            .tinted(accentTint, opacity: fillOpacity)
+        } else {
+            .secondary
+        }
+        return modifier(MixerGlassControlSurface(shape: shape, prominence: resolved, isInteractive: interactive))
+    }
+
+    func mixerGlassTextShadow() -> some View {
+        modifier(MixerGlassTextShadowModifier())
     }
 
     func softEdgeScrollFade(top: CGFloat = 6, bottom: CGFloat = 12) -> some View {
@@ -265,13 +481,16 @@ extension View {
 }
 
 struct PluginHairline: View {
-    var opacity: Double = 0.08
+    var opacity: Double = MixerLiquidGlassTokens.hairlineOpacity
     var horizontalPadding: CGFloat = 0
 
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     var body: some View {
+        let effectiveOpacity = colorSchemeContrast == .increased ? max(opacity, 0.22) : opacity
         Rectangle()
-            .fill(Color.white.opacity(opacity))
-            .frame(height: 1)
+            .fill(Color.white.opacity(effectiveOpacity))
+            .frame(height: 0.5)
             .padding(.horizontal, horizontalPadding)
     }
 }
@@ -297,10 +516,17 @@ struct PluginPillBadge: View {
 }
 
 struct PluginActionPill: View {
+    enum Prominence: Equatable, Sendable {
+        case tinted
+        case secondary
+        case primary
+    }
+
     let title: String
     var systemImage: String? = nil
     var color: Color = PluginPalette.mint
-    var fillOpacity: Double = 0.14
+    var fillOpacity: Double = 0.18
+    var prominence: Prominence = .tinted
     var fontSize: CGFloat = 10.5
     var horizontalPadding: CGFloat = 10
     var verticalPadding: CGFloat = 5
@@ -308,6 +534,28 @@ struct PluginActionPill: View {
     let action: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var foregroundColor: Color {
+        switch prominence {
+        case .primary:
+            return isDisabled ? MixerLiquidGlassTokens.onPrimaryGlassDisabledInk : MixerLiquidGlassTokens.onPrimaryGlassInk
+        case .secondary:
+            return Color.white.opacity(isDisabled ? 0.40 : 0.88)
+        case .tinted:
+            return isDisabled ? Color.white.opacity(0.35) : color
+        }
+    }
+
+    private var resolvedGlassProminence: MixerGlassControlProminence {
+        switch prominence {
+        case .primary:
+            return .primary
+        case .secondary:
+            return .secondary
+        case .tinted:
+            return .tinted(color, opacity: fillOpacity)
+        }
+    }
 
     var body: some View {
         Button(action: action) {
@@ -321,33 +569,13 @@ struct PluginActionPill: View {
                     .lineLimit(1)
                     .contentTransition(.numericText())
             }
-            .foregroundStyle(isDisabled ? Color.white.opacity(0.35) : color)
+            .foregroundStyle(foregroundColor)
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, verticalPadding)
-            .background {
-                ZStack {
-                    Capsule().fill(Color.black.opacity(0.32))
-                    Capsule().fill((isDisabled ? Color.white : color).opacity(fillOpacity))
-                }
-            }
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                (isDisabled ? Color.white : color).opacity(isDisabled ? 0.12 : 0.34),
-                                .white.opacity(0.08)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.75
-                    )
-                    .allowsHitTesting(false)
-            }
+            .mixerGlassControl(Capsule(), prominence: resolvedGlassProminence, interactive: !isDisabled)
             .contentShape(Capsule())
         }
-        .buttonStyle(.appleTactile(scale: 0.96))
+        .buttonStyle(.appleTactile(scale: 0.985, hoverScale: 1.01))
         .animation(AppleMotion.resolve(AppleMotion.snappy, reduceMotion: reduceMotion), value: isDisabled)
         .disabled(isDisabled)
     }

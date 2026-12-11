@@ -48,6 +48,21 @@ enum MixerGlassAppearanceMode: String, CaseIterable, Sendable, Equatable {
             return NSAppearance(named: .darkAqua)
         }
     }
+
+    @MainActor
+    func resolvedColorScheme() -> ColorScheme {
+        switch self {
+        case .dark:
+            return .dark
+        case .light:
+            return .light
+        case .automatic:
+            if NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua {
+                return .light
+            }
+            return .dark
+        }
+    }
 }
 
 enum MixerGlassTintPreset: String, CaseIterable, Sendable, Equatable {
@@ -131,10 +146,69 @@ private struct MixerLiquidGlassEnabledKey: EnvironmentKey {
     static let defaultValue = true
 }
 
+private struct MixerGlassColorSchemeKey: EnvironmentKey {
+    static let defaultValue: ColorScheme = .dark
+}
+
 extension EnvironmentValues {
     var mixerLiquidGlassEnabled: Bool {
         get { self[MixerLiquidGlassEnabledKey.self] }
         set { self[MixerLiquidGlassEnabledKey.self] = newValue }
+    }
+
+    var mixerGlassColorScheme: ColorScheme {
+        get { self[MixerGlassColorSchemeKey.self] }
+        set { self[MixerGlassColorSchemeKey.self] = newValue }
+    }
+}
+
+enum MixerLiquidGlassFeather: Sendable {
+    struct Stop: Equatable, Sendable {
+        let location: Double
+        let alpha: Double
+    }
+
+    static func notchStops(
+        height: CGFloat,
+        notchHeight: CGFloat,
+        clarity: Double,
+        darkTint: Double,
+        glassAlpha: CGFloat = 1.0,
+        steps: Int = 24
+    ) -> (blackHoldLoc: CGFloat, clearStartLoc: CGFloat, stops: [Stop]) {
+        let clampedClarity = MixerGlassAppearanceConfig.clampClarity(clarity)
+        let floorOpacity = MixerGlassAppearanceConfig.clampDarkTint(darkTint)
+        let u = (0.80 - clampedClarity) / 0.60
+
+        let safeHeight = max(height, 1)
+        let effectiveNotchHeight = max(notchHeight, 32)
+        let minNotchHideLoc = min((effectiveNotchHeight + 4) / safeHeight, 0.44)
+        let preferredBlackHoldLoc = safeHeight >= 200
+            ? max((effectiveNotchHeight + 16) / safeHeight, 0.06 + pow(u, 1.35) * 0.44)
+            : minNotchHideLoc
+        let blackHoldLoc = min(max(preferredBlackHoldLoc, minNotchHideLoc), 0.56)
+        let targetClearLoc = safeHeight >= 200 ? (0.34 + u * 0.42) : 0.72
+        let clearStartLoc = min(max(targetClearLoc, blackHoldLoc + 0.18), 0.94)
+        let span = max(clearStartLoc - blackHoldLoc, 0.01)
+
+        let safeSteps = max(steps, 1)
+        let clampedGlassAlpha = Double(min(max(glassAlpha, 0), 1))
+        let exponent = 2.0 - u * 0.5
+
+        var stops: [Stop] = [Stop(location: 0.0, alpha: 1.0)]
+        stops.reserveCapacity(safeSteps + 3)
+        for i in 0...safeSteps {
+            let t = Double(i) / Double(safeSteps)
+            let location = Double(blackHoldLoc) + Double(span) * t
+            let smooth = t * t * (3.0 - 2.0 * t)
+            let weight = pow(1.0 - smooth, exponent)
+            let targetAlpha = floorOpacity + (1.0 - floorOpacity) * weight
+            let effectiveAlpha = 1.0 - (1.0 - targetAlpha) * clampedGlassAlpha
+            stops.append(Stop(location: location, alpha: effectiveAlpha))
+        }
+        let finalAlpha = 1.0 - (1.0 - floorOpacity) * clampedGlassAlpha
+        stops.append(Stop(location: 1.0, alpha: finalAlpha))
+        return (blackHoldLoc, clearStartLoc, stops)
     }
 }
 
@@ -456,18 +530,26 @@ final class ChromeOverlayNSView: NSView {
     private var lastSyncedNotchHeight: CGFloat = -1
     private var lastSyncedGlassConfig: MixerGlassAppearanceConfig?
     private var lastSyncedReduceTransparency: Bool?
+    private var lastSyncedIncreaseContrast: Bool?
     private var lastRimSize = CGSize.zero
     private var lastRimStyleWasNotch: Bool?
     private var lastNotchGlassAlpha: CGFloat = -1
     private var lastNotchLiquidActive: Bool?
+    private var lastNotchReduceTransparency: Bool?
+    private var lastNotchIncreaseContrast: Bool?
     private var lastNotchGradientConfig: MixerGlassAppearanceConfig?
     private var lastRoundedVisualKey: RoundedVisualKey?
     private var cachedRimPath = CGPath(rect: .zero, transform: nil)
+
+    var isRimVisibleForTesting: Bool { !rimGradientLayer.isHidden }
+    var rimLineWidthForTesting: CGFloat { rimMaskLayer.lineWidth }
 
     private struct RoundedVisualKey: Equatable {
         let strokeWhiteAlpha: CGFloat
         let fillColor: NSColor
         let liquidActive: Bool
+        let reduceTransparency: Bool
+        let increaseContrast: Bool
         let darkTint: Double
     }
 
@@ -516,18 +598,21 @@ final class ChromeOverlayNSView: NSView {
         needsLayerSync = true
         lastSyncedGlassConfig = nil
         lastSyncedReduceTransparency = nil
+        lastSyncedIncreaseContrast = nil
     }
 
     func syncLayers(for localBounds: CGRect) {
         installLayerTreeIfNeeded()
         let currentScale = resolvedBackingScale()
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         guard needsLayerSync
             || lastSyncedSize != localBounds.size
             || lastSyncedScale != currentScale
             || abs(lastSyncedNotchHeight - notchHeight) > 0.1
             || lastSyncedGlassConfig != glassConfig
-            || lastSyncedReduceTransparency != reduceTransparency else {
+            || lastSyncedReduceTransparency != reduceTransparency
+            || lastSyncedIncreaseContrast != increaseContrast else {
             return
         }
 
@@ -540,6 +625,7 @@ final class ChromeOverlayNSView: NSView {
         lastSyncedNotchHeight = notchHeight
         lastSyncedGlassConfig = glassConfig
         lastSyncedReduceTransparency = reduceTransparency
+        lastSyncedIncreaseContrast = increaseContrast
 
         if lastSyncedScale != currentScale {
             lastSyncedScale = currentScale
@@ -555,14 +641,19 @@ final class ChromeOverlayNSView: NSView {
 
         switch style {
         case .notch:
-            syncNotchChrome(localBounds: layerBounds, reduceTransparency: reduceTransparency)
+            syncNotchChrome(
+                localBounds: layerBounds,
+                reduceTransparency: reduceTransparency,
+                increaseContrast: increaseContrast
+            )
         case let .rounded(cornerRadius, strokeWhiteAlpha, fillColor):
             syncRoundedChrome(
                 localBounds: layerBounds,
                 cornerRadius: cornerRadius,
                 strokeWhiteAlpha: strokeWhiteAlpha,
                 fillColor: fillColor,
-                reduceTransparency: reduceTransparency
+                reduceTransparency: reduceTransparency,
+                increaseContrast: increaseContrast
             )
         }
     }
@@ -599,7 +690,7 @@ final class ChromeOverlayNSView: NSView {
 
         rimMaskLayer.fillColor = nil
         rimMaskLayer.strokeColor = NSColor.white.cgColor
-        rimMaskLayer.lineWidth = 1.0
+        rimMaskLayer.lineWidth = 0.5
         rimMaskLayer.lineJoin = .round
         rimMaskLayer.lineCap = .round
         rimMaskLayer.actions = Self.disabledLayerActions
@@ -632,13 +723,14 @@ final class ChromeOverlayNSView: NSView {
         rimMaskLayer.contentsScale = scale
     }
 
-    private func syncNotchChrome(localBounds: CGRect, reduceTransparency: Bool) {
+    private func syncNotchChrome(localBounds: CGRect, reduceTransparency: Bool, increaseContrast: Bool) {
         let glassAlpha = MixerChromeSilhouetteNSView.notchGlassAlpha(forHeight: localBounds.height, notchHeight: notchHeight)
         if glassAlpha <= 0.001 {
             compactBlackLayer.frame = localBounds
             compactBlackLayer.path = renderedPath
             compactBlackLayer.isHidden = false
             clippedContainerLayer.isHidden = true
+            rimGradientLayer.isHidden = true
             return
         }
 
@@ -649,59 +741,36 @@ final class ChromeOverlayNSView: NSView {
         bodyMaskLayer.path = renderedPath
 
         let liquidActive = glassConfig.usesLiquidGlass && !reduceTransparency
-        let clarity = MixerGlassAppearanceConfig.clampClarity(glassConfig.clarity)
-        let floorOpacity = MixerGlassAppearanceConfig.clampDarkTint(glassConfig.darkTint)
-        let u = (0.80 - clarity) / 0.60
-
-        let safeHeight = max(localBounds.height, 1)
-        let effectiveNotchHeight = max(notchHeight, 32)
-        let minNotchHideLoc = min((effectiveNotchHeight + 4) / safeHeight, 0.44)
-        let preferredBlackHoldLoc = safeHeight >= 200
-            ? max((effectiveNotchHeight + 16) / safeHeight, 0.06 + pow(u, 1.35) * 0.44)
-            : minNotchHideLoc
-        let blackHoldLoc = min(max(preferredBlackHoldLoc, minNotchHideLoc), 0.56)
-        let targetClearLoc = safeHeight >= 200 ? (0.34 + u * 0.42) : 0.72
-        let clearStartLoc = min(max(targetClearLoc, blackHoldLoc + 0.18), 0.94)
-        let span = max(clearStartLoc - blackHoldLoc, 0.01)
+        let usesNativeMacOS26Glass: Bool = {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) { return liquidActive }
+            #endif
+            return false
+        }()
+        let feather = MixerLiquidGlassFeather.notchStops(
+            height: localBounds.height,
+            notchHeight: notchHeight,
+            clarity: glassConfig.clarity,
+            darkTint: glassConfig.darkTint,
+            glassAlpha: glassAlpha
+        )
+        let blackHoldLoc = feather.blackHoldLoc
+        let clearStartLoc = feather.clearStartLoc
 
         bodyGradientLayer.frame = localBounds
-        let configChanged = lastNotchGradientConfig != glassConfig || lastNotchLiquidActive != liquidActive
+        let configChanged = lastNotchGradientConfig != glassConfig
+            || lastNotchLiquidActive != liquidActive
+            || lastNotchReduceTransparency != reduceTransparency
+            || lastNotchIncreaseContrast != increaseContrast
         let alphaChanged = abs(lastNotchGlassAlpha - glassAlpha) > 0.0001 || lastRimStyleWasNotch != true || configChanged
 
         if liquidActive {
-            let steps = 24
-            var locations: [NSNumber] = [0 as NSNumber]
-            locations.reserveCapacity(steps + 3)
-            for i in 0...steps {
-                let t = Double(i) / Double(steps)
-                locations.append(NSNumber(value: Double(blackHoldLoc) + Double(span) * t))
-            }
-            locations.append(1.0 as NSNumber)
-            bodyGradientLayer.locations = locations
+            bodyGradientLayer.locations = feather.stops.map { NSNumber(value: $0.location) }
 
             if alphaChanged {
-                let exponent = 2.0 - u * 0.5
-                var colors: [CGColor] = [NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 1.0).cgColor]
-                colors.reserveCapacity(steps + 3)
-                for i in 0...steps {
-                    let t = Double(i) / Double(steps)
-                    let smooth = t * t * (3.0 - 2.0 * t)
-                    let weight = pow(1.0 - smooth, exponent)
-                    let targetAlpha = floorOpacity + (1.0 - floorOpacity) * weight
-                    let effectiveAlpha = 1.0 - (1.0 - targetAlpha) * Double(glassAlpha)
-                    colors.append(NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: effectiveAlpha).cgColor)
+                bodyGradientLayer.colors = feather.stops.map {
+                    NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: $0.alpha).cgColor
                 }
-                let finalAlpha = 1.0 - (1.0 - floorOpacity) * Double(glassAlpha)
-                colors.append(NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: finalAlpha).cgColor)
-                bodyGradientLayer.colors = colors
-
-                rimGradientLayer.colors = [
-                    NSColor(calibratedWhite: 1, alpha: 0).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: 0).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: 0.08 * glassAlpha).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: 0.16 * glassAlpha).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: 0.26 * glassAlpha).cgColor
-                ]
             }
         } else {
             bodyGradientLayer.locations = [
@@ -723,43 +792,71 @@ final class ChromeOverlayNSView: NSView {
                     bodyColor,
                     bodyColor
                 ]
-                rimGradientLayer.colors = [
-                    NSColor(calibratedWhite: 1, alpha: 0).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: 0).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: 0.08 * glassAlpha).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: 0.14 * glassAlpha).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: 0.16 * glassAlpha).cgColor
-                ]
             }
+        }
+
+        if usesNativeMacOS26Glass && !increaseContrast {
+            rimGradientLayer.isHidden = true
+        } else {
+            if alphaChanged {
+                rimMaskLayer.lineWidth = 0.5
+                if usesNativeMacOS26Glass && increaseContrast {
+                    rimGradientLayer.colors = [
+                        NSColor(calibratedWhite: 1, alpha: 0).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: 0).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: 0.18 * glassAlpha).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: 0.30 * glassAlpha).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: 0.30 * glassAlpha).cgColor
+                    ]
+                } else if liquidActive {
+                    let fallbackRimAlpha: CGFloat = increaseContrast ? 0.30 : 0.24
+                    rimGradientLayer.colors = [
+                        NSColor(calibratedWhite: 1, alpha: 0).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: 0).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: fallbackRimAlpha * 0.55 * glassAlpha).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: fallbackRimAlpha * glassAlpha).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: fallbackRimAlpha * glassAlpha).cgColor
+                    ]
+                } else {
+                    let solidRimAlpha: CGFloat = (reduceTransparency || increaseContrast) ? 0.30 : 0.12
+                    rimGradientLayer.colors = [
+                        NSColor(calibratedWhite: 1, alpha: 0).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: 0).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: solidRimAlpha * 0.65 * glassAlpha).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: solidRimAlpha * glassAlpha).cgColor,
+                        NSColor(calibratedWhite: 1, alpha: solidRimAlpha * glassAlpha).cgColor
+                    ]
+                }
+            }
+
+            let rimFadeStart = min(max(blackHoldLoc, 0.08), 0.50)
+            let rimMidLoc = min(max(clearStartLoc, rimFadeStart + 0.08), 0.78)
+            let rimLowerLoc = min(max(0.84, rimMidLoc + 0.04), 0.95)
+            if lastRimSize != localBounds.size || lastRimStyleWasNotch != true {
+                lastRimSize = localBounds.size
+                lastRimStyleWasNotch = true
+                cachedRimPath = NotchIslandShape(inset: 0.5).path(in: localBounds).cgPath
+            }
+            rimGradientLayer.frame = localBounds
+            rimGradientLayer.locations = [
+                0 as NSNumber,
+                NSNumber(value: Double(rimFadeStart)),
+                NSNumber(value: Double(rimMidLoc)),
+                NSNumber(value: Double(rimLowerLoc)),
+                1.0 as NSNumber
+            ]
+            rimMaskLayer.frame = localBounds
+            rimMaskLayer.path = cachedRimPath
+            rimGradientLayer.isHidden = false
         }
 
         if alphaChanged {
             lastNotchGlassAlpha = glassAlpha
             lastNotchLiquidActive = liquidActive
+            lastNotchReduceTransparency = reduceTransparency
+            lastNotchIncreaseContrast = increaseContrast
             lastNotchGradientConfig = glassConfig
         }
-
-        // Specular Liquid Glass perimeter rim, completely invisible across the top bezel
-        // and notch-hiding black zone so crisp edge lensing emerges only over clear glass.
-        let rimFadeStart = min(max(blackHoldLoc, 0.08), 0.50)
-        let rimMidLoc = min(max(clearStartLoc, rimFadeStart + 0.08), 0.78)
-        let rimLowerLoc = min(max(0.84, rimMidLoc + 0.04), 0.95)
-        if lastRimSize != localBounds.size || lastRimStyleWasNotch != true {
-            lastRimSize = localBounds.size
-            lastRimStyleWasNotch = true
-            cachedRimPath = NotchIslandShape(inset: 0.5).path(in: localBounds).cgPath
-        }
-        rimGradientLayer.frame = localBounds
-        rimGradientLayer.locations = [
-            0 as NSNumber,
-            NSNumber(value: Double(rimFadeStart)),
-            NSNumber(value: Double(rimMidLoc)),
-            NSNumber(value: Double(rimLowerLoc)),
-            1.0 as NSNumber
-        ]
-        rimMaskLayer.frame = localBounds
-        rimMaskLayer.path = cachedRimPath
-        rimGradientLayer.isHidden = false
     }
 
     private func syncRoundedChrome(
@@ -767,7 +864,8 @@ final class ChromeOverlayNSView: NSView {
         cornerRadius: CGFloat,
         strokeWhiteAlpha: CGFloat,
         fillColor: NSColor,
-        reduceTransparency: Bool
+        reduceTransparency: Bool,
+        increaseContrast: Bool
     ) {
         compactBlackLayer.isHidden = true
         clippedContainerLayer.isHidden = false
@@ -776,28 +874,38 @@ final class ChromeOverlayNSView: NSView {
         bodyMaskLayer.path = renderedPath
 
         let liquidActive = glassConfig.usesLiquidGlass && !reduceTransparency
+        let usesNativeMacOS26Glass: Bool = {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) { return liquidActive }
+            #endif
+            return false
+        }()
         let darkTint = MixerGlassAppearanceConfig.clampDarkTint(glassConfig.darkTint)
         let visualKey = RoundedVisualKey(
             strokeWhiteAlpha: strokeWhiteAlpha,
             fillColor: fillColor,
             liquidActive: liquidActive,
+            reduceTransparency: reduceTransparency,
+            increaseContrast: increaseContrast,
             darkTint: darkTint
         )
         if lastRoundedVisualKey != visualKey || lastRimStyleWasNotch != false {
             lastRoundedVisualKey = visualKey
             lastNotchGlassAlpha = -1
+            rimMaskLayer.lineWidth = 0.5
             if !liquidActive {
                 bodyGradientLayer.colors = [
                     fillColor.withAlphaComponent(0.96).cgColor,
                     fillColor.withAlphaComponent(0.96).cgColor
                 ]
                 bodyGradientLayer.locations = [0 as NSNumber, 1 as NSNumber]
+                let rimAlpha: CGFloat = (reduceTransparency || increaseContrast) ? 0.30 : max(strokeWhiteAlpha, 0.12)
                 rimGradientLayer.colors = [
-                    NSColor(calibratedWhite: 1, alpha: max(strokeWhiteAlpha, 0.16)).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: max(strokeWhiteAlpha, 0.10)).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: max(strokeWhiteAlpha, 0.14)).cgColor
+                    NSColor(calibratedWhite: 1, alpha: rimAlpha).cgColor,
+                    NSColor(calibratedWhite: 1, alpha: rimAlpha * 0.85).cgColor,
+                    NSColor(calibratedWhite: 1, alpha: rimAlpha).cgColor
                 ]
-            } else if #available(macOS 26.0, *) {
+            } else if usesNativeMacOS26Glass {
                 let topWash = min(0.45, darkTint + 0.04)
                 bodyGradientLayer.colors = [
                     fillColor.withAlphaComponent(topWash).cgColor,
@@ -806,9 +914,9 @@ final class ChromeOverlayNSView: NSView {
                 ]
                 bodyGradientLayer.locations = [0 as NSNumber, 0.40 as NSNumber, 1.0 as NSNumber]
                 rimGradientLayer.colors = [
-                    NSColor(calibratedWhite: 1, alpha: max(strokeWhiteAlpha, 0.28)).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: max(strokeWhiteAlpha, 0.12)).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: max(strokeWhiteAlpha, 0.26)).cgColor
+                    NSColor(calibratedWhite: 1, alpha: 0.30).cgColor,
+                    NSColor(calibratedWhite: 1, alpha: 0.30).cgColor,
+                    NSColor(calibratedWhite: 1, alpha: 0.30).cgColor
                 ]
             } else {
                 bodyGradientLayer.colors = [
@@ -816,15 +924,21 @@ final class ChromeOverlayNSView: NSView {
                     fillColor.withAlphaComponent(0.26).cgColor
                 ]
                 bodyGradientLayer.locations = [0 as NSNumber, 1 as NSNumber]
+                let rimAlpha: CGFloat = increaseContrast ? 0.30 : max(strokeWhiteAlpha, 0.24)
                 rimGradientLayer.colors = [
-                    NSColor(calibratedWhite: 1, alpha: max(strokeWhiteAlpha, 0.30)).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: max(strokeWhiteAlpha, 0.14)).cgColor,
-                    NSColor(calibratedWhite: 1, alpha: max(strokeWhiteAlpha, 0.28)).cgColor
+                    NSColor(calibratedWhite: 1, alpha: rimAlpha).cgColor,
+                    NSColor(calibratedWhite: 1, alpha: rimAlpha * 0.55).cgColor,
+                    NSColor(calibratedWhite: 1, alpha: rimAlpha).cgColor
                 ]
             }
             rimGradientLayer.locations = [0 as NSNumber, 0.5 as NSNumber, 1 as NSNumber]
         }
         bodyGradientLayer.frame = localBounds
+
+        if usesNativeMacOS26Glass && !increaseContrast {
+            rimGradientLayer.isHidden = true
+            return
+        }
 
         if lastRimSize != localBounds.size || lastRimStyleWasNotch != false {
             lastRimSize = localBounds.size
@@ -908,9 +1022,18 @@ class MixerChromeSilhouetteNSView: NSView {
         return frostBackdropView.alphaValue
     }
 
+    var isDecorativeRimHiddenForTesting: Bool {
+        !overlayView.isRimVisibleForTesting
+    }
+
+    var decorativeRimLineWidthForTesting: CGFloat {
+        overlayView.rimLineWidthForTesting
+    }
+
     func refreshAppearance() {
         overlayView.invalidateAppearance()
         lastSyncedBounds = .null
+        lastBackdropCornerRadius = -1
         syncForCurrentBounds()
     }
 
@@ -948,6 +1071,7 @@ class MixerChromeSilhouetteNSView: NSView {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
         lastSyncedBounds = .null
+        lastBackdropCornerRadius = -1
         syncForCurrentBounds()
     }
 
@@ -958,6 +1082,10 @@ class MixerChromeSilhouetteNSView: NSView {
             glass.style = nativeStyle == .regular ? .regular : .clear
             glass.tintColor = nil
             glass.appearance = NSAppearance(named: .darkAqua)
+            glass.wantsLayer = true
+            glass.clipsToBounds = true
+            glass.layer?.cornerCurve = .continuous
+            glass.layer?.masksToBounds = true
             return glass
         }
         #endif
@@ -971,6 +1099,10 @@ class MixerChromeSilhouetteNSView: NSView {
             glass.style = .regular
             glass.tintColor = nil
             glass.appearance = NSAppearance(named: .darkAqua)
+            glass.wantsLayer = true
+            glass.clipsToBounds = true
+            glass.layer?.cornerCurve = .continuous
+            glass.layer?.masksToBounds = true
             glass.isHidden = true
             glass.alphaValue = 0
             return glass
@@ -978,6 +1110,18 @@ class MixerChromeSilhouetteNSView: NSView {
         #endif
         return nil
     }
+
+    #if compiler(>=6.2)
+    @available(macOS 26.0, *)
+    private static func applyGlassClip(_ glass: NSGlassEffectView, radius: CGFloat) {
+        glass.cornerRadius = radius
+        glass.wantsLayer = true
+        glass.clipsToBounds = true
+        glass.layer?.cornerRadius = radius
+        glass.layer?.cornerCurve = .continuous
+        glass.layer?.masksToBounds = true
+    }
+    #endif
 
     private static func makeFrostBackdropView() -> NSVisualEffectView {
         let vfx = NSVisualEffectView()
@@ -1066,7 +1210,7 @@ class MixerChromeSilhouetteNSView: NSView {
         if let regularBlurGlassView, regularBlurGlassView.frame != targetBackdropFrame {
             regularBlurGlassView.frame = targetBackdropFrame
         }
-        if lastBackdropCornerRadius != targetRadius {
+        if lastBackdropCornerRadius != targetRadius || backdropNeedsClipSync(targetRadius) {
             lastBackdropCornerRadius = targetRadius
             applyBackdropCornerRadius(targetRadius)
         }
@@ -1082,11 +1226,6 @@ class MixerChromeSilhouetteNSView: NSView {
                 frostBackdropView.alphaValue = 0
             }
         } else {
-            if abs(backdropView.alphaValue - targetAlpha) > 0.0005 {
-                backdropView.alphaValue = targetAlpha
-            }
-            if backdropView.isHidden { backdropView.isHidden = false }
-
             let blur = MixerGlassAppearanceConfig.clampBlur(glassConfig.blurAmount)
             var regularWeight: CGFloat = 0
             var frostWeight: CGFloat = 0
@@ -1100,6 +1239,12 @@ class MixerChromeSilhouetteNSView: NSView {
                 }
             }
 
+            let targetPrimaryAlpha = regularWeight >= 0.999 ? 0 : targetAlpha
+            if abs(backdropView.alphaValue - targetPrimaryAlpha) > 0.0005 {
+                backdropView.alphaValue = targetPrimaryAlpha
+            }
+            if backdropView.isHidden { backdropView.isHidden = false }
+
             let targetRegularAlpha = regularWeight * targetAlpha
             if targetRegularAlpha > 0.005 {
                 if regularBlurGlassView == nil, let created = Self.makeRegularBlendGlassView() {
@@ -1108,7 +1253,7 @@ class MixerChromeSilhouetteNSView: NSView {
                     #if compiler(>=6.2)
                     if #available(macOS 26.0, *), let blend = created as? NSGlassEffectView {
                         blend.tintColor = glassConfig.tintPreset.nsTintColor
-                        blend.cornerRadius = targetRadius
+                        Self.applyGlassClip(blend, radius: targetRadius)
                     }
                     #endif
                     addSubview(created, positioned: .above, relativeTo: backdropView)
@@ -1119,8 +1264,12 @@ class MixerChromeSilhouetteNSView: NSView {
                         regularBlurGlassView.frame = targetBackdropFrame
                     }
                     #if compiler(>=6.2)
-                    if #available(macOS 26.0, *), let blend = regularBlurGlassView as? NSGlassEffectView, blend.cornerRadius != targetRadius {
-                        blend.cornerRadius = targetRadius
+                    if #available(macOS 26.0, *),
+                       let blend = regularBlurGlassView as? NSGlassEffectView,
+                       blend.cornerRadius != targetRadius
+                        || blend.layer?.cornerRadius != targetRadius
+                        || blend.layer?.masksToBounds != true {
+                        Self.applyGlassClip(blend, radius: targetRadius)
                     }
                     #endif
                     if abs(regularBlurGlassView.alphaValue - targetRegularAlpha) > 0.0005 {
@@ -1216,19 +1365,45 @@ class MixerChromeSilhouetteNSView: NSView {
         frostView.maskImage = maskImage
     }
 
+    private func backdropNeedsClipSync(_ radius: CGFloat) -> Bool {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let glass = backdropView as? NSGlassEffectView {
+            if !glass.clipsToBounds
+                || glass.layer?.masksToBounds != true
+                || glass.layer?.cornerCurve != .continuous
+                || abs((glass.layer?.cornerRadius ?? -1) - radius) > 0.01 {
+                return true
+            }
+            if let blend = regularBlurGlassView as? NSGlassEffectView,
+               !blend.clipsToBounds
+                || blend.layer?.masksToBounds != true
+                || blend.layer?.cornerCurve != .continuous
+                || abs((blend.layer?.cornerRadius ?? -1) - radius) > 0.01 {
+                return true
+            }
+            return false
+        }
+        #endif
+        return backdropView.layer?.masksToBounds != true
+            || backdropView.layer?.cornerCurve != .continuous
+            || abs((backdropView.layer?.cornerRadius ?? -1) - radius) > 0.01
+    }
+
     private func applyBackdropCornerRadius(_ radius: CGFloat) {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             if let glass = backdropView as? NSGlassEffectView {
-                glass.cornerRadius = radius
+                Self.applyGlassClip(glass, radius: radius)
             }
             if let blendGlass = regularBlurGlassView as? NSGlassEffectView {
-                blendGlass.cornerRadius = radius
+                Self.applyGlassClip(blendGlass, radius: radius)
             }
             return
         }
         #endif
         backdropView.layer?.cornerRadius = radius
+        backdropView.layer?.cornerCurve = .continuous
+        backdropView.layer?.masksToBounds = true
     }
 
     var renderedPathBounds: CGRect { renderedPath.boundingBoxOfPath }

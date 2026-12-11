@@ -891,6 +891,23 @@ final class PluginCoreTests: XCTestCase {
         XCTAssertEqual(controller.destinationForTesting, .appearance)
         XCTAssertTrue(model.pluginRegistry.isSurfaceActive(.desktopWindow))
 
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            XCTAssertTrue(controller.isAmbientAuroraVisibleForTesting)
+
+            model.pluginRegistry.setGlassAppearanceMode(.light)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            XCTAssertFalse(controller.isAmbientAuroraVisibleForTesting)
+
+            model.pluginRegistry.setGlassAppearanceMode(.dark)
+            model.pluginRegistry.setSurfaceMaterial(.classic)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            XCTAssertFalse(controller.isAmbientAuroraVisibleForTesting)
+
+            model.pluginRegistry.resetGlassAppearanceToDefaults()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            XCTAssertTrue(controller.isAmbientAuroraVisibleForTesting)
+        }
+
         controller.show(destination: .plugin(AICodingPlugin.pluginID))
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(controller.destinationForTesting, .plugin(AICodingPlugin.pluginID))
@@ -981,6 +998,74 @@ final class PluginCoreTests: XCTestCase {
         XCTAssertNil(SystemMediaNowPlayingProvider.parseTrackTitleAndArtist("00:21 / 05:01", appDisplayName: "QQ音乐"))
         XCTAssertNil(SystemMediaNowPlayingProvider.parseTrackTitleAndArtist("VIP", appDisplayName: "QQ音乐"))
         XCTAssertNil(SystemMediaNowPlayingProvider.parseTrackTitleAndArtist("SQ", appDisplayName: "QQ音乐"))
+    }
+
+    func testMixerGlassGroupAndInteractiveButtonsPreserveHitTesting() throws {
+        var primaryClicks = 0
+        var secondaryClicks = 0
+        let rootView = MixerGlassGroup(spacing: 10) {
+            HStack(spacing: 10) {
+                PluginActionPill(
+                    title: "主要操作",
+                    prominence: .primary,
+                    horizontalPadding: 14,
+                    verticalPadding: 8
+                ) {
+                    primaryClicks += 1
+                }
+                .frame(width: 110, height: 34)
+
+                PluginActionPill(
+                    title: "次要操作",
+                    prominence: .secondary,
+                    horizontalPadding: 14,
+                    verticalPadding: 8
+                ) {
+                    secondaryClicks += 1
+                }
+                .frame(width: 110, height: 34)
+            }
+        }
+        .frame(width: 260, height: 60)
+        .environment(\.colorScheme, .dark)
+        .environment(\.mixerGlassColorScheme, .dark)
+        .environment(\.mixerLiquidGlassEnabled, !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+
+        let host = MixerSurfaceHostingView(rootView: rootView)
+        let window = NSWindow(
+            contentRect: CGRect(origin: .zero, size: CGSize(width: 260, height: 60)),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        host.frame = CGRect(origin: .zero, size: CGSize(width: 260, height: 60))
+        host.layoutSubtreeIfNeeded()
+        window.display()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+
+        let leftHit = host.hitTest(CGPoint(x: 70, y: 30))
+        let rightHit = host.hitTest(CGPoint(x: 190, y: 30))
+        XCTAssertNotNil(leftHit)
+        XCTAssertNotNil(rightHit)
+
+        if let children = host.accessibilityChildren() {
+            let pressable = children.compactMap { $0 as? NSAccessibilityElement }.filter {
+                ($0.accessibilityLabel() ?? "").contains("主要操作")
+                    || ($0.accessibilityLabel() ?? "").contains("次要操作")
+            }
+            for element in pressable {
+                _ = element.accessibilityPerformPress()
+            }
+            if pressable.count == 2 {
+                XCTAssertEqual(primaryClicks, 1)
+                XCTAssertEqual(secondaryClicks, 1)
+            }
+        }
     }
 }
 

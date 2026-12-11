@@ -2022,12 +2022,32 @@ final class MotionEngineOptimizationTests: XCTestCase {
             XCTAssertEqual(notchGlass.appearance?.name, .darkAqua)
             XCTAssertLessThan(notchGlass.frame.minY, 0, "Notch NSGlassEffectView must overshoot top bezel to hide top corner curvature")
             XCTAssertFalse(notchGlass.isHidden)
+            XCTAssertTrue(notchGlass.clipsToBounds)
+            XCTAssertEqual(notchGlass.layer?.masksToBounds, true)
+            XCTAssertEqual(notchGlass.layer?.cornerCurve, .continuous)
+            XCTAssertEqual(notchGlass.layer?.cornerRadius ?? -1, notchGlass.cornerRadius, accuracy: 0.01)
 
             let menuGlass = try XCTUnwrap(menuChrome.subviews.compactMap { $0 as? NSGlassEffectView }.first)
             XCTAssertEqual(menuGlass.style, .clear)
             XCTAssertNil(menuGlass.tintColor)
             XCTAssertEqual(menuGlass.appearance?.name, .darkAqua)
             XCTAssertFalse(menuGlass.isHidden)
+            XCTAssertTrue(menuGlass.clipsToBounds)
+            XCTAssertEqual(menuGlass.layer?.masksToBounds, true)
+            XCTAssertEqual(menuGlass.layer?.cornerCurve, .continuous)
+            XCTAssertEqual(menuGlass.layer?.cornerRadius ?? -1, menuGlass.cornerRadius, accuracy: 0.01)
+
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+                && !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+                XCTAssertTrue(
+                    notchChrome.isDecorativeRimHiddenForTesting,
+                    "Native macOS 26+ Liquid Glass shell must not draw a painted white border over system refraction"
+                )
+                XCTAssertTrue(
+                    menuChrome.isDecorativeRimHiddenForTesting,
+                    "Native macOS 26+ rounded glass shell must not draw a painted white border over system refraction"
+                )
+            }
 
             notchChrome.glassConfig = MixerGlassAppearanceConfig(
                 usesLiquidGlass: true,
@@ -2042,6 +2062,13 @@ final class MotionEngineOptimizationTests: XCTestCase {
             notchWindow.display()
             XCTAssertGreaterThan(notchChrome.regularBlendGlassAlphaForTesting, 0.50)
             XCTAssertEqual(notchChrome.frostBackdropAlphaForTesting, 0, accuracy: 0.001)
+            let glassViews = notchChrome.subviews.compactMap { $0 as? NSGlassEffectView }
+            XCTAssertEqual(glassViews.count, 2)
+            let blendGlass = try XCTUnwrap(glassViews.last)
+            XCTAssertTrue(blendGlass.clipsToBounds)
+            XCTAssertEqual(blendGlass.layer?.masksToBounds, true)
+            XCTAssertEqual(blendGlass.layer?.cornerCurve, .continuous)
+            XCTAssertEqual(blendGlass.layer?.cornerRadius ?? -1, blendGlass.cornerRadius, accuracy: 0.01)
 
             notchChrome.glassConfig = MixerGlassAppearanceConfig(
                 usesLiquidGlass: true,
@@ -2087,6 +2114,8 @@ final class MotionEngineOptimizationTests: XCTestCase {
             notchChrome.layoutSubtreeIfNeeded()
             notchWindow.display()
             XCTAssertTrue(notchGlass.isHidden, "Classic solid mode must hide NSGlassEffectView backdrop")
+            XCTAssertFalse(notchChrome.isDecorativeRimHiddenForTesting, "Classic solid mode should show 0.5pt hairline rim")
+            XCTAssertEqual(notchChrome.decorativeRimLineWidthForTesting, 0.5, accuracy: 0.01)
             XCTAssertEqual(notchWindow.appearance?.name, .darkAqua)
             let classicOverlayRep = try XCTUnwrap(overlay.bitmapImageRepForCachingDisplay(in: overlay.bounds))
             overlay.cacheDisplay(in: overlay.bounds, to: classicOverlayRep)
@@ -2256,5 +2285,35 @@ final class MotionEngineOptimizationTests: XCTestCase {
         XCTAssertFalse(controller.isMorphing)
         XCTAssertNil(controller.targetContentSizeForTesting)
         XCTAssertEqual(controller.panel.frame.width, PluginPanelLayoutSpec.wideWidth)
+    }
+
+    func testLiquidGlassFeatherStopsAreMonotonicAndBounded() {
+        for clarity in [0.20, 0.45, 0.62, 0.80] {
+            for darkTint in [0.0, 0.18, 0.45] {
+                let result = MixerLiquidGlassFeather.notchStops(
+                    height: 420,
+                    notchHeight: 38,
+                    clarity: clarity,
+                    darkTint: darkTint
+                )
+                XCTAssertLessThan(result.blackHoldLoc, result.clearStartLoc)
+                XCTAssertEqual(result.stops.count, 27)
+                XCTAssertEqual(result.stops.first?.location ?? -1, 0.0, accuracy: 0.0001)
+                XCTAssertEqual(result.stops.first?.alpha ?? -1, 1.0, accuracy: 0.0001)
+                XCTAssertEqual(result.stops.last?.location ?? -1, 1.0, accuracy: 0.0001)
+                XCTAssertEqual(result.stops.last?.alpha ?? -1, darkTint, accuracy: 0.0001)
+
+                var previousLocation = -0.01
+                var previousAlpha = 1.01
+                for stop in result.stops {
+                    XCTAssertTrue(stop.location.isFinite)
+                    XCTAssertTrue(stop.alpha.isFinite)
+                    XCTAssertGreaterThanOrEqual(stop.location, previousLocation - 0.00001)
+                    XCTAssertLessThanOrEqual(stop.alpha, previousAlpha + 0.00001)
+                    previousLocation = stop.location
+                    previousAlpha = stop.alpha
+                }
+            }
+        }
     }
 }

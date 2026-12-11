@@ -32,6 +32,11 @@ final class ControlCenterBackdropNSView: NSView {
     private var regularBlurGlassView: NSView?
     private var frostBackdropView: NSVisualEffectView?
     private let scrimOverlayView = NonInteractiveScrimNSView()
+    private let ambientAuroraView = AmbientAuroraOverlayNSView()
+
+    var isAmbientAuroraVisibleForTesting: Bool {
+        !ambientAuroraView.isHidden
+    }
 
     var glassConfig = MixerGlassAppearanceConfig() {
         didSet {
@@ -51,7 +56,7 @@ final class ControlCenterBackdropNSView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.isOpaque = false
 
-        for subview in [primaryGlassView, scrimOverlayView] {
+        for subview in [primaryGlassView, scrimOverlayView, ambientAuroraView] {
             subview.autoresizingMask = [.width, .height]
             subview.frame = bounds
             addSubview(subview)
@@ -76,6 +81,7 @@ final class ControlCenterBackdropNSView: NSView {
         regularBlurGlassView?.frame = localBounds
         frostBackdropView?.frame = localBounds
         scrimOverlayView.frame = localBounds
+        ambientAuroraView.frame = localBounds
     }
 
     func refreshAppearance() {
@@ -113,12 +119,12 @@ final class ControlCenterBackdropNSView: NSView {
             primaryGlassView.isHidden = true
             regularBlurGlassView?.isHidden = true
             frostBackdropView?.isHidden = true
+            ambientAuroraView.updateAurora(isVisible: false, tintPreset: glassConfig.tintPreset)
             scrimOverlayView.fillColor = NSColor(srgbRed: 0.055, green: 0.062, blue: 0.082, alpha: 0.96)
             return
         }
 
         primaryGlassView.isHidden = false
-        primaryGlassView.alphaValue = 1.0
 
         let blur = MixerGlassAppearanceConfig.clampBlur(glassConfig.blurAmount)
         var regularWeight: CGFloat = 0
@@ -134,6 +140,8 @@ final class ControlCenterBackdropNSView: NSView {
         } else {
             frostWeight = CGFloat(0.65 + blur * 0.30)
         }
+
+        primaryGlassView.alphaValue = regularWeight >= 0.999 ? 0 : 1.0
 
         if regularWeight > 0.005 {
             if regularBlurGlassView == nil, let created = Self.makeRegularBlendGlassView() {
@@ -180,6 +188,7 @@ final class ControlCenterBackdropNSView: NSView {
         let isResolvedLight = resolvedAppearance?.bestMatch(from: [.darkAqua, .aqua]) == .aqua
         let effectiveScrim = isResolvedLight ? max(darkTint, 0.22) : darkTint
         scrimOverlayView.fillColor = NSColor(srgbRed: 0.03, green: 0.035, blue: 0.05, alpha: CGFloat(effectiveScrim))
+        ambientAuroraView.updateAurora(isVisible: !isResolvedLight, tintPreset: glassConfig.tintPreset)
     }
 
     private static func makePrimaryGlassView() -> NSView {
@@ -248,6 +257,115 @@ private final class NonInteractiveScrimNSView: NSView {
 }
 
 @MainActor
+private final class AmbientAuroraOverlayNSView: NSView {
+    private static let disabledLayerActions: [String: CAAction] = [
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "frame": NSNull(),
+        "colors": NSNull(),
+        "locations": NSNull(),
+        "startPoint": NSNull(),
+        "endPoint": NSNull(),
+        "hidden": NSNull(),
+        "opacity": NSNull()
+    ]
+
+    private let topGlowLayer = CAGradientLayer()
+    private let secondaryGlowLayer = CAGradientLayer()
+    private var lastTintPreset: MixerGlassTintPreset?
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect = .zero) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.isOpaque = false
+        layer?.actions = Self.disabledLayerActions
+
+        topGlowLayer.type = .radial
+        topGlowLayer.startPoint = CGPoint(x: 0.52, y: 0.08)
+        topGlowLayer.endPoint = CGPoint(x: 1.05, y: 0.72)
+        topGlowLayer.locations = [0, 0.55, 1]
+        topGlowLayer.opacity = 0.15
+        topGlowLayer.actions = Self.disabledLayerActions
+
+        secondaryGlowLayer.type = .radial
+        secondaryGlowLayer.startPoint = CGPoint(x: 0.86, y: 0.84)
+        secondaryGlowLayer.endPoint = CGPoint(x: 0.36, y: 0.32)
+        secondaryGlowLayer.locations = [0, 0.60, 1]
+        secondaryGlowLayer.opacity = 0.10
+        secondaryGlowLayer.actions = Self.disabledLayerActions
+
+        layer?.addSublayer(topGlowLayer)
+        layer?.addSublayer(secondaryGlowLayer)
+        updateAurora(isVisible: false, tintPreset: .none)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let localBounds = CGRect(origin: .zero, size: bounds.size)
+        topGlowLayer.frame = localBounds
+        secondaryGlowLayer.frame = localBounds
+        CATransaction.commit()
+    }
+
+    func updateAurora(isVisible: Bool, tintPreset: MixerGlassTintPreset) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        isHidden = !isVisible
+        if isVisible && lastTintPreset != tintPreset {
+            lastTintPreset = tintPreset
+            let (primary, secondary) = Self.colors(for: tintPreset)
+            topGlowLayer.colors = [
+                primary.withAlphaComponent(0.90).cgColor,
+                primary.withAlphaComponent(0.35).cgColor,
+                NSColor.clear.cgColor
+            ]
+            secondaryGlowLayer.colors = [
+                secondary.withAlphaComponent(0.85).cgColor,
+                secondary.withAlphaComponent(0.28).cgColor,
+                NSColor.clear.cgColor
+            ]
+        }
+        CATransaction.commit()
+    }
+
+    private static func colors(for tintPreset: MixerGlassTintPreset) -> (NSColor, NSColor) {
+        switch tintPreset {
+        case .none, .mint:
+            return (
+                NSColor(srgbRed: 0.35, green: 0.86, blue: 0.72, alpha: 1),
+                NSColor(srgbRed: 0.35, green: 0.72, blue: 0.98, alpha: 1)
+            )
+        case .sky:
+            return (
+                NSColor(srgbRed: 0.36, green: 0.74, blue: 0.98, alpha: 1),
+                NSColor(srgbRed: 0.32, green: 0.82, blue: 0.92, alpha: 1)
+            )
+        case .violet:
+            return (
+                NSColor(srgbRed: 0.62, green: 0.50, blue: 0.96, alpha: 1),
+                NSColor(srgbRed: 0.36, green: 0.58, blue: 0.98, alpha: 1)
+            )
+        case .amber:
+            return (
+                NSColor(srgbRed: 0.96, green: 0.72, blue: 0.34, alpha: 1),
+                NSColor(srgbRed: 0.96, green: 0.44, blue: 0.46, alpha: 1)
+            )
+        }
+    }
+}
+
+@MainActor
 final class ControlCenterWindowController: NSObject, NSWindowDelegate {
     static let defaultWindowSize = NSSize(width: 860, height: 600)
     static let minimumWindowSize = NSSize(width: 720, height: 500)
@@ -266,6 +384,7 @@ final class ControlCenterWindowController: NSObject, NSWindowDelegate {
 
     var isVisible: Bool { window.isVisible }
     var destinationForTesting: ControlCenterDestination { viewState.destination }
+    var isAmbientAuroraVisibleForTesting: Bool { backdropView.isAmbientAuroraVisibleForTesting }
 
     init(model: AppModel) {
         self.model = model

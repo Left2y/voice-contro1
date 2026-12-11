@@ -67,6 +67,8 @@ struct NotchIslandView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .clipped()
         }
+        .environment(\.colorScheme, .dark)
+        .environment(\.mixerGlassColorScheme, registry.glassAppearanceMode.resolvedColorScheme())
         .environment(\.mixerLiquidGlassEnabled, registry.surfaceMaterial == .liquidGlass && !reduceTransparency)
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
@@ -246,16 +248,16 @@ struct NotchIslandView: View {
                 .foregroundStyle(accent)
                 .padding(.horizontal, 9)
                 .frame(height: 24)
-                .mixerGlassControl(Capsule(), fillOpacity: 0.22)
+                .mixerGlassControl(Capsule(), prominence: .tinted(accent, opacity: 0.20), interactive: false)
                 .animation(AppleMotion.resolve(AppleMotion.smooth, reduceMotion: reduceMotion), value: activePlugin?.id),
                 trailing: Button(action: presentation.collapse) {
                     Image(systemName: "chevron.up")
                         .font(.system(size: 10, weight: .bold))
                         .frame(width: 28, height: 28)
-                        .mixerGlassControl(Circle(), fillOpacity: 0.22)
+                        .mixerGlassControl(Circle(), prominence: .secondary, interactive: true)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.appleTactile(scale: 0.92))
+                .buttonStyle(.appleTactile(scale: 0.96, hoverScale: 1.04))
                 .foregroundStyle(.white.opacity(0.82))
                 .help("收起")
                 .accessibilityLabel("收起 Voice Contro1"),
@@ -276,6 +278,7 @@ struct NotchIslandView: View {
                     .font(.system(size: 9, weight: .bold, design: .rounded))
                     .tracking(0.8)
                     .foregroundStyle(.white.opacity(0.74))
+                    .mixerGlassTextShadow()
                     .frame(width: 104)
             }
             trailing.frame(maxWidth: .infinity, alignment: .trailing)
@@ -300,11 +303,22 @@ private struct NotchDefaultPeekBody: View {
                 }
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 12, weight: .semibold, design: .rounded)).foregroundStyle(.white).lineLimit(1)
-                Text(mixer.outputDeviceName).font(.system(size: 9, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .mixerGlassTextShadow()
+                Text(mixer.outputDeviceName)
+                    .font(.system(size: 9, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+                    .mixerGlassTextShadow()
             }
             Spacer(minLength: 4)
-            Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.4))
+            Image(systemName: "chevron.down")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.white.opacity(0.4))
+                .mixerGlassTextShadow()
         }
         .padding(.horizontal, 18)
         .frame(height: 62)

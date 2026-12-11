@@ -19,6 +19,8 @@ struct MenuBarContentView: View {
             PluginHairline(opacity: 0.075, horizontalPadding: 16)
             PluginActiveTabContainer(registry: registry, surfaceStyle: .menuBar, isActive: panelState.isPresented, emptyPadding: 24)
         }
+        .environment(\.colorScheme, .dark)
+        .environment(\.mixerGlassColorScheme, registry.glassAppearanceMode.resolvedColorScheme())
         .environment(\.mixerLiquidGlassEnabled, registry.surfaceMaterial == .liquidGlass && !reduceTransparency)
         .frame(
             width: panelState.targetContentSize?.width,
